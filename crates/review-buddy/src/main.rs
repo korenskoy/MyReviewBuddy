@@ -1,4 +1,4 @@
-//! Review Buddy: a native GitHub pull request reviewer with Claude built in.
+//! Native GitHub pull request reviewer.
 
 mod app;
 mod demo;
@@ -16,9 +16,12 @@ mod tests;
 
 fn main() -> eframe::Result {
     let args: Vec<String> = std::env::args().collect();
+    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../../../Resources/AppIcon.png"))
+        .expect("bundled application icon must be a valid PNG");
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Review Buddy")
+            .with_icon(icon)
             .with_inner_size([1440.0, 900.0])
             .with_min_inner_size([960.0, 600.0]),
         ..Default::default()

@@ -158,8 +158,8 @@ cargo run -- --synthetic small --snap-dir /tmp/rb \
   --ui-script "selectfirst;comment;typecomment:Hello;snap:comment;split;snap:split;quit"
 ```
 
-The app icon is drawn by `Scripts/make-icon.swift`, which writes `Resources/AppIcon.icns`
-(a one-off asset tool; the `.icns` is committed, so building the app doesn't need Swift).
+`Resources/AppIcon.png` contains the full-square app artwork. After changing it, run
+`swift Scripts/make-icon.swift` to rebuild the bundled macOS icon at all supported sizes.
 
 ## Project layout
 
