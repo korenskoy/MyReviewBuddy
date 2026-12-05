@@ -4,6 +4,7 @@
 pub mod models;
 pub mod diff;
 pub mod highlight;
+pub mod ai;
 pub mod claude;
 pub mod github;
 pub mod git;

@@ -1,80 +1,9 @@
 //! Decoding of `claude --output-format stream-json` NDJSON lines, and encoding of the
 //! lines we write to `--input-format stream-json`. Pure: no I/O.
 
-use serde::de::DeserializeOwned;
 use serde_json::{json, Map, Value};
 
-use super::session::ClaudeError;
-
-/// A content block of a complete assistant message.
-#[derive(Clone, Debug, PartialEq)]
-pub enum ContentBlock {
-    Text(String),
-    Thinking(String),
-    /// `input` is the tool input as compact JSON with sorted keys.
-    ToolUse { id: String, name: String, input: String },
-}
-
-/// A tool result reported back to the model.
-#[derive(Clone, Debug, PartialEq)]
-pub struct ToolResult {
-    pub tool_use_id: String,
-    pub content: String,
-    pub is_error: bool,
-}
-
-impl ToolResult {
-    pub fn new(tool_use_id: impl Into<String>, content: impl Into<String>, is_error: bool) -> Self {
-        ToolResult { tool_use_id: tool_use_id.into(), content: content.into(), is_error }
-    }
-}
-
-/// The final `result` line of a turn (or of a one-shot run).
-#[derive(Clone, Debug, PartialEq, Default)]
-pub struct ClaudeResult {
-    pub session_id: Option<String>,
-    pub is_error: bool,
-    pub subtype: String,
-    pub text: Option<String>,
-    pub cost_usd: Option<f64>,
-    /// `structured_output` when `--json-schema` was used (`null` maps to `None`).
-    pub structured_output: Option<Value>,
-}
-
-impl ClaudeResult {
-    /// Decodes the structured output, falling back to parsing `text` as JSON
-    /// (what the Swift app did for summaries and pre-reviews).
-    pub fn decode_output<T: DeserializeOwned>(&self) -> Result<T, ClaudeError> {
-        if let Some(v) = &self.structured_output {
-            return serde_json::from_value(v.clone()).map_err(|_| ClaudeError::BadOutput);
-        }
-        match &self.text {
-            Some(t) => serde_json::from_str(t).map_err(|_| ClaudeError::BadOutput),
-            None => Err(ClaudeError::BadOutput),
-        }
-    }
-}
-
-/// A decoded line of `claude --output-format stream-json`.
-#[derive(Clone, Debug, PartialEq)]
-pub enum ClaudeEvent {
-    Initialized { session_id: String, model: Option<String> },
-    /// Streaming text chunk (`--include-partial-messages`).
-    TextDelta { message_id: Option<String>, text: String },
-    /// A complete assistant message.
-    Assistant { message_id: String, blocks: Vec<ContentBlock> },
-    /// Tool results reported back to the model.
-    ToolResults(Vec<ToolResult>),
-    Result(ClaudeResult),
-    /// Anything else, e.g. `rate_limit_event`, `system/thinking_tokens`, `stream_event/message_start`.
-    Other(String),
-}
-
-impl ClaudeEvent {
-    pub fn other(t: impl Into<String>) -> Self {
-        ClaudeEvent::Other(t.into())
-    }
-}
+pub use crate::ai::{ContentBlock, Event as ClaudeEvent, RunResult as ClaudeResult, ToolResult};
 
 /// Stream-json codec.
 pub struct StreamJson;
@@ -188,6 +117,8 @@ impl StreamJson {
                 is_error: obj.get("is_error").and_then(Value::as_bool).unwrap_or(false),
                 subtype: str_of(obj, "subtype").unwrap_or("").to_string(),
                 text: str_of(obj, "result").map(str::to_string),
+                effective_model: str_of(obj, "model").map(str::to_string),
+                effective_effort: str_of(obj, "effort").map(str::to_string),
                 cost_usd: obj.get("total_cost_usd").and_then(Value::as_f64),
                 structured_output: obj.get("structured_output").filter(|v| !v.is_null()).cloned(),
             }),
