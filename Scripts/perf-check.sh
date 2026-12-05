@@ -1,5 +1,5 @@
 #!/bin/zsh
-# Runs the scripted performance pass on a synthetic PR and checks budgets.
+# Runs the legacy egui performance pass on a synthetic PR and checks budgets.
 #   Scripts/perf-check.sh [small|large|huge]    (default: huge = 2,000 files / 200k lines)
 # Builds the release binary if needed. Exits 1 on a budget miss.
 set -euo pipefail
@@ -9,7 +9,7 @@ PERF_DIR="$(mktemp -d)"
 trap 'rm -rf "$PERF_DIR"' EXIT
 OUT="$PERF_DIR/perf.json"
 APP="${CARGO_TARGET_DIR:-target}/release/review-buddy"
-cargo build --locked --release -p review-buddy
+cargo build --locked --release -p review-buddy --no-default-features --features egui-ui
 "$APP" --synthetic "$SIZE" --perf-run "$OUT"
 python3 - "$OUT" <<'PY'
 import json, sys

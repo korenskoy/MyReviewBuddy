@@ -1,10 +1,21 @@
 # Performance
 
 Review Buddy is built to stay fast on very large pull requests. The reference workload is a
-synthetic PR with **2,000 files, 200,000 diff lines and 214,080 layout rows**
-(`--synthetic huge`), measured in a release build on Apple silicon.
+synthetic PR with **2,000 files and 200,000 diff lines** (`--synthetic huge`).
+Use a release build on Apple silicon for measurements.
 
-## How to measure
+## GPUI
+
+```sh
+cargo run --locked --release -- --synthetic huge --gpui-bench-cpu
+```
+
+The command runs fixture checks on the real window and draws synchronous CPU-side scenes
+for scroll, jumps and mode switches. The report lists p50/p95 draw and action times.
+The draw time includes scene finalization. GPU work, presentation, and display cadence are
+outside this measurement. The diff and file list build only the visible elements.
+
+## Legacy egui benchmark
 
 ```sh
 Scripts/perf-check.sh huge          # scripted run against budgets; exits 1 on a miss
@@ -36,7 +47,7 @@ Continuous interactions (scrolling and flinging) must fit in one 120 Hz frame. D
 actions (a click that opens a composer, collapses a file or switches the view) get two
 60 Hz frames, far below the ~100 ms at which a click stops feeling instant.
 
-## What makes it fast
+## Legacy canvas design
 
 1. **Byte-level diff parser.** One pass over the raw bytes; lines are byte ranges into a
    single buffer, so a 200k-line diff allocates nothing per line.

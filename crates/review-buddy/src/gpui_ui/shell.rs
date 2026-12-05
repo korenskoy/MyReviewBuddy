@@ -1,7 +1,7 @@
 use std::{sync::mpsc::Receiver, time::Duration};
 
 use gpui::{prelude::*, *};
-use review_buddy_core::{ai::Action as AiAction, PRRef};
+use review_buddy_core::{ai::Action as AiAction, review::keybindings::ReviewAction, PRRef};
 
 use crate::{app::AppState, pr_store::LoadState, rt::Job};
 
@@ -16,7 +16,11 @@ actions!(
         Quit,
         NextFocus,
         PreviousFocus,
-        Dismiss
+        Dismiss,
+        RefreshPullRequest,
+        SubmitReview,
+        ToggleInbox,
+        ToggleDiscuss
     ]
 );
 
@@ -32,6 +36,7 @@ pub(crate) struct ReviewBuddyWindow {
     pub(crate) ai: super::ai::ViewState,
     pub(crate) overview: super::overview::ViewState,
     pub(crate) push: super::push::ViewState,
+    pub(crate) commands: super::commands::CommandsView,
     jobs: Receiver<Job>,
     focus: FocusHandle,
     open_input: Entity<TextInput>,
@@ -125,6 +130,7 @@ impl ReviewBuddyWindow {
             ai: Default::default(),
             overview: Default::default(),
             push: Default::default(),
+            commands: Default::default(),
             jobs,
             focus,
             open_input,
@@ -241,11 +247,21 @@ impl ReviewBuddyWindow {
     }
 
     fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if super::push::dismiss(&mut self.push, &mut self.state, window)
+        if super::commands::dismiss(self, window, cx)
+            || super::push::dismiss(&mut self.push, &mut self.state, window)
             || super::overview::dismiss(&mut self.overview)
         {
             cx.notify();
             return;
+        }
+        let closing = self.state.ui.show_settings
+            || self.state.ui.show_open_url
+            || self.state.ui.show_submit_review
+            || self.ai.selected().is_some();
+        if !closing {
+            if let Some(pr) = self.state.current_pr_mut() {
+                pr.clear_selection();
+            }
         }
         self.state.ui.show_settings = false;
         self.state.ui.show_open_url = false;
@@ -253,6 +269,114 @@ impl ReviewBuddyWindow {
         self.ai.close();
         self.open_error = None;
         window.focus(&self.focus);
+        cx.notify();
+    }
+
+    fn compact_inbox_layout(&self, width: Pixels) -> bool {
+        width < COMPACT_WIDTH || (self.state.ui.show_discuss_panel && width < px(1380.))
+    }
+
+    fn toggle_inbox(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.compact_inbox_layout(window.viewport_size().width) {
+            self.compact_inbox = !self.compact_inbox || self.state.ui.show_settings;
+        } else {
+            self.state.ui.show_sidebar = !self.state.ui.show_sidebar || self.state.ui.show_settings;
+        }
+        self.state.ui.show_settings = false;
+        window.focus(&self.focus);
+        cx.notify();
+    }
+
+    fn supports_review_command(&self, action: ReviewAction) -> bool {
+        use ReviewAction::*;
+        if matches!(action, OpenByUrl | ToggleSidebar) {
+            return true;
+        }
+        let Some(pr) = self.state.current_pr() else {
+            return false;
+        };
+        let has_diff = pr.diff.is_some()
+            && pr
+                .layout
+                .as_ref()
+                .is_some_and(|layout| layout.row_count() > 0);
+        match action {
+            Refresh => true,
+            Submit | Summarize | PreReview | ToggleDiscussPanel => pr.detail.is_some(),
+            PushFixes => !pr.local_commits.is_empty(),
+            Comment | Discuss => {
+                !pr.is_empty_text_selection()
+                    && pr.selection.as_ref().is_some_and(|s| {
+                        super::files_changed::visible_file(self, &s.path).is_some()
+                            && !pr.options.collapsed.contains(&s.file)
+                    })
+            }
+            ToggleViewed | CollapseFile => pr.files().get(pr.current_file).is_some_and(|file| {
+                super::files_changed::visible_file(self, file.path()).is_some()
+            }),
+            NextThread | PreviousThread | Reply => {
+                has_diff
+                    && pr
+                        .threads
+                        .values()
+                        .any(|t| super::files_changed::visible_file(self, &t.path).is_some())
+            }
+            NextFile | PreviousFile | NextHunk | PreviousHunk | ToggleSplit => has_diff,
+            OpenByUrl | ToggleSidebar | Cancel | CommandPalette | ExpandAllThreads => false,
+        }
+    }
+
+    fn dispatch_review_command(
+        &mut self,
+        action: ReviewAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.supports_review_command(action) {
+            return;
+        }
+        use ReviewAction::*;
+        match action {
+            OpenByUrl => self.open_prompt(window, cx),
+            ToggleSidebar => self.toggle_inbox(window, cx),
+            ToggleDiscussPanel => {
+                self.state.ui.show_settings = false;
+                self.toggle_discuss(window, cx);
+            }
+            Refresh => self.state.reload_current(),
+            Submit | PushFixes => {
+                self.state.ui.show_settings = false;
+                self.ai.close();
+                self.state.ui.show_submit_review = action == Submit;
+                self.state.ui.show_push_sheet = action == PushFixes;
+                window.focus(&self.focus);
+            }
+            Summarize | PreReview => {
+                self.state.ui.show_settings = false;
+                let summary = action == Summarize;
+                self.show_ai(
+                    if summary {
+                        AiAction::Summary
+                    } else {
+                        AiAction::PreReview
+                    },
+                    window,
+                    cx,
+                );
+                if let Some(pr) = self.state.current_pr_mut() {
+                    if summary {
+                        pr.start_summarize();
+                    } else {
+                        pr.start_pre_review();
+                    }
+                }
+            }
+            _ => {
+                self.state.ui.show_settings = false;
+                self.switch_tab(false, window, cx);
+                super::files_changed::review_action(self, action);
+            }
+        }
         cx.notify();
     }
 
@@ -283,15 +407,7 @@ impl ReviewBuddyWindow {
                     },
                     palette,
                 )
-                .on_click(cx.listener(move |view, _, _, cx| {
-                    if compact {
-                        view.compact_inbox = !inbox_open;
-                    } else {
-                        view.state.ui.show_sidebar = !inbox_open;
-                    }
-                    view.state.ui.show_settings = false;
-                    cx.notify();
-                })),
+                .on_click(cx.listener(|view, _, window, cx| view.toggle_inbox(window, cx))),
             )
             .child(
                 button("open-pr", "Open PR…", ButtonKind::Normal, palette)
@@ -514,7 +630,12 @@ impl ReviewBuddyWindow {
         cx.notify();
     }
 
-    fn pull_request(&mut self, palette: Palette, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn pull_request(
+        &mut self,
+        palette: Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let Some(pr) = self.state.current_pr() else {
             return div()
                 .flex_1()
@@ -608,61 +729,146 @@ impl ReviewBuddyWindow {
                         node.child(div().truncate().text_color(palette.muted).child(current))
                     })
                     .child(
-                        div().flex().flex_wrap().gap_2().children(
-                            [
-                                ("files-tab", "Files changed", !overview && !reviewing && ai.is_none(), false),
-                                ("overview-tab", "Overview", overview && !reviewing && ai.is_none(), true),
-                            ]
-                            .map(|(id, label, active, target)| {
-                                button(
-                                    id,
-                                    label,
-                                    if active {
-                                        ButtonKind::Selected
-                                    } else {
-                                        ButtonKind::Normal
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_2()
+                            .children(
+                                [
+                                    (
+                                        "files-tab",
+                                        "Files changed",
+                                        !overview && !reviewing && ai.is_none(),
+                                        false,
+                                    ),
+                                    (
+                                        "overview-tab",
+                                        "Overview",
+                                        overview && !reviewing && ai.is_none(),
+                                        true,
+                                    ),
+                                ]
+                                .map(
+                                    |(id, label, active, target)| {
+                                        button(
+                                            id,
+                                            label,
+                                            if active {
+                                                ButtonKind::Selected
+                                            } else {
+                                                ButtonKind::Normal
+                                            },
+                                            palette,
+                                        )
+                                        .on_click(
+                                            cx.listener(move |view, _, window, cx| {
+                                                view.switch_tab(target, window, cx)
+                                            }),
+                                        )
                                     },
-                                    palette,
+                                ),
+                            )
+                            .when(pr.detail.is_some(), |row| {
+                                row.child(
+                                    button(
+                                        "review-tab",
+                                        "Review",
+                                        if reviewing {
+                                            ButtonKind::Selected
+                                        } else {
+                                            ButtonKind::Normal
+                                        },
+                                        palette,
+                                    )
+                                    .on_click(cx.listener(
+                                        |view, _, window, cx| {
+                                            window.focus(&view.focus);
+                                            view.ai.close();
+                                            view.state.ui.show_submit_review =
+                                                !view.state.ui.show_submit_review;
+                                            cx.notify();
+                                        },
+                                    )),
                                 )
-                                .on_click(
-                                    cx.listener(move |view, _, window, cx| view.switch_tab(target, window, cx)),
+                                .children(
+                                    [
+                                        ("ai-summary-tab", "AI summary", AiAction::Summary),
+                                        ("ai-pre-review-tab", "AI pre-review", AiAction::PreReview),
+                                    ]
+                                    .map(
+                                        |(id, label, action)| {
+                                            button(
+                                                id,
+                                                label,
+                                                if ai == Some(action) {
+                                                    ButtonKind::Selected
+                                                } else {
+                                                    ButtonKind::Normal
+                                                },
+                                                palette,
+                                            )
+                                            .on_click(
+                                                cx.listener(move |view, _, window, cx| {
+                                                    view.show_ai(action, window, cx)
+                                                }),
+                                            )
+                                        },
+                                    ),
                                 )
+                                .child(
+                                    button(
+                                        "discuss-toggle",
+                                        "Discuss",
+                                        if discussing {
+                                            ButtonKind::Selected
+                                        } else {
+                                            ButtonKind::Normal
+                                        },
+                                        palette,
+                                    )
+                                    .on_click(cx.listener(
+                                        |view, _, window, cx| view.toggle_discuss(window, cx),
+                                    )),
+                                )
+                                .when(show_push, |row| {
+                                    row.child(
+                                        button(
+                                            "push-tab",
+                                            "Review push…",
+                                            ButtonKind::Normal,
+                                            palette,
+                                        )
+                                        .on_click(
+                                            cx.listener(|view, _, _, cx| {
+                                                view.state.ui.show_push_sheet = true;
+                                                cx.notify();
+                                            }),
+                                        ),
+                                    )
+                                })
                             }),
-                        )
-                        .when(pr.detail.is_some(), |row| {
-                            row.child(button(
-                                "review-tab", "Review",
-                                if reviewing { ButtonKind::Selected } else { ButtonKind::Normal },
-                                palette,
-                            ).on_click(cx.listener(|view, _, window, cx| {
-                                window.focus(&view.focus);
-                                view.ai.close();
-                                view.state.ui.show_submit_review = !view.state.ui.show_submit_review;
-                                cx.notify();
-                            })))
-                            .children([
-                                ("ai-summary-tab", "AI summary", AiAction::Summary),
-                                ("ai-pre-review-tab", "AI pre-review", AiAction::PreReview),
-                            ].map(|(id, label, action)| {
-                                button(id, label, if ai == Some(action) { ButtonKind::Selected } else { ButtonKind::Normal }, palette)
-                                    .on_click(cx.listener(move |view, _, window, cx| view.show_ai(action, window, cx)))
-                            }))
-                            .child(button("discuss-toggle", "Discuss", if discussing { ButtonKind::Selected } else { ButtonKind::Normal }, palette)
-                                .on_click(cx.listener(|view, _, window, cx| view.toggle_discuss(window, cx))))
-                            .when(show_push, |row| row.child(button("push-tab", "Review push…", ButtonKind::Normal, palette)
-                                .on_click(cx.listener(|view, _, _, cx| {
-                                    view.state.ui.show_push_sheet = true;
-                                    cx.notify();
-                                }))))
-                        }),
                     ),
             )
-            .when(pr.is_outdated() && (!overview || reviewing || ai.is_some()), |node| {
-                node.child(div().flex().flex_wrap().gap_2().items_center().p_3()
-                    .child("This pull request changed on GitHub.")
-                    .child(button("refresh-pr", "Refresh", ButtonKind::Normal, palette)
-                        .on_click(cx.listener(|view, _, window, cx| view.retry(window, cx)))))
-            })
+            .when(
+                pr.is_outdated() && (!overview || reviewing || ai.is_some()),
+                |node| {
+                    node.child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_2()
+                            .items_center()
+                            .p_3()
+                            .child("This pull request changed on GitHub.")
+                            .child(
+                                button("refresh-pr", "Refresh", ButtonKind::Normal, palette)
+                                    .on_click(
+                                        cx.listener(|view, _, window, cx| view.retry(window, cx)),
+                                    ),
+                            ),
+                    )
+                },
+            )
             .when_some(pr.banner.clone(), |node, message| {
                 node.child(
                     div()
@@ -675,10 +881,20 @@ impl ReviewBuddyWindow {
             .children(status)
             .when(loaded, |node| {
                 if reviewing {
-                    return node.child(super::review::render(&mut self.review, &mut self.state, window, cx));
+                    return node.child(super::review::render(
+                        &mut self.review,
+                        &mut self.state,
+                        window,
+                        cx,
+                    ));
                 }
                 if ai.is_some() {
-                    return node.child(super::ai::render(&mut self.ai, &mut self.state, window, cx));
+                    return node.child(super::ai::render(
+                        &mut self.ai,
+                        &mut self.state,
+                        window,
+                        cx,
+                    ));
                 }
                 let mut row = div().flex().flex_1().min_w_0().min_h_0().overflow_hidden();
                 if !discussing || !compact_discuss {
@@ -687,13 +903,34 @@ impl ReviewBuddyWindow {
                     } else {
                         super::files_changed::render(&mut self.files, &mut self.state, window, cx)
                     };
-                    row = row.child(div().flex().flex_col().flex_1().min_w_0().min_h_0().child(primary));
+                    row = row.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .min_h_0()
+                            .child(primary),
+                    );
                 }
                 if discussing {
                     row = row.child(
-                        div().h_full().min_h_0().when(compact_discuss, |pane| pane.flex_1().min_w_0())
-                            .when(!compact_discuss, |pane| pane.w(px(340.)).flex_shrink_0().border_l_1().border_color(palette.border))
-                            .child(super::discuss::render(&mut self.discuss, &mut self.state, window, cx)),
+                        div()
+                            .h_full()
+                            .min_h_0()
+                            .when(compact_discuss, |pane| pane.flex_1().min_w_0())
+                            .when(!compact_discuss, |pane| {
+                                pane.w(px(340.))
+                                    .flex_shrink_0()
+                                    .border_l_1()
+                                    .border_color(palette.border)
+                            })
+                            .child(super::discuss::render(
+                                &mut self.discuss,
+                                &mut self.state,
+                                window,
+                                cx,
+                            )),
                     );
                 }
                 node.child(row)
@@ -701,7 +938,12 @@ impl ReviewBuddyWindow {
             .into_any_element()
     }
 
-    fn settings_panel(&mut self, palette: Palette, window: &mut Window, cx: &mut Context<Self>) -> Div {
+    fn settings_panel(
+        &mut self,
+        palette: Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
         div()
             .flex()
             .flex_col()
@@ -727,11 +969,12 @@ impl ReviewBuddyWindow {
                             .on_click(cx.listener(|view, _, window, cx| view.dismiss(window, cx))),
                     ),
             )
-            .child(
-                div().flex_1().min_h_0().child(super::settings::render(
-                    &mut self.settings, &mut self.state, window, cx,
-                )),
-            )
+            .child(div().flex_1().min_h_0().child(super::settings::render(
+                &mut self.settings,
+                &mut self.state,
+                window,
+                cx,
+            )))
     }
 }
 
@@ -742,8 +985,7 @@ pub(super) use verification::verify_window;
 impl Render for ReviewBuddyWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = Palette::for_window(window);
-        let width = window.viewport_size().width;
-        let compact = width < COMPACT_WIDTH || (self.state.ui.show_discuss_panel && width < px(1380.));
+        let compact = self.compact_inbox_layout(window.viewport_size().width);
         let content = if self.state.ui.show_settings {
             self.settings_panel(palette, window, cx).into_any_element()
         } else if compact && self.compact_inbox {
@@ -778,6 +1020,31 @@ impl Render for ReviewBuddyWindow {
             .on_action(cx.listener(|view, _: &CloseWindow, window, cx| view.close(window, cx)))
             .on_action(cx.listener(|view, _: &Quit, window, cx| view.close(window, cx)))
             .on_action(cx.listener(|view, _: &Dismiss, window, cx| view.dismiss(window, cx)))
+            .on_action(cx.listener(|view, _: &RefreshPullRequest, window, cx| {
+                view.dispatch_review_command(ReviewAction::Refresh, window, cx);
+            }))
+            .on_action(cx.listener(|view, _: &SubmitReview, window, cx| {
+                view.dispatch_review_command(ReviewAction::Submit, window, cx);
+            }))
+            .on_action(
+                cx.listener(|view, _: &ToggleInbox, window, cx| view.toggle_inbox(window, cx)),
+            )
+            .on_action(
+                cx.listener(|view, _: &ToggleDiscuss, window, cx| view.toggle_discuss(window, cx)),
+            )
+            .on_action(
+                cx.listener(|view, _: &super::commands::Toggle, window, cx| {
+                    if !view.state.ui.show_push_sheet {
+                        super::commands::toggle(
+                            view,
+                            window,
+                            cx,
+                            Self::supports_review_command,
+                            Self::dispatch_review_command,
+                        );
+                    }
+                }),
+            )
             .on_action(|_: &NextFocus, window, _| window.focus_next())
             .on_action(|_: &PreviousFocus, window, _| window.focus_prev())
             .child(self.toolbar(compact, palette, cx))
@@ -838,6 +1105,12 @@ impl Render for ReviewBuddyWindow {
                     .overflow_hidden()
                     .child(content),
             )
-            .child(super::push::render(&mut self.push, &mut self.state, window, cx))
+            .child(super::push::render(
+                &mut self.push,
+                &mut self.state,
+                window,
+                cx,
+            ))
+            .children(super::commands::render(self, palette, window, cx))
     }
 }

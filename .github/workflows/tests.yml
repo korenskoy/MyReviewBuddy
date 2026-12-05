@@ -17,4 +17,7 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install stable --profile minimal
-      - run: cargo +stable test --locked --workspace
+      - name: GPUI workspace and interaction tests
+        run: cargo +stable test --locked --workspace --features gpui-test-support
+      - name: Legacy egui frontend tests
+        run: cargo +stable test --locked -p review-buddy --no-default-features --features egui-ui

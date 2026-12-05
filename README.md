@@ -13,7 +13,7 @@
   <img src="docs/screenshots/discuss.png" alt="Review Buddy: diff, AI summary and a Discuss conversation with Claude">
 </p>
 
-Review Buddy brings GitHub's “Files changed” view to a native Rust app. Select code and choose
+Review Buddy brings GitHub's “Files changed” view to a native Rust app built with GPUI. Select code and choose
 **Comment** to draft a GitHub review comment, or **Discuss** to ask an AI provider about the
 selected lines. Use **Fix it** when you want a local change to inspect.
 
@@ -68,9 +68,9 @@ selected lines. Use **Fix it** when you want a local change to inspect.
 
 ![AI summary with reading order and risky areas](docs/screenshots/review.png)
 
-### Summary screen
+### Overview
 
-The **Summary** row above the file tree opens the PR's overview, like GitHub's Conversation tab:
+The **Overview** tab shows the pull request’s conversation, commits, checks and merge controls:
 
 - The conversation timeline (comments, reviews, threads) and the list of commits.
 - Merge readiness: review status, checks with links to their logs, and conflicts.
@@ -122,11 +122,11 @@ model. If a provider fails, the app shows the affected action and lets you copy 
 | `s` | split / unified | `x` | collapse file |
 | `⌘R` | refresh the PR | `⌘L` | open PR by URL |
 | `⌘K` | command palette | `⌘\` | toggle Discuss panel |
-| `⌃⌘S` | toggle inbox sidebar | `⌘↩` / `⇧⌘↩` | submit to review / single comment |
+| `⌃⌘S` | toggle inbox sidebar | `⌘↩` | open Review or submit the focused editor |
 
 ## Build from source
 
-Requires a Rust toolchain, 1.92 or later (`rustup update`).
+Requires stable Rust and the macOS development tools.
 
 ```sh
 Scripts/bundle.sh release            # → build/ReviewBuddy.app
@@ -135,14 +135,14 @@ open build/ReviewBuddy.app --args --open https://github.com/owner/repo/pull/123
 cargo run --release -- --open owner/repo#123   # or straight from the workspace
 ```
 
-The macOS GPUI migration build is opt-in. The default build still uses egui.
+GPUI is the default macOS frontend. The screenshots above show the v0.6 layout.
+Code font choices use the installed family, weight, and slant. Settings identifies saved
+named variable instances or ambiguous styles that this GPUI version cannot select exactly.
+It keeps the saved value and shows the available style in the preview and diff.
 
-```sh
-cargo run --locked -p review-buddy --no-default-features --features gpui-ui -- --synthetic small
-cargo run --locked -p review-buddy --no-default-features --features gpui-ui -- --open owner/repo#123
-```
-
-`--synthetic small` and `--synthetic huge` use a local fixture and temporary storage. The shell follows the system appearance. Set `REVIEW_BUDDY_APPEARANCE=light` or `REVIEW_BUDDY_APPEARANCE=dark` to override its palette. Add `--gpui-verify-window` to a synthetic run to draw and check the native window without requiring display-link callbacks.
+Synthetic runs use a local fixture, temporary settings, and in-memory demo accounts.
+The shell follows the system appearance. Set `REVIEW_BUDDY_APPEARANCE=light` or
+`REVIEW_BUDDY_APPEARANCE=dark` to override the palette.
 
 The bundle script verifies its signature and fails if signing or verification fails.
 It signs ad hoc by default. To prepare a distributable pilot build, set
@@ -165,19 +165,18 @@ cargo run --release -- --synthetic small   # or large / huge (2,000 files)
 Run the tests:
 
 ```sh
-cargo test --workspace         # core + app (store) tests
-Scripts/perf-check.sh          # scripted UI performance run against budgets
-
-# Layout stability sweep (~8 min): every screen, both themes; fails if anything moves
-# or changes size on rerender, on the first frame after a change, on hover, press or click.
-cargo test --release -p review-buddy layout_sweep -- --ignored --nocapture
-SWEEP_ONLY=discuss,composer cargo test --release -p review-buddy layout_sweep -- --ignored --nocapture
+cargo test --locked --workspace --features gpui-test-support
+cargo run --locked --release -- --synthetic small --gpui-verify-window
+cargo run --locked --release -- --synthetic huge --gpui-bench-cpu
 ```
 
-Scripted UI checks render PNGs without screen-recording permission:
+The egui frontend remains available for running its historical layout and performance checks.
 
 ```sh
-cargo run -- --synthetic small --snap-dir /tmp/rb \
+cargo test --locked -p review-buddy --no-default-features --features egui-ui
+cargo test --locked --release -p review-buddy --no-default-features --features egui-ui layout_sweep -- --ignored --nocapture
+Scripts/perf-check.sh huge
+cargo run --locked --no-default-features --features egui-ui -- --synthetic small --snap-dir /tmp/rb \
   --ui-script "selectfirst;comment;typecomment:Hello;snap:comment;split;snap:split;quit"
 ```
 
@@ -189,5 +188,5 @@ cargo run -- --synthetic small --snap-dir /tmp/rb \
 - `crates/review-buddy-core`: diff parsing and layout, syntax highlighting, the GitHub client,
   git worktrees, AI provider adapters, Markdown parsing, and persistence. No GUI code.
 - `crates/review-buddy`: the app. `pr_store.rs` / `pr_store_ai.rs` (state and actions for one
-  PR), `discuss.rs` (AI conversations), `app.rs` (inbox and open PRs), and `ui/` (the egui
-  views, including the virtualized diff canvas in `ui/diff_canvas.rs`).
+  PR), `discuss.rs` (AI conversations), `app.rs` (inbox and open PRs), and `gpui_ui/` (the
+  macOS frontend). `ui/` contains the legacy egui frontend.

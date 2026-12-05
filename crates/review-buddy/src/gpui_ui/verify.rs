@@ -120,6 +120,10 @@ fn exercise_window(handle: WindowHandle<ReviewBuddyWindow>, cx: &AsyncApp) -> Re
             );
             assert_eq!(actual, Some(0..3));
         });
+        press("cmd-k", window, cx);
+        assert!(view.read(cx).commands.is_open());
+        press("escape", window, cx);
+        assert!(!view.read(cx).commands.is_open());
         press("cmd-,", window, cx);
         assert!(view.read(cx).state.ui.show_settings);
         press("escape", window, cx);

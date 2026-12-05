@@ -1,4 +1,5 @@
 pub(crate) mod ai;
+pub(crate) mod commands;
 pub(crate) mod controls;
 mod diff_geometry;
 pub(crate) mod discuss;
@@ -24,8 +25,8 @@ use crate::{
 };
 
 use shell::{
-    CloseWindow, Dismiss, NextFocus, OpenPullRequest, PreviousFocus, Quit, ReviewBuddyWindow,
-    ShowSettings,
+    CloseWindow, Dismiss, NextFocus, OpenPullRequest, PreviousFocus, Quit, RefreshPullRequest,
+    ReviewBuddyWindow, ShowSettings, SubmitReview, ToggleDiscuss, ToggleInbox,
 };
 
 pub(super) fn run(args: Vec<String>) -> ExitCode {
@@ -34,6 +35,15 @@ pub(super) fn run(args: Vec<String>) -> ExitCode {
             .position(|a| a == key)
             .and_then(|i| args.get(i + 1))
     };
+    if args.iter().any(|a| {
+        matches!(
+            a.as_str(),
+            "--ui-script" | "--snapshot" | "--snap-dir" | "--perf-run" | "--perf-only"
+        )
+    }) {
+        eprintln!("Build with --no-default-features --features egui-ui to run the legacy automation flags. GPUI supports --gpui-verify-window and --gpui-bench-cpu.");
+        return ExitCode::FAILURE;
+    }
     let synthetic = args.iter().any(|a| a == "--synthetic");
     let benchmark = args.iter().any(|a| a == "--gpui-bench-cpu");
     let verify = benchmark || args.iter().any(|a| a == "--gpui-verify-window");
@@ -120,7 +130,6 @@ pub(super) fn run(args: Vec<String>) -> ExitCode {
         })
         .detach();
         controls::bind_keys(cx);
-        text_editor::TextEditor::bind_keys(cx);
         cx.bind_keys([
             KeyBinding::new("cmd-l", OpenPullRequest, None),
             KeyBinding::new("cmd-,", ShowSettings, None),
@@ -129,7 +138,13 @@ pub(super) fn run(args: Vec<String>) -> ExitCode {
             KeyBinding::new("tab", NextFocus, None),
             KeyBinding::new("shift-tab", PreviousFocus, None),
             KeyBinding::new("escape", Dismiss, None),
+            KeyBinding::new("cmd-r", RefreshPullRequest, None),
+            KeyBinding::new("cmd-enter", SubmitReview, None),
+            KeyBinding::new("ctrl-cmd-s", ToggleInbox, None),
+            KeyBinding::new("cmd-\\", ToggleDiscuss, None),
         ]);
+        text_editor::TextEditor::bind_keys(cx);
+        commands::bind_keys(cx);
         cx.set_menus(vec![
             Menu {
                 name: "Review Buddy".into(),
@@ -174,7 +189,8 @@ pub(super) fn run(args: Vec<String>) -> ExitCode {
         };
         match cx.open_window(options, move |window, cx| {
             cx.new(|cx| {
-                let mut root = ReviewBuddyWindow::new(state, jobs, wake_rx, invalid_open, window, cx);
+                let mut root =
+                    ReviewBuddyWindow::new(state, jobs, wake_rx, invalid_open, window, cx);
                 if synthetic {
                     root.settings = settings::SettingsView::synthetic();
                 }
