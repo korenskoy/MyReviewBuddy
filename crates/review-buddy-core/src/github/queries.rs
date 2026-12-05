@@ -54,7 +54,7 @@ pub const PULL_REQUEST: &str = concat!(
       id title body state isDraft baseRefName headRefName baseRefOid headRefOid maintainerCanModify
       changedFiles additions deletions
       author { login avatarUrl }
-      headRepository { nameWithOwner sshUrl url }
+      headRepository { nameWithOwner sshUrl url viewerPermission }
       files(first: 100) { pageInfo { hasNextPage endCursor } nodes { path additions deletions viewerViewedState } }
       reviewThreads(first: 100) { pageInfo { hasNextPage endCursor } nodes { ",
     thread_fields!(),
@@ -62,7 +62,7 @@ pub const PULL_REQUEST: &str = concat!(
       reviews(states: [PENDING], first: 5) { nodes { id viewerDidAuthor } }
       comments(last: 100) { nodes { id body createdAt url author { login avatarUrl } } }
       allReviews: reviews(last: 100) { nodes { id state body submittedAt url author { login avatarUrl } } }
-      commits(first: 250) { nodes { commit { oid messageHeadline committedDate author { name user { login avatarUrl } } statusCheckRollup { state } } } }
+      commits(first: 100) { nodes { commit { oid messageHeadline committedDate author { name user { login avatarUrl } } statusCheckRollup { state } } } }
       mergeable mergeStateStatus reviewDecision viewerCanMergeAsAdmin
       headCommit: commits(last: 1) { nodes { commit { statusCheckRollup { contexts(first: 100) { nodes {
         __typename
@@ -76,6 +76,7 @@ pub const PULL_REQUEST: &str = concat!(
 
 pub const FILES_PAGE: &str = "query($owner: String!, $name: String!, $number: Int!, $after: String) {
   repository(owner: $owner, name: $name) { pullRequest(number: $number) {
+    baseRefOid headRefOid
     files(first: 100, after: $after) { pageInfo { hasNextPage endCursor } nodes { path additions deletions viewerViewedState } }
   } }
 }";
@@ -83,6 +84,7 @@ pub const FILES_PAGE: &str = "query($owner: String!, $name: String!, $number: In
 pub const THREADS_PAGE: &str = concat!(
     "query($owner: String!, $name: String!, $number: Int!, $after: String) {
   repository(owner: $owner, name: $name) { pullRequest(number: $number) {
+    baseRefOid headRefOid
     reviewThreads(first: 100, after: $after) { pageInfo { hasNextPage endCursor } nodes { ",
     thread_fields!(),
     " } }
@@ -91,7 +93,7 @@ pub const THREADS_PAGE: &str = concat!(
 );
 
 pub const ADD_REVIEW: &str =
-    "mutation($pr: ID!) { addPullRequestReview(input: { pullRequestId: $pr }) { pullRequestReview { id } } }";
+    "mutation($pr: ID!, $head: GitObjectID!) { addPullRequestReview(input: { pullRequestId: $pr, commitOID: $head }) { pullRequestReview { id } } }";
 
 pub const ADD_THREAD: &str = concat!(
     "mutation($pr: ID!, $review: ID!, $path: String!, $body: String!, $line: Int!, $side: DiffSide!, $startLine: Int, $startSide: DiffSide) {
@@ -120,9 +122,8 @@ pub const MERGE_PULL_REQUEST: &str = "mutation($id: ID!, $method: PullRequestMer
   }
 }";
 
-/// Cheap poll for "was the PR pushed to since we loaded it".
-pub const HEAD_OID: &str = "query($owner: String!, $name: String!, $number: Int!) {
-  repository(owner: $owner, name: $name) { pullRequest(number: $number) { headRefOid } }
+pub const REVISION: &str = "query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) { pullRequest(number: $number) { baseRefOid headRefOid } }
 }";
 
 pub const CLOSE_PULL_REQUEST: &str =
@@ -548,6 +549,7 @@ impl PRRepoDTO {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct HeadRepoDTO {
     pub name_with_owner: String,
+    pub viewer_permission: Option<String>,
     pub ssh_url: Option<String>,
     pub url: Option<String>,
 }
@@ -685,7 +687,10 @@ pub(crate) struct PRData {
 }
 
 #[derive(Deserialize, Debug)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct FilesPR {
+    pub base_ref_oid: String,
+    pub head_ref_oid: String,
     pub files: Option<Connection<FileDTO>>,
 }
 
@@ -703,6 +708,8 @@ pub(crate) struct PRFilesData {
 #[derive(Deserialize, Debug)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ThreadsPR {
+    pub base_ref_oid: String,
+    pub head_ref_oid: String,
     pub review_threads: Connection<ThreadDTO>,
 }
 
@@ -722,6 +729,7 @@ pub(crate) struct PRThreadsData {
 #[derive(Deserialize, Debug)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct HeadOidPR {
+    pub base_ref_oid: String,
     pub head_ref_oid: String,
 }
 

@@ -333,7 +333,11 @@ impl ReviewBuddyApp {
                     s.viewer_can_merge_as_admin = Some(true);
                 }
             }
-            "outdated" => store.remote_head_oid = Some("c".repeat(40)),
+            "outdated" => store.remote_revision = store.detail.as_ref().map(|d| {
+                let mut revision = d.revision();
+                revision.head_oid = "c".repeat(40);
+                revision
+            }),
             "noconversation" => {
                 if let Some(d) = store.detail.as_mut() {
                     d.conversation = None;
@@ -435,7 +439,7 @@ impl ReviewBuddyApp {
                 }
             }
             "submitreview" => {
-                store.review_body = rest(2);
+                store.update_review_body(rest(2));
                 let ev = match parts.get(1).map(String::as_str) {
                     Some("APPROVE") => ReviewEvent::Approve,
                     Some("REQUEST_CHANGES") => ReviewEvent::RequestChanges,
@@ -445,6 +449,7 @@ impl ReviewBuddyApp {
             }
             "discard" => store.discard_pending_review(),
             "ensurewt" => store.ensure_worktree_then(|_, _| {}),
+            "prepare-push" => store.prepare_push_review(),
             "push" => store.push(|_, _| {}),
             "expandabove" => store.expand_above(arg(1) as usize, arg(2) as usize, 20),
             "expandbelow" => store.expand_below(arg(1) as usize, 20),

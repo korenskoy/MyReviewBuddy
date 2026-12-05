@@ -5,7 +5,7 @@ use std::sync::Mutex;
 
 use chrono::{Duration, Utc};
 use review_buddy_core::diff::parser::UnifiedDiffParser;
-use review_buddy_core::github::client::{GitHubAPI, GitHubResult, MergeResult};
+use review_buddy_core::github::client::{GitHubAPI, GitHubError, GitHubResult, MergeResult};
 use review_buddy_core::support::synthetic::{Shape, SyntheticDiff};
 use review_buddy_core::*;
 
@@ -206,14 +206,18 @@ impl GitHubAPI for DemoGitHub {
         Ok(self.inner.lock().unwrap().detail.clone())
     }
 
-    fn diff(&self, _pr: &PRRef) -> GitHubResult<Vec<u8>> {
+    fn diff(&self, detail: &PRDetail) -> GitHubResult<Vec<u8>> {
         self.record("diff");
-        Ok(self.inner.lock().unwrap().diff.clone())
+        let g = self.inner.lock().unwrap();
+        if detail.revision() != g.detail.revision() {
+            return Err(GitHubError::StaleRevision);
+        }
+        Ok(g.diff.clone())
     }
 
-    fn head_oid(&self, _pr: &PRRef) -> GitHubResult<String> {
-        self.record("headOid");
-        Ok(self.inner.lock().unwrap().detail.head_oid.clone())
+    fn revision(&self, _pr: &PRRef) -> GitHubResult<ReviewRevision> {
+        self.record("revision");
+        Ok(self.inner.lock().unwrap().detail.revision())
     }
 
     fn file_contents(&self, _owner: &str, _repo: &str, path: &str, _git_ref: &str) -> GitHubResult<Vec<u8>> {
@@ -222,10 +226,14 @@ impl GitHubAPI for DemoGitHub {
         Ok(lines.join("\n").into_bytes())
     }
 
-    fn start_review(&self, _pull_request_id: &str) -> GitHubResult<String> {
+    fn start_review(&self, _pull_request_id: &str, head_oid: &str) -> GitHubResult<String> {
         self.record("startReview");
         let id = self.new_id("R");
-        self.inner.lock().unwrap().detail.pending_review_id = Some(id.clone());
+        let mut g = self.inner.lock().unwrap();
+        if g.detail.head_oid != head_oid || g.detail.pending_review_id.is_some() {
+            return Err(GitHubError::StaleRevision);
+        }
+        g.detail.pending_review_id = Some(id.clone());
         Ok(id)
     }
 

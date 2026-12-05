@@ -44,10 +44,11 @@ pub struct ViewState {
     pub open_url_error: Option<String>,
     pub palette_query: String,
     pub palette_selected: usize,
-    pub review_event: Option<ReviewEvent>,
     pub settings: settings::SettingsState,
     pub discuss: discuss_panel::DiscussPanelState,
     pub overview: overview::OverviewState,
+    close_save_error: Option<String>,
+    quit_without_saving: bool,
 }
 
 pub struct ReviewBuddyApp {
@@ -221,6 +222,13 @@ impl ReviewBuddyApp {
             self.metrics = Some(DiffMetrics::new(&ctx, font_size.clamp(9.0, 24.0)));
         }
         let metrics = self.metrics.unwrap();
+        if ctx.input(|i| i.viewport().close_requested()) && !self.view.quit_without_saving {
+            self.state.services.store.flush();
+            if let Some(error) = self.state.services.store.write_error() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.view.close_save_error = Some(error);
+            }
+        }
         // App became active: refresh what may have changed elsewhere.
         let focused = ctx.input(|i| i.focused);
         if focused && !self.was_focused {
@@ -351,7 +359,8 @@ impl ReviewBuddyApp {
                 if icons::tool_button(ui, "⚙").on_hover_text("Settings (⌘,)").clicked() {
                     self.state.ui.show_settings = true;
                 }
-                let has_diff = self.state.current_pr().map(|s| s.diff.is_some()).unwrap_or(false);
+                let has_diff = self.state.current_pr().is_some_and(|s| s.diff.is_some()
+                    || !s.composers.is_empty() || !s.review_body.is_empty());
                 if !has_diff {
                     return;
                 }
@@ -423,6 +432,18 @@ impl ReviewBuddyApp {
             return;
         };
         let Some(s) = self.state.prs.get_mut(&r) else { return };
+        let (saving, save_error) = s.services.store.write_status(&r);
+        if saving {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(400));
+        }
+        if let Some(error) = save_error {
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(p.del_marker, format!("Local review data is not saved. Retrying… {error}"));
+                if ui.button("Retry now").clicked() {
+                    s.services.store.retry(&r);
+                }
+            });
+        }
         match s.load_state.clone() {
             LoadState::Failed(e) if s.diff.is_none() => {
                 ui.vertical_centered(|ui| {
@@ -442,6 +463,14 @@ impl ReviewBuddyApp {
                     ui.label(RichText::new(msg).color(p.muted_text));
                 });
                 return;
+            }
+            LoadState::Failed(e) => {
+                ui.horizontal_wrapped(|ui| {
+                    ui.colored_label(p.del_marker, format!("Refresh failed. Showing the previous diff. {e}"));
+                    if ui.button("Retry").clicked() {
+                        s.refresh();
+                    }
+                });
             }
             _ => {}
         }
@@ -469,7 +498,8 @@ impl ReviewBuddyApp {
 
     fn keyboard(&mut self, ctx: &egui::Context) {
         let text_focused = ctx.memory(|m| m.focused().is_some()) && ctx.egui_wants_keyboard_input();
-        let modal = self.state.ui.show_open_url || self.state.ui.show_palette || self.state.ui.show_push_sheet || self.state.ui.show_settings;
+        let modal = self.view.close_save_error.is_some() || self.state.ui.show_open_url || self.state.ui.show_palette
+            || self.state.ui.show_push_sheet || self.state.ui.show_submit_review || self.state.ui.show_settings;
         let strokes: Vec<KeyStroke> = ctx.input(|i| {
             i.events
                 .iter()
@@ -550,6 +580,29 @@ impl ReviewBuddyApp {
     // MARK: Sheets
 
     fn sheets(&mut self, ctx: &egui::Context) {
+        if let Some(error) = self.view.close_save_error.clone() {
+            let m = egui::Modal::new(egui::Id::new("unsaved_review_data")).show(ctx, |ui| {
+                ui.heading("Review data is not saved");
+                ui.label(error);
+                ui.horizontal(|ui| {
+                    if ui.button("Keep app open").clicked() {
+                        self.view.close_save_error = None;
+                    }
+                    if ui.button("Retry and quit").clicked() {
+                        self.view.close_save_error = None;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                    if ui.button("Quit without saving").clicked() {
+                        self.view.quit_without_saving = true;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                });
+            });
+            if m.should_close() {
+                self.view.close_save_error = None;
+            }
+            return;
+        }
         if self.state.ui.show_open_url {
             self.open_url_sheet(ctx);
         }
@@ -737,65 +790,75 @@ impl ReviewBuddyApp {
             self.state.ui.show_push_sheet = false;
             return;
         };
+        if s.push_review.is_none() && s.push_state == TaskState::Idle && !s.push_sent {
+            s.prepare_push_review();
+        }
         let mut close = false;
+        let mut patch = None;
         let m = egui::Modal::new(egui::Id::new("push")).show(ctx, |ui| {
             let p = pal(ui);
-            ui.set_width(520.0);
+            ui.set_width(620.0);
             ui.label(RichText::new("Push fix commits").size(16.0).strong());
-            if let Some(d) = &s.detail {
-                ui.label(
-                    RichText::new(format!(
-                        "These commits will be pushed to {} on {}.",
-                        d.head_ref_name,
-                        d.head_repo_name_with_owner.clone().unwrap_or_else(|| d.pr_ref.name_with_owner())
-                    ))
-                    .size(13.0)
-                    .color(p.muted_text),
-                );
-            }
-            common::card(ui, p.canvas, p.border, |ui| {
-                ui.set_width(ui.available_width());
-                for c in &s.local_commits {
-                    egui::Frame::new().inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new(c.short_sha()).monospace().size(13.0).color(p.accent));
-                            ui.label(RichText::new(&c.subject).size(13.0));
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                ui.label(RichText::new(&c.author).size(13.0).color(p.muted_text));
+            if let Some(plan) = &s.push_review {
+                ui.label(format!("Destination  {}/tree/{}", plan.repository, plan.branch));
+                ui.label(RichText::new(&plan.sha).monospace().size(13.0));
+                egui::ScrollArea::vertical().max_height((ctx.content_rect().height() * 0.53).max(100.0)).show(ui, |ui| {
+                    for c in &plan.commits {
+                        egui::CollapsingHeader::new(format!("{}  {}  —  {}", c.short_sha(), c.subject, c.author))
+                            .id_salt(&c.sha)
+                            .show(ui, |ui| match plan.patches.get(&c.sha) {
+                                None => { patch = Some(c.sha.clone()); }
+                                Some(None) => { ui.spinner(); }
+                                Some(Some(Ok(diff))) if diff.is_empty() => { ui.label("No file changes."); }
+                                Some(Some(Ok(diff))) => {
+                                    egui::ScrollArea::horizontal().id_salt(&c.sha).show(ui, |ui| {
+                                        ui.add(egui::Label::new(RichText::new(diff).monospace().size(12.0)).wrap_mode(egui::TextWrapMode::Extend));
+                                    });
+                                }
+                                Some(Some(Err(e))) => { ui.colored_label(p.del_marker, e); }
                             });
-                        });
-                    });
+                    }
+                });
+            }
+            if !s.push_sent {
+                if let Some(reason) = s.push_disabled_reason() {
+                    ui.colored_label(p.del_marker, reason);
                 }
-            });
-            if let Some(r) = s.push_disabled_reason() {
-                ui.label(RichText::new(format!("🔒 {r}")).size(13.0).color(p.del_marker));
+            } else {
+                ui.label("The confirmed commits were pushed.");
             }
             if let TaskState::Failed(e) = &s.push_state {
-                ui.label(RichText::new(e).size(13.0).color(p.del_marker));
+                ui.colored_label(p.del_marker, e);
+                if s.can_push() && ui.button("Review latest commits").clicked() {
+                    s.prepare_push_review();
+                }
             }
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Never force-pushes.").size(12.0).color(p.muted_text));
+                ui.label(RichText::new("Fast-forward only.").size(12.0).color(p.muted_text));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let n = s.local_commits.len();
-                    let ok = s.can_push() && n > 0 && !s.push_state.is_running();
-                    if s.push_state.is_running() {
+                    if let TaskState::Running(message) = &s.push_state {
                         ui.spinner();
-                    } else if gh_button(ui, &format!("Push {n} commit{}", if n == 1 { "" } else { "s" }), BtnKind::Primary, ok).clicked() {
-                        let r = s.pr_ref.clone();
-                        s.push(move |_, ok| {
-                            if ok {
-                                let _ = r;
+                        ui.label(message);
+                    } else {
+                        if let Some(plan) = &s.push_review {
+                            if gh_button(ui, &format!("Push {} commit(s)", plan.commits.len()), BtnKind::Primary, s.can_push()).clicked() {
+                                s.push(|_, _| {});
                             }
-                        });
-                        close = true;
-                    }
-                    if ui.button("Cancel").clicked() {
-                        close = true;
+                        }
+                        if ui.button("Close").clicked() {
+                            close = true;
+                        }
                     }
                 });
             });
         });
-        if m.should_close() || close {
+        if let Some(sha) = patch {
+            s.request_commit_patch(sha);
+        }
+        if (m.should_close() || close) && !s.push_state.is_running() {
+            s.push_review = None;
+            s.push_sent = false;
+            s.push_state = TaskState::Idle;
             self.state.ui.show_push_sheet = false;
         }
     }
@@ -805,13 +868,46 @@ impl ReviewBuddyApp {
             self.state.ui.show_submit_review = false;
             return;
         };
-        let event = self.view.review_event.get_or_insert(ReviewEvent::Comment);
+        let mut event = s.review_event.unwrap_or(ReviewEvent::Comment);
         let mut close = false;
         let m = egui::Modal::new(egui::Id::new("submit_review")).show(ctx, |ui| {
             let p = pal(ui);
             ui.set_width(420.0);
             ui.label(RichText::new("Finish your review").size(15.0).strong());
-            ui.add(egui::TextEdit::multiline(&mut s.review_body).desired_rows(5).desired_width(f32::INFINITY).hint_text("Leave a comment"));
+            let mut body = s.review_body.clone();
+            let editor = egui::TextEdit::multiline(&mut body).desired_rows(5).desired_width(f32::INFINITY).hint_text("Leave a comment");
+            if ui.add_enabled(!s.submit_state.is_running(), editor).changed() {
+                s.update_review_body(body);
+            }
+            let mut detached: Vec<_> = s.composers.values().filter(|c| s.detached_draft(c)).cloned().collect();
+            detached.sort_by(|a, b| a.id.cmp(&b.id));
+            if !detached.is_empty() {
+                ui.label("Older drafts and drafts without a current location. Copy the text into a new draft after reviewing the diff.");
+                egui::ScrollArea::vertical().id_salt("detached-drafts").max_height(150.0).show(ui, |ui| {
+                    for draft in detached {
+                        ui.push_id(&draft.id, |ui| {
+                            let label = draft.anchor().map(|a| a.label()).unwrap_or_else(|| match draft.kind {
+                                crate::pr_store::ComposerKind::Reply { .. } => "Reply".into(),
+                                _ => "Comment edit".into(),
+                            });
+                            ui.label(label);
+                            if let Some(revision) = &draft.revision {
+                                ui.label(RichText::new(format!("{:.7}…{:.7}", revision.base_oid, revision.head_oid)).monospace());
+                            }
+                            ui.label(&draft.text);
+                            ui.horizontal(|ui| {
+                                if ui.button("Copy draft").clicked() {
+                                    ui.ctx().copy_text(draft.text.clone());
+                                }
+                                if ui.button("Discard draft").clicked() {
+                                    s.cancel_composer(&draft.id);
+                                }
+                            });
+                        });
+                        ui.separator();
+                    }
+                });
+            }
             let own = s.detail.as_ref().map(|d| d.author == d.viewer_login).unwrap_or(false);
             for (e, detail) in [
                 (ReviewEvent::Comment, "Submit general feedback without explicit approval."),
@@ -820,9 +916,30 @@ impl ReviewBuddyApp {
             ] {
                 let enabled = e == ReviewEvent::Comment || !own;
                 ui.add_enabled_ui(enabled, |ui| {
-                    ui.radio_value(event, e, RichText::new(e.title()).strong());
+                    if ui.radio_value(&mut event, e, RichText::new(e.title()).strong()).changed() {
+                        s.review_event = Some(event);
+                        s.persist();
+                    }
                     ui.label(RichText::new(detail).size(12.5).color(p.muted_text));
                 });
+            }
+            let problem = s.review_publish_problem();
+            if let Some(problem) = problem {
+                ui.colored_label(p.del_marker, problem);
+                if s.pending_review_id.is_some() {
+                    egui::CollapsingHeader::new("Pending comments on GitHub").show(ui, |ui| {
+                        egui::ScrollArea::vertical().max_height(120.0).show(ui, |ui| {
+                            for (path, comment) in s.threads.values().flat_map(|t| {
+                                t.comments.iter().filter(|c| c.is_pending).map(|c| (&t.path, c))
+                            }) {
+                                ui.label(format!("{path}: {}", comment.body));
+                                if ui.small_button("Copy comment").clicked() {
+                                    ui.ctx().copy_text(comment.body.clone());
+                                }
+                            }
+                        });
+                    });
+                }
             }
             if let TaskState::Failed(e) = &s.submit_state {
                 ui.label(RichText::new(e).size(13.0).color(p.del_marker));
@@ -830,19 +947,19 @@ impl ReviewBuddyApp {
             ui.horizontal(|ui| {
                 let n = s.pending_comment_count();
                 ui.label(RichText::new(format!("{n} pending comment{}", if n == 1 { "" } else { "s" })).size(13.0).color(p.muted_text));
-                if s.pending_review_id.is_some() && gh_button(ui, "Discard", BtnKind::Danger, true).clicked() {
+                if s.pending_review_id.is_some() && gh_button(ui, "Discard", BtnKind::Danger, !s.review_mutation_running()).clicked() {
                     s.discard_pending_review();
-                    close = true;
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let ok = !s.submit_state.is_running() && (*event != ReviewEvent::Comment || !s.review_body.is_empty() || n > 0);
+                    let ok = !s.review_mutation_running() && problem.is_none() && (event != ReviewEvent::Comment || !s.review_body.is_empty() || n > 0);
                     let cmd_enter = ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::Enter));
+                    if ui.button("Close").clicked() {
+                        close = true;
+                    }
                     if s.submit_state.is_running() {
                         ui.spinner();
                     } else if gh_button(ui, "Submit review", BtnKind::Primary, ok).clicked() || (cmd_enter && ok) {
-                        let e = *event;
-                        s.submit_review(e, |_, _| {});
-                        close = true;
+                        s.submit_review(event, |_, _| {});
                     }
                 });
             });
