@@ -241,7 +241,7 @@ pub(super) fn render(
             input
         })
         .clone();
-    if search.read(cx).value().as_ref() != store.file_filter.as_str() {
+    if search.read(cx).value() != store.file_filter.as_str() {
         search.update(cx, |field, cx| {
             field.set_value(store.file_filter.clone(), cx)
         });

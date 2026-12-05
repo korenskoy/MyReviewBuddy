@@ -681,17 +681,17 @@ fn action_button(
     }))
 }
 
-/// The next stage replaces this renderer, keeping LayoutRow::Block and the
-/// variable-height GPUI list. Block IDs are the stable store IDs.
 fn render_inline_block(
+    review_view: &mut super::review::ViewState,
     block: &InlineBlockRef,
-    _store: &PRStore,
-    _window: &mut Window,
-    _cx: &mut Context<ReviewBuddyWindow>,
+    store: &PRStore,
+    window: &mut Window,
+    cx: &mut Context<ReviewBuddyWindow>,
 ) -> AnyElement {
     let label = match block.kind {
-        InlineBlockKind::Composer => "Comment draft",
-        InlineBlockKind::ReviewThread => "Review thread",
+        InlineBlockKind::Composer | InlineBlockKind::ReviewThread => {
+            return super::review::render_inline_block(review_view, block, store, window, cx);
+        }
         InlineBlockKind::Discuss => "Discuss thread",
         InlineBlockKind::Finding => "AI finding",
     };

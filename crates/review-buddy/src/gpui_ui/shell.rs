@@ -25,6 +25,9 @@ const PR_HINT: &str = "Enter a GitHub pull request URL or owner/repo#number.";
 
 pub(crate) struct ReviewBuddyWindow {
     pub(crate) state: AppState,
+    pub(crate) files: super::files_changed::FilesChangedView,
+    pub(crate) settings: super::settings::SettingsView,
+    pub(crate) review: super::review::ViewState,
     jobs: Receiver<Job>,
     focus: FocusHandle,
     open_input: Entity<TextInput>,
@@ -111,6 +114,9 @@ impl ReviewBuddyWindow {
         }
         Self {
             state,
+            files: Default::default(),
+            settings: Default::default(),
+            review: Default::default(),
             jobs,
             focus,
             open_input,
@@ -444,6 +450,7 @@ impl ReviewBuddyWindow {
     }
 
     fn switch_tab(&mut self, overview: bool, cx: &mut Context<Self>) {
+        self.state.ui.show_submit_review = false;
         if let Some(pr) = self.state.current_pr_mut() {
             pr.show_overview = overview;
         }
@@ -461,7 +468,7 @@ impl ReviewBuddyWindow {
         cx.notify();
     }
 
-    fn pull_request(&mut self, palette: Palette, cx: &mut Context<Self>) -> AnyElement {
+    fn pull_request(&mut self, palette: Palette, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(pr) = self.state.current_pr() else {
             return div()
                 .flex_1()
@@ -488,6 +495,7 @@ impl ReviewBuddyWindow {
                 )
                 .into_any_element();
         };
+        let reviewing = self.state.ui.show_submit_review;
         let overview = pr.show_overview;
         let loaded = if overview {
             pr.detail.is_some()
@@ -552,8 +560,8 @@ impl ReviewBuddyWindow {
                     .child(
                         div().flex().gap_2().children(
                             [
-                                ("files-tab", "Files changed", !overview, false),
-                                ("overview-tab", "Overview", overview, true),
+                                ("files-tab", "Files changed", !overview && !reviewing, false),
+                                ("overview-tab", "Overview", overview && !reviewing, true),
                             ]
                             .map(|(id, label, active, target)| {
                                 button(
@@ -570,7 +578,17 @@ impl ReviewBuddyWindow {
                                     cx.listener(move |view, _, _, cx| view.switch_tab(target, cx)),
                                 )
                             }),
-                        ),
+                        )
+                        .when(pr.detail.is_some(), |row| {
+                            row.child(button(
+                                "review-tab", "Review",
+                                if reviewing { ButtonKind::Selected } else { ButtonKind::Normal },
+                                palette,
+                            ).on_click(cx.listener(|view, _, _, cx| {
+                                view.state.ui.show_submit_review = !view.state.ui.show_submit_review;
+                                cx.notify();
+                            })))
+                        }),
                     ),
             )
             .when_some(pr.banner.clone(), |node, message| {
@@ -584,63 +602,15 @@ impl ReviewBuddyWindow {
             })
             .children(status)
             .when(loaded, |node| {
-                node.child(if overview {
+                node.child(if reviewing {
+                    super::review::render(&mut self.review, &mut self.state, window, cx)
+                } else if overview {
                     self.overview(palette)
                 } else {
-                    self.files(palette, cx)
+                    super::files_changed::render(&mut self.files, &mut self.state, window, cx)
                 })
             })
             .into_any_element()
-    }
-
-    // Replace this baseline list with files_changed::render when the diff panel lands.
-    fn files(&self, palette: Palette, cx: &mut Context<Self>) -> AnyElement {
-        let count = self.state.current_pr().map_or(0, |pr| pr.files().len());
-        if count == 0 {
-            return div()
-                .p_3()
-                .text_color(palette.muted)
-                .child("No changed files")
-                .into_any_element();
-        }
-        uniform_list(
-            "files-baseline",
-            count,
-            cx.processor(move |view, range: std::ops::Range<usize>, _, _| {
-                let Some(pr) = view.state.current_pr() else {
-                    return Vec::new();
-                };
-                range
-                    .filter_map(|index| pr.files().get(index))
-                    .map(|file| {
-                        div()
-                            .flex()
-                            .items_center()
-                            .h(px(32.))
-                            .gap_2()
-                            .px_3()
-                            .border_b_1()
-                            .border_color(palette.border)
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .child(file.path().to_string()),
-                            )
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .text_color(palette.muted)
-                                    .child(format!("+{}  −{}", file.additions, file.deletions)),
-                            )
-                    })
-                    .collect()
-            }),
-        )
-        .flex_1()
-        .min_h_0()
-        .into_any_element()
     }
 
     fn overview(&self, palette: Palette) -> AnyElement {
@@ -676,8 +646,7 @@ impl ReviewBuddyWindow {
             .into_any_element()
     }
 
-    // Replace the placeholder body with settings::render while keeping the shell chrome.
-    fn settings_panel(&self, palette: Palette, cx: &mut Context<Self>) -> Div {
+    fn settings_panel(&mut self, palette: Palette, window: &mut Window, cx: &mut Context<Self>) -> Div {
         div()
             .flex()
             .flex_col()
@@ -704,10 +673,9 @@ impl ReviewBuddyWindow {
                     ),
             )
             .child(
-                div()
-                    .p_3()
-                    .text_color(palette.muted)
-                    .child("The Settings panel is not available in this build."),
+                div().flex_1().min_h_0().child(super::settings::render(
+                    &mut self.settings, &mut self.state, window, cx,
+                )),
             )
     }
 }
@@ -721,11 +689,11 @@ impl Render for ReviewBuddyWindow {
         let palette = Palette::for_window(window);
         let compact = window.viewport_size().width < COMPACT_WIDTH;
         let content = if self.state.ui.show_settings {
-            self.settings_panel(palette, cx).into_any_element()
+            self.settings_panel(palette, window, cx).into_any_element()
         } else if compact && self.compact_inbox {
             self.inbox(true, palette, cx).into_any_element()
         } else {
-            let pr = self.pull_request(palette, cx);
+            let pr = self.pull_request(palette, window, cx);
             div()
                 .flex()
                 .size_full()

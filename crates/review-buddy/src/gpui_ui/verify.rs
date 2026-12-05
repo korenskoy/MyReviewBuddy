@@ -6,6 +6,7 @@ use super::*;
 pub(crate) fn verify_window(
     handle: WindowHandle<ReviewBuddyWindow>,
     expected_files: usize,
+    benchmark: bool,
     exit: Rc<RefCell<ExitCode>>,
     cx: &mut App,
 ) {
@@ -17,7 +18,10 @@ pub(crate) fn verify_window(
                 for _ in 0..400 {
                     ready = scene(handle, cx, |view, _, cx| {
                         let state = &view.read(cx).state;
-                        state.current_pr().is_some_and(|pr| matches!(pr.load_state, LoadState::Loaded))
+                        state.current_pr().is_some_and(|pr| {
+                            matches!(pr.load_state, LoadState::Loaded)
+                                && (expected_files != 2000 || matches!(pr.owner_lookup, crate::pr_store::OwnerLookup::Ready(..)))
+                        })
                             && state.inbox.sections.iter().all(|section| !section.is_loading && !section.items.is_empty())
                     })?;
                     if ready { break; }
@@ -33,6 +37,14 @@ pub(crate) fn verify_window(
                     draw(window, cx);
                 })?;
                 if attempt == 0 {
+                    if expected_files == 2000 {
+                        scene(handle, cx, |view, window, cx| {
+                            crate::gpui_ui::files_changed::verify::window(&view, window, cx);
+                            if benchmark {
+                                crate::gpui_ui::files_changed::verify::cpu(&view, window, cx);
+                            }
+                        })?;
+                    }
                     exercise_window(handle, cx)?;
                 } else {
                     scene(handle, cx, |_, window, cx| {

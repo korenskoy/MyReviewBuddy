@@ -1,5 +1,11 @@
 pub(crate) mod controls;
+mod diff_geometry;
+pub(crate) mod files_changed;
+mod files_tree;
+pub(crate) mod review;
+pub(crate) mod settings;
 pub(crate) mod shell;
+pub(crate) mod text_editor;
 
 use std::{cell::RefCell, process::ExitCode, rc::Rc, sync::Arc};
 
@@ -25,9 +31,10 @@ pub(super) fn run(args: Vec<String>) -> ExitCode {
             .and_then(|i| args.get(i + 1))
     };
     let synthetic = args.iter().any(|a| a == "--synthetic");
-    let verify = args.iter().any(|a| a == "--gpui-verify-window");
+    let benchmark = args.iter().any(|a| a == "--gpui-bench-cpu");
+    let verify = benchmark || args.iter().any(|a| a == "--gpui-verify-window");
     if verify && !synthetic {
-        eprintln!("--gpui-verify-window requires --synthetic");
+        eprintln!("GPUI window verification requires --synthetic");
         return ExitCode::FAILURE;
     }
     let shape = match arg("--synthetic").map(String::as_str) {
@@ -35,6 +42,10 @@ pub(super) fn run(args: Vec<String>) -> ExitCode {
         Some("huge") => Shape::HUGE,
         _ => Shape::LARGE,
     };
+    if benchmark && shape != Shape::HUGE {
+        eprintln!("--gpui-bench-cpu requires --synthetic huge");
+        return ExitCode::FAILURE;
+    }
     let mut synthetic_root = match synthetic
         .then(|| tempfile::Builder::new().prefix("rb-synthetic-").tempdir())
         .transpose()
@@ -105,6 +116,7 @@ pub(super) fn run(args: Vec<String>) -> ExitCode {
         })
         .detach();
         controls::bind_keys(cx);
+        text_editor::TextEditor::bind_keys(cx);
         cx.bind_keys([
             KeyBinding::new("cmd-l", OpenPullRequest, None),
             KeyBinding::new("cmd-,", ShowSettings, None),
@@ -139,11 +151,14 @@ pub(super) fn run(args: Vec<String>) -> ExitCode {
         })
         .detach();
 
-        let bounds = Bounds::centered(
-            None,
-            size(px(if verify { 660. } else { 1120. }), px(740.)),
-            cx,
-        );
+        let (width, height) = if verify && shape == Shape::HUGE {
+            (1280., 760.)
+        } else if verify {
+            (660., 740.)
+        } else {
+            (1120., 740.)
+        };
+        let bounds = Bounds::centered(None, size(px(width), px(height)), cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             window_min_size: Some(size(px(400.), px(360.))),
@@ -159,7 +174,7 @@ pub(super) fn run(args: Vec<String>) -> ExitCode {
             Ok(window) => {
                 cx.activate(true);
                 if verify {
-                    shell::verify_window(window, shape.files, result, cx);
+                    shell::verify_window(window, shape.files, benchmark, result, cx);
                 }
             }
             Err(error) => {

@@ -147,7 +147,7 @@ pub(super) fn render(
     let f = row.file as usize;
     let data = &layout.diff.files[f];
     if row.kind == RowKind::Block {
-        return render_inline_block(&layout.blocks[row.a as usize], store, window, cx);
+        return render_inline_block(&mut root.review, &layout.blocks[row.a as usize], store, window, cx);
     }
 
     let base = div()
