@@ -123,6 +123,125 @@ fn store(h: &mut Harness) -> &mut crate::pr_store::PRStore {
     h.app.state.current_pr_mut().unwrap()
 }
 
+#[test]
+fn codeowners_tree_jumps_comments_and_marks_viewed_on_the_original_file() {
+    let mut h = Harness::new(&[], false);
+    h.click("Code owner ▾");
+    h.click("@Octocat");
+
+    for (name, path) in [
+        ("File1.swift", "Sources/Module0/Feature1/File1.swift"),
+        ("File0.ts", "Sources/Module0/Feature0/File0.ts"),
+    ] {
+        let p = center(&h.frame(vec![]).texts[name][0]);
+        h.move_to(Some(p));
+        h.button(p, true);
+        h.button(p, false);
+        let snap = h.frame(vec![]);
+        let s = store(&mut h);
+        assert_eq!(s.files()[s.current_file].path(), path, "tree jump");
+
+        // Select the first added line using its painted number in the diff gutter.
+        let header = center(&snap.texts[path][0]);
+        let line = snap.texts["13"].iter().map(center)
+            .filter(|p| p.x < header.x && (header.y..header.y + 385.0).contains(&p.y))
+            .filter(|p| p.x > header.x - 170.0)
+            .max_by(|a, b| a.x.total_cmp(&b.x).then_with(|| b.y.total_cmp(&a.y))).unwrap();
+        h.move_to(Some(line));
+        h.button(line, true);
+        h.button(line, false);
+        let selection = store(&mut h).selection.as_ref().unwrap();
+        assert_eq!((&*selection.path, selection.side, selection.start), (path, DiffSide::Right, 13));
+        key(&mut h, egui::Key::C, Modifiers::NONE);
+        h.frame(vec![Event::Text(format!("Review {name}"))]);
+        h.click("Add single comment");
+        h.frame(vec![]);
+        assert!(store(&mut h).threads.values().any(|t| t.path == path && t.line == Some(13)
+            && t.comments.iter().any(|c| c.body == format!("Review {name}"))));
+
+        key(&mut h, egui::Key::V, Modifiers::NONE);
+        assert!(store(&mut h).viewed.contains(path));
+        if name == "File1.swift" {
+            assert_eq!(store(&mut h).viewed.len(), 1);
+            key(&mut h, egui::Key::J, Modifiers::NONE);
+            let s = store(&mut h);
+            assert!(s.files()[s.current_file].path().ends_with("/File2.swift"));
+            h.click("Clear");
+        }
+    }
+    assert_eq!(store(&mut h).viewed.len(), 2);
+}
+
+#[test]
+fn codeowners_filter_does_not_change_summary_or_pre_review_input() {
+    use review_buddy_core::support::synthetic::SyntheticDiff;
+
+    let mut fixture = support::Harness::new();
+    fixture.load();
+    let probe = fixture.one_shot.clone();
+    probe.set_structured(r#"{"summary":"all files","readingOrder":[],"risks":[],"findings":[]}"#);
+    let mut h = app(&mut fixture);
+    h.click("Code owner ▾");
+    h.click("@Octocat");
+    assert_eq!(store(&mut h).options.hidden_files.len(), 4);
+
+    let canonical = SyntheticDiff::make(support::TEST_SHAPE);
+    palette(&mut h, "Summarize pull request");
+    h.frame(vec![]);
+    let input = |prompt: String| prompt.split_once("<pr_diff>\n").unwrap().1
+        .strip_suffix("\n</pr_diff>").unwrap().to_string();
+    assert_eq!(input(probe.last_prompt()), canonical);
+
+    let overview = center(&h.frame(vec![]).texts["Summary"][0]);
+    h.move_to(Some(overview));
+    h.button(overview, true);
+    h.button(overview, false);
+    click(&mut h, "✨ Run pre-review");
+    h.frame(vec![]);
+    assert_eq!(probe.configs().len(), 2);
+    assert_eq!(input(probe.last_prompt()), canonical);
+    assert_eq!(store(&mut h).options.hidden_files.len(), 4);
+}
+
+#[test]
+fn codeowners_menu_keeps_prs_separate_and_distinguishes_denied_from_missing() {
+    use review_buddy_core::{PRRef, github::client::GitHubError};
+
+    let mut fixture = support::Harness::new();
+    fixture.load();
+    let demo = fixture.demo.clone();
+    let mut h = app(&mut fixture);
+    let first = h.app.state.current.clone().unwrap();
+    h.click("Code owner ▾");
+    h.click("@Octocat");
+    assert_eq!(store(&mut h).options.hidden_files.len(), 4);
+
+    let second = PRRef::new("other", "project", 2);
+    demo.set_detail(|d| d.pr_ref = second.clone());
+    demo.set_codeowners(Err(GitHubError::Http(403, "Denied".into())));
+    h.app.state.open(second);
+    h.click("Code owner ▾");
+    let denied = h.settle();
+    assert!(denied.texts.contains_key("Could not load CODEOWNERS"));
+    assert!(!denied.texts.contains_key("Unowned"));
+    assert!(!denied.texts.contains_key("@Octocat"));
+    assert!(store(&mut h).options.hidden_files.is_empty());
+
+    demo.set_codeowners(Ok(None));
+    h.click("Retry");
+    let missing = h.settle();
+    assert!(missing.texts.contains_key("No CODEOWNERS file on the base commit"));
+    assert!(missing.texts.contains_key("Unowned"));
+    h.click("Unowned");
+    assert!(store(&mut h).options.hidden_files.is_empty());
+
+    h.app.state.open(first);
+    let original = h.settle();
+    assert!(original.texts.contains_key("@Octocat"));
+    assert!(original.texts.contains_key("2 of 6 files"));
+    assert_eq!(store(&mut h).options.hidden_files.len(), 4);
+}
+
 fn key(h: &mut Harness, key: egui::Key, modifiers: Modifiers) {
     for pressed in [true, false] {
         h.frame(vec![Event::Key { key, physical_key: None, pressed, repeat: false, modifiers }]);
