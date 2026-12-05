@@ -4,7 +4,8 @@ use std::os::unix::fs::PermissionsExt;
 const FIRST: &str = "11b091b2-7c5e-46e8-9899-1c96a0d4c03a";
 const FORK: &str = "2811af64-aec3-487b-b7a1-9ae438fb7d75";
 const PATCH: &str =
-    "diff --git a/example.txt b/example.txt\n--- a/example.txt\n+++ b/example.txt\n@@ -1 +1 @@\n-old\n+new\n";
+    "diff --git a/example.txt b/example.txt\n--- a/example.txt\n+++ b/example.txt\n@@ -1,4 +1,4 @@\n-old\n+new\n context 1\n context 2\n context 3\n";
+const ORIGINAL: &str = "old\ncontext 1\ncontext 2\ncontext 3\ntail\n";
 
 struct Fixture {
     room: Room,
@@ -48,6 +49,18 @@ impl Fixture {
 
     fn run(&self, action: Action, prompt: &str) -> Result<RunResult, ProviderError> {
         self.adapter.run(self.request(action), prompt, &Cancellation::default())
+    }
+
+    fn init_checkout(&self) {
+        let git = |args: &[&str]| {
+            assert!(Command::new("/usr/bin/git")
+                .args(args).current_dir(&self.checkout).status().unwrap().success());
+        };
+        git(&["init", "-q"]);
+        fs::write(self.checkout.join("example.txt"), ORIGINAL).unwrap();
+        git(&["add", "--", "example.txt"]);
+        git(&["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+            "-c", "core.hooksPath=/dev/null", "commit", "-qm", "Fixture", "--no-gpg-sign"]);
     }
 
     fn calls(&self, name: &str) -> Vec<Value> {
@@ -139,9 +152,17 @@ schema = get("--json-schema")
 if schema is not None:
     props = json.loads(schema)["properties"]
     if "patch" in props:
-        patch = "diff --git a/example.txt b/example.txt\n--- a/example.txt\n+++ b/example.txt\n@@ -1 +1 @@\n-old\n+new\n"
+        patch = "diff --git a/example.txt b/example.txt\n--- a/example.txt\n+++ b/example.txt\n@@ -1,4 +1,4 @@\n-old\n+new\n context 1\n context 2\n context 3\n"
         if "unsafe-patch" in prompt:
             patch = patch.replace("example.txt", ".git/config")
+        if "wait-for-edit" in prompt:
+            for attempt in range(500):
+                if os.path.exists(os.path.join(home, "finish-fix")):
+                    break
+                time.sleep(0.01)
+            else:
+                sys.exit(1)
+            patch += "diff --git a/new.txt b/new.txt\nnew file mode 100644\n--- /dev/null\n+++ b/new.txt\n@@ -0,0 +1 @@\n+added\n"
         payload = {"patch": patch, "summary": "Updated example."}
     elif "summary" in props:
         payload = {"summary": "Summary.", "readingOrder": [], "risks": [{"path": None, "description": "Risk."}]}
@@ -292,12 +313,13 @@ fn validates_the_application_schemas_including_nullable_fields() {
 #[test]
 fn applies_only_valid_local_text_patches_for_fix() {
     let f = Fixture::new();
+    f.init_checkout();
     assert!(f.run(Action::Fix, "unsafe-patch").is_err());
-    assert_eq!(fs::read_to_string(f.checkout.join("example.txt")).unwrap(), "old\n");
+    assert_eq!(fs::read_to_string(f.checkout.join("example.txt")).unwrap(), ORIGINAL);
     let result = f.run(Action::Fix, "valid fix").unwrap();
     assert_eq!(result.text.as_deref(), Some("Updated example."));
     assert_eq!(result.session_id, None);
-    assert_eq!(fs::read_to_string(f.checkout.join("example.txt")).unwrap(), "new\n");
+    assert_eq!(fs::read_to_string(f.checkout.join("example.txt")).unwrap(), ORIGINAL.replacen("old", "new", 1));
     assert!(f.run(Action::Fix, "stale fix").is_err());
 
     let outside = f.room.0.join("outside.txt");
@@ -306,6 +328,27 @@ fn applies_only_valid_local_text_patches_for_fix() {
     std::os::unix::fs::symlink(&outside, f.checkout.join("example.txt")).unwrap();
     assert!(apply_patch(&f.checkout, PATCH, &Cancellation::default()).is_err());
     assert_eq!(fs::read_to_string(outside).unwrap(), "old\n");
+}
+
+#[test]
+fn fix_does_not_apply_any_hunk_if_user_edits_during_request() {
+    let f = Fixture::new();
+    f.init_checkout();
+    thread::scope(|scope| {
+        let response = scope.spawn(|| f.run(Action::Fix, "wait-for-edit"));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while fs::metadata(f.room.0.join("turns")).map_or(true, |m| m.len() == 0) {
+            assert!(Instant::now() < deadline, "fixture did not receive the prompt");
+            thread::sleep(Duration::from_millis(10));
+        }
+        let file = f.checkout.join("example.txt");
+        let changed = ORIGINAL.replace("tail", "user edited the tail");
+        fs::write(&file, &changed).unwrap();
+        fs::write(f.room.0.join("finish-fix"), "").unwrap();
+        assert!(matches!(response.join().unwrap(), Err(ProviderError::Failed(_))));
+        assert_eq!(fs::read_to_string(file).unwrap(), changed);
+        assert!(!f.checkout.join("new.txt").exists());
+    });
 }
 
 #[test]

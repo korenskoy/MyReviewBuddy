@@ -1,6 +1,7 @@
 //! Antigravity headless protocol. The CLI never runs in the review checkout.
 
 use super::*;
+use super::schema::{matches_schema, parse_schema};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -267,7 +268,7 @@ impl Adapter {
             request.json_schema.as_deref()
         };
         let schema = schema_text
-            .map(serde_json::from_str::<Value>)
+            .map(parse_schema)
             .transpose()
             .map_err(|_| ProviderError::BadOutput)?;
         if let Some(schema) = &schema {
@@ -665,79 +666,6 @@ fn run_result(
     })
 }
 
-fn matches_schema(value: &Value, schema: &Value) -> bool {
-    let Some(schema) = schema.as_object() else { return false };
-    // Validate the schema subset used by Review Buddy instead of silently ignoring constraints.
-    if schema.keys().any(|key| {
-        !matches!(
-            key.as_str(),
-            "type" | "properties" | "required" | "items" | "enum" | "additionalProperties"
-        )
-    }) {
-        return false;
-    }
-    if let Some(kind) = schema.get("type") {
-        let matches_type = |kind: &Value| match kind.as_str() {
-            Some("object") => value.is_object(),
-            Some("array") => value.is_array(),
-            Some("string") => value.is_string(),
-            Some("boolean") => value.is_boolean(),
-            Some("null") => value.is_null(),
-            Some("integer") => value.is_i64() || value.is_u64(),
-            Some("number") => value.is_number(),
-            _ => false,
-        };
-        if !kind
-            .as_array()
-            .map_or_else(|| matches_type(kind), |types| types.iter().any(matches_type))
-        {
-            return false;
-        }
-    }
-    if schema
-        .get("enum")
-        .is_some_and(|choices| !choices.as_array().is_some_and(|choices| choices.contains(value)))
-    {
-        return false;
-    }
-    if schema.get("required").is_some_and(|required| {
-        !required.as_array().is_some_and(|keys| {
-            keys.iter()
-                .all(|key| key.as_str().is_some_and(|k| value.get(k).is_some()))
-        })
-    }) {
-        return false;
-    }
-    if schema.get("properties").is_some_and(|properties| {
-        !properties.as_object().is_some_and(|props| {
-            props
-                .iter()
-                .all(|(k, s)| value.get(k).is_none_or(|v| matches_schema(v, s)))
-        })
-    }) {
-        return false;
-    }
-    if schema.get("additionalProperties") == Some(&Value::Bool(false))
-        && !value.as_object().is_some_and(|object| {
-            object.keys().all(|k| {
-                schema
-                    .get("properties")
-                    .is_some_and(|properties| properties.get(k).is_some())
-            })
-        })
-    {
-        return false;
-    }
-    if schema.get("items").is_some_and(|item| {
-        !value
-            .as_array()
-            .is_some_and(|list| list.iter().all(|v| matches_schema(v, item)))
-    }) {
-        return false;
-    }
-    true
-}
-
 #[derive(Serialize, Deserialize)]
 struct Transcript {
     checkout: PathBuf,
@@ -916,81 +844,7 @@ fn sandbox_command(_: &str, _: &Room, _: &Path) -> Result<Command, ProviderError
 }
 
 fn apply_patch(checkout: &Path, patch: &str, cancel: &Cancellation) -> Result<(), ProviderError> {
-    if !patch.starts_with("diff --git ")
-        || patch.len() >= MAX_FRAME as usize
-        || patch.contains('\0')
-        || patch.lines().any(|line| {
-            line.starts_with("old mode ")
-                || line.starts_with("new mode ")
-                || line.starts_with("rename ")
-                || line.starts_with("copy ")
-                || line.starts_with("GIT binary patch")
-                || line.starts_with("Binary files ")
-                || (line.starts_with("new file mode ") && line != "new file mode 100644")
-                || (line.starts_with("deleted file mode ")
-                    && !matches!(line, "deleted file mode 100644" | "deleted file mode 100755"))
-        })
-    {
-        return Err(failed("the fix did not provide a valid text patch"));
-    }
-    // The provider must not be able to pre-create the patch as a symlink.
-    let staging = Room::new()?;
-    let path = staging.0.join("fix.patch");
-    fs::write(&path, format!("{}\n", patch.trim_end_matches('\n')))
-        .map_err(|_| failed("cannot prepare the local fix patch"))?;
-    let git = || {
-        let mut command = Command::new("/usr/bin/git");
-        command
-            .current_dir(checkout)
-            .env_clear()
-            .env("PATH", "/usr/bin:/bin")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .args(["apply", "--no-index"]);
-        command
-    };
-    let (paths, _) = capture(git().args(["--numstat", "-z", "--"]).arg(&path), cancel, PROBE_TIMEOUT)?;
-    if paths.is_empty() {
-        return Err(failed("the fix patch makes no file changes"));
-    }
-    for record in paths.split_terminator('\0') {
-        let mut fields = record.splitn(3, '\t');
-        if !fields.next().is_some_and(|n| n.parse::<u64>().is_ok())
-            || !fields.next().is_some_and(|n| n.parse::<u64>().is_ok())
-        {
-            return Err(failed("the fix patch contains a non-text edit"));
-        }
-        let rel = Path::new(fields.next().ok_or(ProviderError::BadOutput)?);
-        let mut full = checkout.to_path_buf();
-        if rel.as_os_str().is_empty() {
-            return Err(failed("the fix patch contains an empty path"));
-        }
-        for component in rel.components() {
-            let std::path::Component::Normal(name) = component else {
-                return Err(failed("the fix patch contains an unsafe path"));
-            };
-            if name.to_string_lossy().eq_ignore_ascii_case(".git") {
-                return Err(failed("the fix patch targets Git metadata"));
-            }
-            full.push(name);
-            match fs::symlink_metadata(&full) {
-                Ok(meta) if meta.is_dir() || meta.is_file() => {}
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                _ => return Err(failed("the fix patch targets a special file or symlink")),
-            }
-        }
-    }
-    check_cancel(cancel)?;
-    // Git verifies all hunks before writing. Never apply to the index and never run a commit hook.
-    let output = git()
-        .args(["--"])
-        .arg(&path)
-        .output()
-        .map_err(|_| failed("cannot launch local Git to apply the fix"))?;
-    if !output.status.success() {
-        return Err(failed("the fix patch does not apply to the current checkout"));
-    }
-    Ok(())
+    super::patch::apply_text_patch("/usr/bin/git", checkout, patch, cancel)
 }
 
 enum Line {

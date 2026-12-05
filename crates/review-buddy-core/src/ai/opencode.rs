@@ -6,7 +6,8 @@ use super::{
     Action, Cancellation, ContentBlock, Effort, Event, Model, OutputSink, Profile, ProviderAdapter,
     ProviderError, RunRequest, RunResult, Session, SessionOutput,
 };
-use crate::git::process::{CommandRunning, ProcessRunner, ToolLocator};
+use super::schema::{matches_schema, parse_schema, SchemaError};
+use crate::git::process::ToolLocator;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader};
@@ -48,7 +49,10 @@ impl Adapter {
         fork: &mut bool,
         emit: impl Fn(Event),
     ) -> Result<RunResult, ProviderError> {
-        let schema = request.json_schema.as_deref().map(parse_schema).transpose()?;
+        let schema = request.json_schema.as_deref().map(parse_schema).transpose().map_err(|error| match error {
+            SchemaError::Invalid => failed("invalid output schema"),
+            SchemaError::Unsupported => ProviderError::Unsupported("OpenCode does not support a keyword in this output schema.".into()),
+        })?;
         let mut server = self.server(cancel)?;
         let model = server.selection(&request.profile, cancel)?;
         let id = server.session(session_id.as_deref(), *fork)?;
@@ -601,56 +605,6 @@ fn format_prompt(request: &RunRequest, prompt: &str, schema: Option<&Value>) -> 
     text
 }
 
-fn parse_schema(raw: &str) -> Result<Value, ProviderError> {
-    let schema: Value = serde_json::from_str(raw).map_err(|_| failed("invalid output schema"))?;
-    fn known_type(value: &Value) -> bool {
-        matches!(value.as_str(), Some("object" | "array" | "string" | "integer" | "number" | "boolean" | "null"))
-    }
-    fn supported(schema: &Value) -> bool {
-        schema.as_object().is_some_and(|fields| fields.iter().all(|(key, value)| match key.as_str() {
-            "type" => known_type(value) || value.as_array().is_some_and(|types|
-                !types.is_empty()
-                    && types.iter().enumerate().all(|(i, kind)| known_type(kind) && !types[..i].contains(kind))),
-            "properties" => value.as_object().is_some_and(|v| v.values().all(supported)),
-            "items" => supported(value),
-            "required" => value.as_array().is_some_and(|v| v.iter().all(Value::is_string)),
-            "enum" => value.is_array(),
-            "additionalProperties" => value.is_boolean(),
-            "description" | "title" => value.is_string(),
-            _ => false,
-        }))
-    }
-    if !supported(&schema) {
-        return Err(ProviderError::Unsupported("OpenCode does not support a keyword in this output schema.".into()));
-    }
-    Ok(schema)
-}
-
-fn matches_schema(value: &Value, schema: &Value) -> bool {
-    let accepts = |kind: &Value| match kind.as_str() {
-        Some("object") => value.is_object(),
-        Some("array") => value.is_array(),
-        Some("string") => value.is_string(),
-        Some("integer") => value.is_i64() || value.is_u64(),
-        Some("number") => value.is_number(),
-        Some("boolean") => value.is_boolean(),
-        Some("null") => value.is_null(),
-        _ => false,
-    };
-    let type_ok = schema.get("type").is_none_or(|kind| {
-        kind.as_array().map_or_else(|| accepts(kind), |types| types.iter().any(accepts))
-    });
-    type_ok
-        && schema["enum"].as_array().is_none_or(|options| options.contains(value))
-        && value.as_array().is_none_or(|array| schema.get("items").is_none_or(|item| array.iter().all(|v| matches_schema(v, item))))
-        && value.as_object().is_none_or(|object| {
-            schema["required"].as_array().is_none_or(|required| required.iter().all(|k| object.contains_key(k.as_str().unwrap())))
-                && object.iter().all(|(key, value)| schema["properties"].get(key).map_or_else(
-                    || schema["additionalProperties"] != false, |property| matches_schema(value, property)
-                ))
-        })
-}
-
 fn unfence<'a>(raw: &'a str, language: &str) -> &'a str {
     raw.trim_start().strip_prefix("```").and_then(|v| v.strip_prefix(language))
         .and_then(|v| v.strip_prefix('\n')).and_then(|v| v.trim_end().strip_suffix("\n```"))
@@ -658,89 +612,8 @@ fn unfence<'a>(raw: &'a str, language: &str) -> &'a str {
 }
 
 fn apply_fix(cwd: &Path, text: &str, cancel: &Cancellation) -> Result<(), ProviderError> {
-    check_cancel(cancel)?;
     let git = ToolLocator::find("git").ok_or_else(|| failed("Git was not found"))?;
-    let run = |args: &[&str], input: Option<&[u8]>| {
-        ProcessRunner::new().run(&git, &args.iter().map(|s| s.to_string()).collect::<Vec<_>>(), Some(cwd), None, input)
-            .map_err(|_| failed("could not run Git to apply the patch"))
-    };
-    let top = run(&["rev-parse", "--show-toplevel"], None)?;
-    let root = cwd.canonicalize().map_err(|_| failed("could not resolve the checkout"))?;
-    if top.status != 0 || Path::new(top.stdout_string().trim_end()) != root {
-        return Err(failed("Fix requires the root of a Git checkout"));
-    }
-    // Keep an ending newline, which Git needs even if the answer wrapped the patch.
-    let patch = format!("{}\n", unfence(text, "diff").trim_end_matches('\n'));
-    if !patch.starts_with("diff --git ") || patch.contains('\0')
-        || patch.lines().any(|line| {
-            ["old mode ", "new mode ", "rename from ", "rename to ", "copy from ", "copy to ",
-                "GIT binary patch", "Binary files "].iter().any(|bad| line.starts_with(bad))
-                || line.strip_prefix("new file mode ").is_some_and(|mode| mode != "100644")
-                || line.strip_prefix("deleted file mode ").is_some_and(|mode| !matches!(mode, "100644" | "100755"))
-                || line.strip_prefix("index ").and_then(|index| index.split_once(' '))
-                    .is_some_and(|(_, mode)| !matches!(mode, "100644" | "100755"))
-        })
-    {
-        return Err(failed("Fix requires a Git text patch without renames, copies, or mode changes"));
-    }
-    let stats = run(&["apply", "--numstat", "-z", "-"], Some(patch.as_bytes()))?;
-    if stats.status != 0 || stats.stdout.is_empty() {
-        return Err(failed("the proposed patch is not a valid Git text patch"));
-    }
-    let entries = stats.stdout.strip_suffix(&[0]).ok_or(ProviderError::BadOutput)?;
-    let mut staged = vec!["--literal-pathspecs", "diff", "--cached", "--quiet", "--no-ext-diff", "--no-textconv", "--"];
-    for entry in entries.split(|b| *b == 0) {
-        let path = std::str::from_utf8(entry).ok().and_then(|s| s.splitn(3, '\t').nth(2)).ok_or(ProviderError::BadOutput)?;
-        check_patch_path(&root, Path::new(path))?;
-        staged.push(path);
-    }
-    if run(&staged, None)?.status != 0 {
-        return Err(failed("the proposed patch would touch staged changes"));
-    }
-    // Validate against both the index and worktree, so an add cannot overwrite
-    // an untracked file and an edit or delete cannot discard local changes.
-    let check = run(&["apply", "--no-unsafe-paths", "--no-ignore-whitespace", "--whitespace=nowarn", "--index", "--check", "-"], Some(patch.as_bytes()))?;
-    if check.status != 0 {
-        return Err(failed("the proposed patch does not apply cleanly to the index and checkout"));
-    }
-    check_cancel(cancel)?;
-    let applied = run(&["apply", "--no-unsafe-paths", "--no-ignore-whitespace", "--whitespace=nowarn", "-"], Some(patch.as_bytes()))?;
-    if applied.status != 0 {
-        return Err(failed("Git could not apply the proposed patch"));
-    }
-    Ok(())
-}
-
-fn check_patch_path(root: &Path, path: &Path) -> Result<(), ProviderError> {
-    let mut components = path.components().peekable();
-    if components.peek().is_none() {
-        return Err(ProviderError::BadOutput);
-    }
-    let mut full = root.to_path_buf();
-    while let Some(part) = components.next() {
-        let std::path::Component::Normal(name) = part else {
-            return Err(failed("the proposed patch has a path outside the checkout"));
-        };
-        if name.to_string_lossy().eq_ignore_ascii_case(".git") {
-            return Err(failed("the proposed patch targets Git metadata"));
-        }
-        full.push(name);
-        match std::fs::symlink_metadata(&full) {
-            Ok(meta) if components.peek().is_some() && meta.is_dir() => {}
-            Ok(meta) if components.peek().is_none() && meta.is_file() => {
-                #[cfg(unix)]
-                if std::os::unix::fs::MetadataExt::nlink(&meta) > 1 {
-                    return Err(failed("the proposed patch would touch a hard link"));
-                }
-                if std::fs::read_to_string(&full).map_or(true, |s| s.contains('\0')) {
-                    return Err(failed("the proposed patch must target text files"));
-                }
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            _ => return Err(failed("the proposed patch targets a link or conflicts with a file or directory")),
-        }
-    }
-    Ok(())
+    super::patch::apply_text_patch(&git, cwd, unfence(text, "diff"), cancel)
 }
 
 fn parse_port(line: &str) -> Option<u16> {

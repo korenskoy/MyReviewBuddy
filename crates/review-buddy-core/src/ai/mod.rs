@@ -5,6 +5,8 @@ pub mod claude;
 pub mod codex;
 mod events;
 pub mod opencode;
+mod patch;
+mod schema;
 pub mod transcript;
 pub mod transport;
 

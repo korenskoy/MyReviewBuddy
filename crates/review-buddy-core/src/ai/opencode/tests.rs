@@ -142,6 +142,9 @@ fn fix_can_add_and_delete_text_without_clobbering_changes() {
     assert!(apply(DELETE).is_err());
     assert!(Command::new(&git).args(["reset", "-q", "HEAD", "--", "obsolete.txt"]).current_dir(&dir.0).status().unwrap().success());
     let patch = format!("{ADD}{DELETE}");
+    let bad_second = format!("{ADD}{}", DELETE.replace("remove me", "stale text"));
+    assert!(apply(&bad_second).is_err());
+    assert!(!new.exists() && obsolete.exists());
     let cancelled = Cancellation::default();
     cancelled.cancel();
     assert_eq!(apply_fix(&dir.0, &patch, &cancelled), Err(ProviderError::Cancelled));
