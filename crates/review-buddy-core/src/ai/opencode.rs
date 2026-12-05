@@ -1,4 +1,4 @@
-//! OpenCode v2 owns its transcript. The private server only sees an empty
+//! OpenCode owns its transcript. The private server only sees an empty
 //! location and the published context the app supplies. Fix applies a text patch
 //! locally after that server has stopped, without giving the model checkout access.
 
@@ -507,7 +507,7 @@ impl CatalogModel {
         let id = self.key();
         let effort = match self.variants {
             Some(v) if !v.is_empty() => Effort::Levels(v.into_iter().map(|v| v.id).collect()),
-            _ => Effort::Fixed, // The empty variants field is optional in v2.
+            _ => Effort::Fixed, // The catalog can omit an empty variants field.
         };
         Model { id, label: self.name, effort }
     }
@@ -651,7 +651,7 @@ fn failed(message: impl std::fmt::Display) -> ProviderError {
 }
 
 fn unsupported() -> ProviderError {
-    ProviderError::Unsupported("OpenCode requires its authenticated private v2 session API for safe execution.".into())
+    ProviderError::Unsupported("OpenCode did not provide an authenticated local session API. Check the installed CLI and retry.".into())
 }
 
 #[cfg(test)]

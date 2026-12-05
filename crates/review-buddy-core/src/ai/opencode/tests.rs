@@ -198,7 +198,7 @@ fn incompatible_child_does_not_run_a_prompt() {
 
 #[cfg(unix)]
 #[test]
-#[ignore = "requires installed OpenCode v2 and permission to bind a loopback socket"]
+#[ignore = "requires the installed OpenCode session API and permission to bind a loopback socket"]
 fn real_child_contract_with_synthetic_model() {
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::{TcpListener, TcpStream};
@@ -299,7 +299,7 @@ fn real_child_contract_with_synthetic_model() {
             ]}}
         }}
     }).to_string()).unwrap();
-    let executable = ToolLocator::find("opencode").expect("install OpenCode v2 to run this test");
+    let executable = ToolLocator::find("opencode").expect("install the OpenCode CLI to run this test");
     let wrapper = home.0.join("opencode-probe");
     let quote = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
     fs::write(&wrapper, format!(
