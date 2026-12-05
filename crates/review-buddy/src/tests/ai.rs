@@ -444,10 +444,87 @@ fn send_fails_when_git_is_missing() {
 fn stop_interrupts() {
     let (mut h, id) = setup();
     send(&mut h, &id, "q");
+    assert!(h.controller(&id).can_stop());
+    assert!(!press_discuss_stop_shortcut(&mut h));
     h.ctl(&id, |c, s| c.stop(s));
     assert_eq!(h.sessions.get(0).interrupts.load(Ordering::SeqCst), 1);
     assert_eq!(last_message(&mut h, &id).0, Role::System);
     assert!(!h.controller(&id).reducer.is_running());
+    assert!(!h.controller(&id).can_stop());
+    assert!(h.controller(&id).is_running());
+    h.sessions.get(0).emit(SessionOutput::Exited { status: 0, stderr: String::new() });
+    h.drain();
+    assert!(!h.controller(&id).is_running());
+}
+
+/// Returns whether Discuss left the shortcut available to the rest of the UI.
+fn press_discuss_stop_shortcut(h: &mut Harness) -> bool {
+    use egui::{Event, Key, Modifiers, RawInput, Rect, Pos2, Vec2};
+    let ctx = egui::Context::default();
+    let mut panel = crate::ui::discuss_panel::DiscussPanelState::default();
+    let input = RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(700.0, 900.0))),
+        modifiers: Modifiers::COMMAND,
+        events: vec![Event::Key {
+            key: Key::Period, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::COMMAND,
+        }],
+        ..Default::default()
+    };
+    let mut unhandled = false;
+    let _ = ctx.run_ui(input, |ui| {
+        crate::ui::discuss_panel::discuss_panel(ui, h.s(), &mut panel);
+        unhandled |= ui.input_mut(|events| events.consume_key(Modifiers::COMMAND, Key::Period));
+    });
+    unhandled
+}
+
+#[test]
+fn completed_provider_cannot_be_stopped_while_local_commit_is_pending() {
+    use std::{sync::mpsc::channel, time::Duration};
+    let (mut h, id) = setup();
+    send(&mut h, &id, "question");
+    h.sessions.get(0).reply("Found it.", "reader");
+    h.drain();
+    h.ctl(&id, |c, s| c.fix_it(s));
+    let writer = h.sessions.get(1);
+    assert!(h.controller(&id).can_stop());
+
+    let (entered_tx, entered_rx) = channel();
+    let (release_tx, release_rx) = channel();
+    *h.worktrees.before_commit.lock().unwrap() = Some(Box::new(move || {
+        entered_tx.send(()).unwrap();
+        release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    }));
+    let (spawner, completion_rx) = crate::rt::Spawner::new(None);
+    let previous_spawner = std::mem::replace(&mut h.s().spawner, spawner);
+    h.worktrees.set_head("local-commit");
+    writer.reply("Made the changes.", "writer");
+    h.drain();
+    entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    assert_eq!(h.s().fix_status(&id).unwrap().status, FixStatus::Running);
+    assert_eq!(h.worktrees.count("commitFix"), 0);
+    assert_eq!(h.controller(&id).status.as_deref(), Some("Checking changes and creating a local commit…"));
+    assert!(h.controller(&id).is_running());
+    assert!(!h.controller(&id).can_stop());
+    assert!(press_discuss_stop_shortcut(&mut h));
+    h.ctl(&id, |c, s| {
+        c.stop(s);
+        c.send(s, "not yet");
+        c.fix_it(s);
+        c.convert_to_comment(s);
+    });
+    assert_eq!(writer.interrupts.load(Ordering::SeqCst), 0);
+    assert_eq!(h.sessions.count(), 2);
+    assert!(h.one_shot.configs().is_empty());
+    assert_eq!(h.s().fix_requests.len(), 1);
+
+    release_tx.send(()).unwrap();
+    let completion = completion_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    h.s().spawner = previous_spawner;
+    h.apply(vec![completion]);
+    assert_eq!(h.s().fix_status(&id).unwrap().status, FixStatus::Committed);
+    assert!(!h.controller(&id).is_running());
 }
 
 #[test]

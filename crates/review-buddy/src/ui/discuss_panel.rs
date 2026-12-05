@@ -436,7 +436,7 @@ fn bottom_area(ui: &mut Ui, store: &mut PRStore, state: &mut DiscussPanelState, 
                 if (send || enter) && can_send {
                     *intent = Some(Intent::Send(std::mem::take(&mut c.input)));
                 }
-                if running {
+                if c.can_stop() {
                     let stop = gh_button(ui, "■ Stop", BtnKind::Danger, true).on_hover_text("Stop (⌘.)").clicked();
                     if stop || ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Period)) {
                         *intent = Some(Intent::Stop);

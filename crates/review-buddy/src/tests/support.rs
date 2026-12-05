@@ -46,6 +46,7 @@ pub struct FakeWorktrees {
     pub head: Mutex<String>,
     pub push_error: Mutex<Option<String>>,
     pub push_update: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    pub before_commit: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     pub ensure_error: Mutex<Option<String>>,
     /// Unified diff returned by `diff_path`.
     pub path_diff: Mutex<String>,
@@ -69,6 +70,7 @@ impl FakeWorktrees {
             head: Mutex::new("base-head".into()),
             push_error: Mutex::new(None),
             push_update: Mutex::new(None),
+            before_commit: Mutex::new(None),
             ensure_error: Mutex::new(None),
             path_diff: Mutex::new(String::new()),
             path_diff_error: AtomicBool::new(false),
@@ -183,6 +185,9 @@ impl WorktreeProviding for FakeWorktrees {
     }
     fn checkout_contains(&self, _wt: &Worktree, _head: &str) -> GitResult<bool> { Ok(true) }
     fn commit_fix(&self, _wt: &Worktree, before: &str) -> GitResult<Option<String>> {
+        if let Some(hook) = lock(&self.before_commit).take() {
+            hook();
+        }
         self.record("commitFix");
         let head = lock(&self.head).clone();
         Ok((head != before).then_some(head))
