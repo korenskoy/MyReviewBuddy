@@ -1,4 +1,4 @@
-//! Review Buddy: a native GitHub pull request reviewer with Claude built in.
+//! Native GitHub pull request reviewer.
 
 mod app;
 mod demo;
@@ -18,12 +18,15 @@ fn main() -> std::process::ExitCode {
     let args: Vec<String> = std::env::args().collect();
     let captures = args.iter().any(|a| a == "--snapshot")
         || args.windows(2).any(|p| p[0] == "--ui-script" && p[1].split(';').any(|cmd| cmd == "snap" || cmd.starts_with("snap:")));
+    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../../../Resources/AppIcon.png"))
+        .expect("bundled application icon must be a valid PNG");
     let options = eframe::NativeOptions {
         // On macOS, Glow reads the captured framebuffer synchronously. Wgpu may not
         // deliver a mapped screenshot; keep that backend for ordinary use and perf.
         renderer: if captures { eframe::Renderer::Glow } else { eframe::Renderer::Wgpu },
         viewport: egui::ViewportBuilder::default()
             .with_title("Review Buddy")
+            .with_icon(icon)
             .with_inner_size([1440.0, 900.0])
             .with_min_inner_size([960.0, 600.0]),
         ..Default::default()

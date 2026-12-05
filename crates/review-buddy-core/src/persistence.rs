@@ -3,12 +3,12 @@
 //! keep loading. PR state writes are atomic, debounced and coalesced on a background thread.
 
 use crate::diff::layout::DiffViewMode;
-use crate::models::{AISummary, DiscussThread, FixRequest, PRRef, PreReviewResult};
+use crate::models::{AISummary, CodeAnchor, DiscussThread, FixRequest, FixStatus, PRRef, PreReviewResult, ReviewEvent, ReviewRevision};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 use std::collections::HashMap;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -100,13 +100,53 @@ pub struct PRLocalState {
     /// Files the user chose to review first, in order; `None` follows the AI reading order.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub review_order: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub review_drafts: Vec<ReviewDraft>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub review_body: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub conversation_comment: String,
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    pub discuss_inputs: HashMap<String, String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub review_body_revision: Option<ReviewRevision>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub review_event: Option<ReviewEvent>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pending_review: Option<PendingReview>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ReviewDraftKind {
+    NewThread(CodeAnchor),
+    Reply { thread_id: String },
+    Edit { thread_id: String, comment_id: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewDraft {
+    pub id: String,
+    pub kind: ReviewDraftKind,
+    pub text: String,
+    pub revision: Option<ReviewRevision>,
+    pub anchor_lines: Vec<String>,
+    pub origin: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingReview {
+    pub id: String,
+    pub revision: ReviewRevision,
 }
 
 #[derive(Default)]
 struct State {
     cache: HashMap<String, PRLocalState>,
     /// storage key → when its debounced write is due.
-    pending: HashMap<String, Instant>,
+    pending: HashMap<String, (Instant, u64)>,
+    version: u64,
+    errors: HashMap<String, String>,
     shutdown: bool,
 }
 
@@ -129,27 +169,30 @@ impl Shared {
     }
 
     /// Writes the pending entries due by `now` (all of them when `None`).
-    fn write_pending(&self, now: Option<Instant>) {
+    fn write_pending(&self, now: Option<Instant>, only: Option<&str>) {
         let _w = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let batch: Vec<(String, PRLocalState)> = {
-            let mut st = self.lock();
-            let keys: Vec<String> =
-                st.pending.iter().filter(|(_, due)| now.is_none_or(|n| **due <= n)).map(|(k, _)| k.clone()).collect();
-            keys.into_iter()
-                .filter_map(|k| {
-                    st.pending.remove(&k);
-                    st.cache.get(&k).cloned().map(|s| (k, s))
-                })
+        let batch: Vec<_> = {
+            let st = self.lock();
+            st.pending.iter().filter(|(key, (due, _))| only.is_none_or(|k| k == key.as_str()) && now.is_none_or(|n| *due <= n))
+                .map(|(key, (_, version))| (key.clone(), *version, st.cache[key].clone()))
                 .collect()
         };
-        for (key, state) in batch {
+        for (key, version, state) in batch {
             let result = encode_sorted(&state).and_then(|data| write_atomic(&self.pr_path(&key), &data));
             let mut st = self.lock();
-            if !st.pending.contains_key(&key) {
-                if result.is_ok() {
+            let still_current = st.pending[&key].1 == version;
+            match result {
+                Ok(()) if still_current => {
+                    st.pending.remove(&key);
+                    st.errors.remove(&key);
                     st.cache.remove(&key);
-                } else {
-                    st.pending.insert(key, Instant::now() + Duration::from_secs(5));
+                }
+                Ok(()) => {}
+                Err(e) => {
+                    st.errors.insert(key.clone(), e.to_string());
+                    if still_current {
+                        st.pending.insert(key, (Instant::now() + Duration::from_secs(2), version));
+                    }
                 }
             }
         }
@@ -164,14 +207,14 @@ impl Shared {
                         return;
                     }
                     let now = Instant::now();
-                    match st.pending.values().min().copied() {
+                    match st.pending.values().map(|(due, _)| *due).min() {
                         Some(due) if due <= now => break,
                         Some(due) => st = self.wake.wait_timeout(st, due - now).unwrap_or_else(|e| e.into_inner()).0,
                         None => st = self.wake.wait(st).unwrap_or_else(|e| e.into_inner()),
                     }
                 }
             }
-            self.write_pending(Some(Instant::now()));
+            self.write_pending(Some(Instant::now()), None);
         }
     }
 }
@@ -243,29 +286,18 @@ impl LocalStore {
         if let Some(c) = self.shared.lock().cache.get(key) {
             return c.clone();
         }
-        std::fs::read(self.shared.pr_path(key))
+        let mut from_disk = std::fs::read(self.shared.pr_path(key))
             .ok()
-            .and_then(|d| serde_json::from_slice(&d).ok())
-            .unwrap_or_default()
-    }
-
-    pub fn load_draft<T: serde::de::DeserializeOwned>(&self, pr: &PRRef) -> io::Result<Option<T>> {
-        match std::fs::read(self.shared.root.join("drafts").join(format!("{}.json", pr.storage_key()))) {
-            Ok(data) => serde_json::from_slice(&data).map(Some).map_err(io::Error::other),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e),
+            .and_then(|d| serde_json::from_slice::<PRLocalState>(&d).ok())
+            .unwrap_or_default();
+        for fix in &mut from_disk.fix_requests {
+            if fix.status == FixStatus::Running {
+                fix.status = FixStatus::Failed;
+                fix.error = Some("Interrupted".into());
+            }
         }
-    }
-
-    pub fn save_draft(&self, pr: &PRRef, draft: Option<&impl Serialize>) -> io::Result<()> {
-        let path = self.shared.root.join("drafts").join(format!("{}.json", pr.storage_key()));
-        match draft {
-            Some(draft) => write_atomic(&path, &encode_sorted(draft)?),
-            None => match std::fs::remove_file(path) {
-                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-                result => result,
-            },
-        }
+        // A save may have landed while reading; it wins.
+        self.shared.lock().cache.get(key).cloned().unwrap_or(from_disk)
     }
 
     /// Saves after [`DEFAULT_DEBOUNCE`], coalescing bursts (e.g. streaming transcript updates).
@@ -277,7 +309,9 @@ impl LocalStore {
         let key = pr.storage_key();
         let mut st = self.shared.lock();
         st.cache.insert(key.clone(), state);
-        st.pending.insert(key, Instant::now() + debounce);
+        st.version += 1;
+        let version = st.version;
+        st.pending.insert(key, (Instant::now() + debounce, version));
         drop(st);
         self.shared.wake.notify_all();
     }
@@ -294,14 +328,37 @@ impl LocalStore {
         }
         body(&mut s);
         st.cache.insert(key.clone(), s);
-        st.pending.insert(key, Instant::now() + DEFAULT_DEBOUNCE);
+        st.version += 1;
+        let version = st.version;
+        st.pending.insert(key, (Instant::now() + DEFAULT_DEBOUNCE, version));
         drop(st);
         self.shared.wake.notify_all();
     }
 
     /// Writes every pending save now.
     pub fn flush(&self) {
-        self.shared.write_pending(None);
+        self.shared.write_pending(None, None);
+    }
+
+    pub fn flush_pr(&self, pr: &PRRef) {
+        self.shared.write_pending(None, Some(&pr.storage_key()));
+    }
+
+    pub fn write_status(&self, pr: &PRRef) -> (bool, Option<String>) {
+        let st = self.shared.lock();
+        let key = pr.storage_key();
+        (st.pending.contains_key(&key), st.errors.get(&key).cloned())
+    }
+
+    pub fn write_error(&self) -> Option<String> {
+        self.shared.lock().errors.values().next().cloned()
+    }
+
+    pub fn retry(&self, pr: &PRRef) {
+        if let Some((due, _)) = self.shared.lock().pending.get_mut(&pr.storage_key()) {
+            *due = Instant::now();
+        }
+        self.shared.wake.notify_all();
     }
 }
 
@@ -338,7 +395,12 @@ fn write_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
     }
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let tmp = path.with_file_name(format!(".{name}.{}.tmp", uuid::Uuid::new_v4().simple()));
-    let res = std::fs::write(&tmp, data).and_then(|_| std::fs::rename(&tmp, path));
+    let res = (|| {
+        let mut file = std::fs::OpenOptions::new().create_new(true).write(true).open(&tmp)?;
+        file.write_all(data)?;
+        file.sync_all()?;
+        std::fs::rename(&tmp, path)
+    })();
     if res.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
@@ -389,6 +451,32 @@ mod tests {
             "{text}"
         );
         assert!(text.contains(r#""viewMode":"split""#));
+    }
+
+    #[test]
+    fn failed_write_preserves_the_latest_snapshot_and_can_retry() {
+        let root = TempRoot::new();
+        let store = LocalStore::new(&root.0);
+        let pr = PRRef::new("o", "r", 1);
+        let dir = root.0.join("prs");
+        std::fs::remove_dir(&dir).unwrap();
+        std::fs::write(&dir, "not a directory").unwrap();
+
+        store.save(&pr, PRLocalState { review_body: "first".into(), ..Default::default() });
+        store.flush();
+        let (pending, error) = store.write_status(&pr);
+        assert!(pending && error.is_some());
+        assert_eq!(store.load(&pr).review_body, "first");
+        store.update(&pr, |s| s.review_body = "latest".into());
+
+        std::fs::remove_file(dir).unwrap();
+        store.retry(&pr);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while store.write_status(&pr).0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(store.write_status(&pr), (false, None));
+        assert_eq!(LocalStore::new(&root.0).load(&pr).review_body, "latest");
     }
 
     #[test]

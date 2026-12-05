@@ -132,43 +132,9 @@ pub fn find_claude() -> Result<String, ClaudeError> {
     ToolLocator::find("claude").ok_or(ClaudeError::NotInstalled)
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ClaudeError {
-    NotInstalled,
-    Failed(String),
-    BadOutput,
-}
-
-impl std::fmt::Display for ClaudeError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            ClaudeError::NotInstalled => {
-                f.write_str("The `claude` CLI was not found. Install Claude Code and sign in with `claude`.")
-            }
-            ClaudeError::Failed(s) => f.write_str(s),
-            ClaudeError::BadOutput => f.write_str("Claude returned output that could not be parsed."),
-        }
-    }
-}
-
-impl std::error::Error for ClaudeError {}
-
-#[derive(Clone, Debug, PartialEq)]
-pub enum SessionOutput {
-    Event(ClaudeEvent),
-    /// The process exited; delivered after all of its stdout events.
-    Exited { status: i32, stderr: String },
-}
+pub use crate::ai::{ProviderError as ClaudeError, Session as ClaudeSessionApi, SessionOutput};
 
 pub type OutputCallback = Arc<dyn Fn(SessionOutput) + Send + Sync + 'static>;
-
-/// What the UI needs from a Discuss session; implemented by [`ClaudeSession`] and by test fakes.
-pub trait ClaudeSessionApi: Send {
-    fn send(&self, text: &str) -> Result<(), ClaudeError>;
-    fn interrupt(&self);
-    fn terminate(&self);
-    fn set_turn_active(&self, active: bool);
-}
 
 /// The currently running process.
 struct Proc {

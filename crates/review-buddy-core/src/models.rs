@@ -648,13 +648,13 @@ pub struct PRDetail {
     #[serde(rename = "headRepoURL", default, skip_serializing_if = "Option::is_none")]
     pub head_repo_url: Option<String>,
     #[serde(default)]
-    pub viewer_can_push_to_head: bool,
-    #[serde(default)]
     pub maintainer_can_modify: bool,
     #[serde(default)]
     pub viewer_login: String,
     #[serde(default)]
     pub viewer_can_push: bool,
+    #[serde(default)]
+    pub viewer_can_push_head: bool,
     #[serde(default)]
     pub files: Vec<PRFileMeta>,
     #[serde(default)]
@@ -676,7 +676,19 @@ pub struct PRDetail {
     pub status: Option<PRMergeStatus>,
 }
 
+/// The immutable pair of commits that defines the PR diff and its line coordinates.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewRevision {
+    pub base_oid: String,
+    pub head_oid: String,
+}
+
 impl PRDetail {
+    pub fn revision(&self) -> ReviewRevision {
+        ReviewRevision { base_oid: self.base_oid.clone(), head_oid: self.head_oid.clone() }
+    }
+
     /// A detail with only the required fields set; the rest default.
     pub fn new(pr_ref: PRRef, node_id: &str, title: &str, base_ref: &str, head_ref: &str, base_oid: &str, head_oid: &str) -> Self {
         PRDetail {
@@ -695,10 +707,10 @@ impl PRDetail {
             head_repo_name_with_owner: None,
             head_repo_ssh_url: None,
             head_repo_url: None,
-            viewer_can_push_to_head: false,
             maintainer_can_modify: false,
             viewer_login: String::new(),
             viewer_can_push: false,
+            viewer_can_push_head: false,
             files: vec![],
             threads: vec![],
             pending_review_id: None,
@@ -719,14 +731,20 @@ impl PRDetail {
 
     /// Whether the app may push fixes to the PR head branch.
     pub fn can_push_fixes(&self) -> bool {
-        if self.head_repo_name_with_owner.is_none() {
+        let Some(repo) = self.head_repo_name_with_owner.as_deref() else { return false };
+        let Some((owner, name)) = repo.split_once('/') else { return false };
+        let valid = |s: &str| !s.is_empty() && s != "." && s != ".."
+            && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+        if self.state != "OPEN" || self.viewer_login.is_empty() || self.head_ref_name.is_empty()
+            || !valid(owner) || !valid(name)
+        {
             return false;
         }
         if self.is_from_fork() {
-            return self.viewer_can_push_to_head || self.viewer_login == self.author
-                || (self.viewer_can_push && self.maintainer_can_modify);
+            self.viewer_can_push_head || (self.viewer_can_push && self.maintainer_can_modify)
+        } else {
+            self.viewer_can_push
         }
-        self.viewer_can_push || self.viewer_login == self.author
     }
 }
 

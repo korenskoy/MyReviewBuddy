@@ -124,7 +124,7 @@ impl DiscussController {
         {
             return;
         }
-        if pr.is_fix_running(&self.thread_id) {
+        if pr.is_fix_running(&self.thread_id) || pr.checkout_updating || pr.push_state.is_running() {
             pr.enqueue_fix(&self.thread_id, thread.anchor, false);
             return;
         }
@@ -178,6 +178,10 @@ impl DiscussController {
         else {
             return;
         };
+        let revision = match thread.anchor.side {
+            DiffSide::Left => thread.commit_sha == detail.base_oid && thread.left_head_sha.as_ref() == Some(&detail.head_oid),
+            DiffSide::Right => thread.commit_sha == detail.head_oid && thread.status == DiscussStatus::Active,
+        }.then(|| detail.revision());
         self.draft_state = TaskState::Running("Drafting comment…".into());
         let session_id = self.reducer.session_id().map(str::to_string);
         let prompt = prompts::draft_comment(&thread.anchor);
@@ -204,8 +208,13 @@ impl DiscussController {
                     Ok(res) => {
                         let body = clean_draft(res.text.as_deref().unwrap_or(""));
                         s.with_controller(&tid, |c, _| c.draft_state = TaskState::Idle);
-                        s.start_comment(Some(thread.anchor.clone()), &body, Some("Drafted from Discuss"));
-                        s.scroll_to_anchor(&thread.anchor);
+                        let current = s.detail.as_ref().map(PRDetail::revision);
+                        if revision.is_some() && revision == current {
+                            s.scroll_to_anchor(&thread.anchor);
+                        } else {
+                            s.banner = Some("The Discuss draft belongs to an older or unknown revision. Its text is available in Review.".into());
+                        }
+                        s.start_comment_at(Some(thread.anchor.clone()), &body, Some("Drafted from Discuss"), revision);
                     }
                     Err(e) => {
                         s.with_controller(&tid, |c, _| c.draft_state = TaskState::Failed(e.to_string()));

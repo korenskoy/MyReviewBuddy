@@ -4,7 +4,7 @@
 //! (`Env` carries everything a worker needs), then post a job that applies the result
 //! to this store on the UI thread. A load generation guards against stale results.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -20,7 +20,8 @@ use review_buddy_core::diff::split::{SplitAligner, SplitPair};
 use review_buddy_core::git::worktree::{CommitInfo, Worktree};
 use review_buddy_core::github::client::{GitHubAPI, GitHubError, MergeResult};
 use review_buddy_core::highlight::lexer::{DiffHighlighter, SyntaxToken};
-use review_buddy_core::persistence::PRLocalState;
+use review_buddy_core::persistence::{PendingReview, PRLocalState, ReviewDraft};
+pub use review_buddy_core::persistence::ReviewDraftKind as ComposerKind;
 use review_buddy_core::review::keybindings::ReviewAction;
 use review_buddy_core::support::perf::Perf;
 use review_buddy_core::*;
@@ -72,33 +73,20 @@ impl DiffSelection {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum ComposerKind {
-    NewThread(CodeAnchor),
-    Reply { thread_id: String },
-    Edit { thread_id: String, comment_id: String },
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Composer {
     pub id: String,
     pub kind: ComposerKind,
     pub text: String,
-    #[serde(skip)]
+    pub revision: Option<ReviewRevision>,
     pub is_submitting: bool,
-    #[serde(skip)]
     pub error: Option<String>,
     /// Lines under the anchor, used for "Insert suggestion" and previews.
     pub anchor_lines: Vec<String>,
     /// Set when the draft came from an AI finding or Discuss conversation.
     pub origin: Option<String>,
     /// Ask the view to focus the text box once.
-    #[serde(skip)]
     pub wants_focus: bool,
-    #[serde(default)]
-    draft_head: Option<String>,
-    #[serde(default)]
-    draft_base: Option<String>,
 }
 
 impl Composer {
@@ -107,13 +95,12 @@ impl Composer {
             id: new_id(),
             kind,
             text: text.into(),
+            revision: None,
             is_submitting: false,
             error: None,
             anchor_lines: vec![],
             origin: None,
             wants_focus: true,
-            draft_head: None,
-            draft_base: None,
         }
     }
     pub fn anchor(&self) -> Option<&CodeAnchor> {
@@ -240,6 +227,13 @@ pub struct Env {
 }
 
 impl Env {
+    fn verify_revision(&self, revision: &ReviewRevision) -> Result<(), GitHubError> {
+        if self.github.revision(&self.pr_ref)? != *revision {
+            return Err(GitHubError::StaleRevision);
+        }
+        Ok(())
+    }
+
     /// Prepares (or reuses) the PR's worktree. When this call created it, the store
     /// refreshes its git state and remaps Discuss anchors.
     pub fn ensure_worktree(&self, detail: &PRDetail) -> Result<Worktree, String> {
@@ -291,15 +285,6 @@ pub fn split_lines(data: &[u8]) -> Vec<String> {
 
 // MARK: - Store
 
-#[derive(serde::Serialize, serde::Deserialize)]
-struct ReviewDraft {
-    composers: Vec<Composer>,
-    review_body: String,
-    conversation_comment: String,
-    #[serde(default)]
-    discuss_inputs: HashMap<String, String>,
-}
-
 pub struct PRStore {
     pub pr_ref: PRRef,
     pub services: Arc<Services>,
@@ -335,10 +320,12 @@ pub struct PRStore {
     pub open_thread_count_by_path: HashMap<String, usize>,
     pub composers: HashMap<String, Composer>,
     pub pending_review_id: Option<String>,
+    pending_review: Option<PendingReview>,
     pub viewed: HashSet<String>,
     pub review_body: String,
     pub conversation_comment: String,
-    draft_read_failed: bool,
+    review_body_revision: Option<ReviewRevision>,
+    pub review_event: Option<ReviewEvent>,
     pub submit_state: TaskState,
 
     // AI
@@ -363,9 +350,12 @@ pub struct PRStore {
     pub local_commits: Vec<CommitInfo>,
     pub remote_ahead: usize,
     /// PR head on GitHub as of the last update check; differs from `detail.head_oid` once pushed to.
-    pub remote_head_oid: Option<String>,
+    pub remote_revision: Option<ReviewRevision>,
     last_update_check: Option<Instant>,
     pub push_state: TaskState,
+    pub push_review: Option<PushReview>,
+    pub push_sent: bool,
+    pub checkout_updating: bool,
 
     pub highlights: HighlightCache,
     /// Side-by-side pairing for every file, computed off the UI thread after load.
@@ -374,9 +364,16 @@ pub struct PRStore {
     file_content_loads: HashSet<String>,
     /// Expand requests waiting for a file's content.
     pending_expands: Vec<(usize, Expand)>,
-    /// Wait before re-asking GitHub for a diff that doesn't match the PR's files.
-    pub stale_diff_retry_delay: Duration,
     generation: Arc<AtomicU64>,
+}
+
+pub struct PushReview {
+    pub revision: ReviewRevision,
+    pub repository: String,
+    pub branch: String,
+    pub sha: String,
+    pub commits: Vec<CommitInfo>,
+    pub patches: HashMap<String, Option<Result<String, String>>>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -415,10 +412,12 @@ impl PRStore {
             open_thread_count_by_path: HashMap::new(),
             composers: HashMap::new(),
             pending_review_id: None,
+            pending_review: None,
             viewed: HashSet::new(),
             review_body: String::new(),
             conversation_comment: String::new(),
-            draft_read_failed: false,
+            review_body_revision: None,
+            review_event: None,
             submit_state: TaskState::Idle,
             discuss_threads: HashMap::new(),
             controllers: HashMap::new(),
@@ -435,15 +434,17 @@ impl PRStore {
             wt: Arc::new(WorktreeCell::default()),
             local_commits: vec![],
             remote_ahead: 0,
-            remote_head_oid: None,
+            remote_revision: None,
             last_update_check: None,
             push_state: TaskState::Idle,
+            push_review: None,
+            push_sent: false,
+            checkout_updating: false,
             highlights: HighlightCache::default(),
             split_pairs: None,
             file_content_cache: HashMap::new(),
             file_content_loads: HashSet::new(),
             pending_expands: vec![],
-            stale_diff_retry_delay: Duration::from_millis(1500),
             generation: Arc::new(AtomicU64::new(0)),
         }
     }
@@ -483,16 +484,18 @@ impl PRStore {
 
     /// `load`, then `then` once the new diff is installed (or the load failed).
     pub fn load_then(&mut self, then: impl FnOnce(&mut PRStore) + Send + 'static) {
+        if self.review_mutation_running() {
+            self.banner = Some("Wait for the review action to finish before refreshing.".into());
+            return;
+        }
         let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         self.load_state = LoadState::Loading("Loading pull request…".into());
         if generation == 1 {
             let local = self.services.store.load(&self.pr_ref);
             self.custom_review_order = local.review_order.clone();
             self.apply_local(local);
-            self.load_review_draft();
         }
         let env = self.env();
-        let retry_delay = self.stale_diff_retry_delay;
         let start = Instant::now();
         let then: Box<dyn FnOnce(&mut PRStore) + Send> = Box::new(then);
         let then = Arc::new(Mutex::new(Some(then)));
@@ -503,77 +506,59 @@ impl PRStore {
         };
         self.spawner.spawn(move || {
             let superseded = || env.generation.load(Ordering::SeqCst) != generation;
-            let (detail, diff) = std::thread::scope(|sc| {
-                let d = sc.spawn(|| env.github.diff(&env.pr_ref));
-                let detail = env.github.pull_request(&env.pr_ref);
-                (detail, d.join().unwrap_or(Err(GitHubError::InvalidResponse)))
-            });
             let fail = |e: String| -> Job {
                 let run_then = run_then.clone();
                 with_pr(&env.pr_ref, move |s| {
                     if s.generation.load(Ordering::SeqCst) == generation {
                         s.load_state = LoadState::Failed(e);
+                        run_then(s);
                     }
-                    run_then(s);
                 })
             };
-            let detail = match detail {
-                Ok(d) => d,
+            let detail = match env.github.pull_request(&env.pr_ref) {
+                Ok(detail) => detail,
                 Err(e) => return fail(e.to_string()),
             };
-            if superseded() {
-                return job(|_| {});
-            }
-            // Show the PR's header and threads while the diff is still on its way.
-            {
-                let d = detail.clone();
+            let mut source = "GitHub API";
+            let parse = |data| Perf::shared().measure("diff.parse", || UnifiedDiffParser::parse_bytes(data));
+            let parsed = match env.github.diff(&detail) {
+                Ok(data) => Some(parse(data)),
+                Err(GitHubError::DiffTooLarge) => None,
+                Err(e) => return fail(e.to_string()),
+            };
+            let parsed = if let Some(diff) = parsed.filter(|diff| diff_matches(diff, &detail)) {
+                diff
+            } else {
+                if superseded() {
+                    return job(|_| {});
+                }
                 env.post(move |s| {
                     if s.generation.load(Ordering::SeqCst) == generation {
-                        s.apply_detail(d);
+                        s.load_state = LoadState::Loading("Preparing the exact diff with Git…".into());
                     }
                 });
-            }
-            let mut source = "GitHub API".to_string();
-            let data = match diff {
-                Ok(d) => d,
-                Err(GitHubError::DiffTooLarge) => {
-                    env.post(|s| s.load_state = LoadState::Loading("Large diff — preparing local checkout…".into()));
-                    let existed = env.wt.state().worktree().is_some();
-                    let wt = match env.ensure_worktree(&detail) {
-                        Ok(w) => w,
-                        Err(e) => return fail(e),
-                    };
-                    let w = env.worktrees.clone().unwrap();
-                    // A checkout made earlier has the head it was made with; get the current one.
-                    if existed {
-                        if let Err(e) = w.fetch_pr(&wt.repo_dir, &detail) {
-                            return fail(e);
-                        }
-                    }
-                    // Pinned to the head `detail` describes; the branch tip may have moved on since.
-                    let base = format!("refs/review-buddy/base-{}", env.pr_ref.number);
-                    source = "local git".into();
-                    match w.diff(&wt.repo_dir, &base, &detail.head_oid) {
-                        Ok(d) => d,
-                        Err(_) => match w.diff(&wt.repo_dir, &base, &wt.remote_head_ref) {
-                            Ok(d) => d,
-                            Err(e) => return fail(e),
-                        },
-                    }
+                let w = match &env.worktrees {
+                    Some(w) => w,
+                    None => return fail("Git is required to load the complete diff.".into()),
+                };
+                let wt = match env.ensure_worktree(&detail) {
+                    Ok(wt) => wt,
+                    Err(e) => return fail(e),
+                };
+                if let Err(e) = w.fetch_pr(&wt.repo_dir, &detail) {
+                    return fail(e);
                 }
-                Err(e) => return fail(e.to_string()),
+                source = "local git";
+                match w.diff(&wt.repo_dir, &detail.base_oid, &detail.head_oid) {
+                    Ok(data) => parse(data),
+                    Err(e) => return fail(format!("Could not load the exact PR revision. Refresh to retry. {e}")),
+                }
             };
-            let mut parsed = Perf::shared().measure("diff.parse", || UnifiedDiffParser::parse_bytes(data));
-            if superseded() {
-                return job(|_| {});
+            if !diff_matches(&parsed, &detail) {
+                return fail("The diff is incomplete for this PR revision. Refresh to retry.".into());
             }
-            // Right after a push GitHub's diff endpoint can still serve the previous head
-            // while GraphQL already has the new one. Their file lists then disagree: retry once.
-            if source == "GitHub API" && !diff_matches(&parsed, &detail) {
-                std::thread::sleep(retry_delay);
-                if let Ok(again) = env.github.diff(&env.pr_ref) {
-                    parsed = UnifiedDiffParser::parse_bytes(again);
-                }
+            if let Err(e) = env.verify_revision(&detail.revision()) {
+                return fail(e.to_string());
             }
             let diff = Arc::new(parsed);
             let pairs: Vec<Vec<SplitPair>> = diff.files.iter().map(SplitAligner::align_file).collect();
@@ -582,7 +567,7 @@ impl PRStore {
                     return;
                 }
                 s.apply_detail(detail);
-                s.diff_source = source;
+                s.diff_source = source.into();
                 s.install_diff(diff);
                 s.split_pairs = Some(Arc::new(pairs));
                 s.apply_file_order();
@@ -591,14 +576,18 @@ impl PRStore {
                 s.remap_discuss_threads();
                 s.clean_up_worktree_if_closed();
                 s.auto_run_ai();
+                s.run_next_queued_fix();
                 run_then(s);
             })
         });
     }
 
     fn apply_detail(&mut self, detail: PRDetail) {
-        self.remote_head_oid = None;
+        self.remote_revision = None;
         self.pending_review_id = detail.pending_review_id.clone();
+        if self.pending_review.as_ref().map(|p| &p.id) != self.pending_review_id.as_ref() {
+            self.pending_review = None;
+        }
         self.set_threads(detail.threads.iter().map(|t| (t.id.clone(), t.clone())).collect());
         self.viewed = detail.files.iter().filter(|f| f.viewed == ViewedState::Viewed).map(|f| f.path.clone()).collect();
         self.detail = Some(detail);
@@ -639,17 +628,25 @@ impl PRStore {
         self.summary = local.summary;
         self.findings_head_sha = local.pre_review.as_ref().and_then(|p| p.head_sha.clone());
         self.findings = local.pre_review.map(|p| p.findings).unwrap_or_default().into_iter().map(|f| (f.id.clone(), f)).collect();
-        self.fix_requests = local
-            .fix_requests
-            .into_iter()
-            .map(|mut f| {
-                if matches!(f.status, FixStatus::Running | FixStatus::Queued) {
-                    f.status = FixStatus::Failed;
-                    f.error = Some("Interrupted".into());
-                }
-                f
-            })
-            .collect();
+        self.fix_requests = local.fix_requests;
+        self.pending_review = local.pending_review;
+        self.review_body = local.review_body;
+        self.conversation_comment = local.conversation_comment;
+        for (id, input) in local.discuss_inputs {
+            if self.discuss_threads.contains_key(&id) {
+                self.controller(&id).input = input;
+            }
+        }
+        self.review_body_revision = local.review_body_revision;
+        self.review_event = local.review_event;
+        self.composers = local.review_drafts.into_iter().map(|d| {
+            let c = Composer {
+                id: d.id, kind: d.kind, text: d.text, revision: d.revision,
+                is_submitting: false, error: None, anchor_lines: d.anchor_lines,
+                origin: d.origin, wants_focus: false,
+            };
+            (c.id.clone(), c)
+        }).collect();
     }
 
     /// Reloads the PR from GitHub and brings the local checkout up to date with it.
@@ -676,10 +673,8 @@ impl PRStore {
 
     /// New commits on GitHub that this view (diff, checkout) doesn't have yet.
     pub fn is_outdated(&self) -> bool {
-        match (&self.remote_head_oid, &self.detail) {
-            (Some(r), Some(d)) => *r != d.head_oid,
-            _ => false,
-        }
+        self.remote_revision.as_ref().zip(self.detail.as_ref())
+            .is_some_and(|(remote, detail)| *remote != detail.revision())
     }
 
     /// Polls GitHub's PR head (cheap) so the UI can offer a refresh; at most every 30 s unless forced.
@@ -692,12 +687,13 @@ impl PRStore {
         }
         self.last_update_check = Some(Instant::now());
         let env = self.env();
+        let generation = env.generation.load(Ordering::SeqCst);
         self.spawner.spawn(move || {
-            let oid = env.github.head_oid(&env.pr_ref);
+            let revision = env.github.revision(&env.pr_ref);
             with_pr(&env.pr_ref, move |s| {
-                if let Ok(oid) = oid {
-                    if s.load_state == LoadState::Loaded && s.remote_head_oid.as_ref() != Some(&oid) {
-                        s.remote_head_oid = Some(oid);
+                if s.generation.load(Ordering::SeqCst) == generation {
+                    if let Ok(revision) = revision {
+                        s.remote_revision = Some(revision);
                     }
                 }
             })
@@ -735,7 +731,8 @@ impl PRStore {
         });
         for t in threads {
             // Outdated threads have no current line; -1 sends them to the end of the file.
-            add(&t.path, InlineBlockRef::new(t.id.clone(), InlineBlockKind::ReviewThread, t.side, t.line.unwrap_or(-1)));
+            let line = if t.is_outdated { -1 } else { t.line.unwrap_or(-1) };
+            add(&t.path, InlineBlockRef::new(t.id.clone(), InlineBlockKind::ReviewThread, t.side, line));
         }
         let mut findings: Vec<&AIFinding> = self.findings.values().filter(|f| f.state == FindingState::Open).collect();
         findings.sort_by(|a, b| (a.severity, &a.path, a.start_line).cmp(&(b.severity, &b.path, b.start_line)));
@@ -751,7 +748,7 @@ impl PRStore {
         let mut cs: Vec<&Composer> = self.composers.values().collect();
         cs.sort_by(|a, b| a.id.cmp(&b.id));
         for c in cs {
-            if let Some(a) = c.anchor() {
+            if let Some(a) = c.anchor().filter(|_| !self.draft_is_stale(c)) {
                 add(&a.path, InlineBlockRef::new(c.id.clone(), InlineBlockKind::Composer, a.side, a.end_line));
             }
         }
@@ -958,7 +955,7 @@ impl PRStore {
         if self.file_content_cache.contains_key(&path) {
             return;
         }
-        let key = format!("{}:{}", detail.head_oid, path);
+        let key = format!("{}:{}:{}:{path}", self.generation.load(Ordering::SeqCst), detail.base_oid, detail.head_oid);
         if !self.file_content_loads.insert(key.clone()) {
             return;
         }
@@ -986,10 +983,12 @@ impl PRStore {
                 }
             }
             with_pr(&env.pr_ref, move |s| {
-                s.file_content_loads.remove(&key);
-                // The PR was reloaded meanwhile: this content may belong to an older head.
-                let same = s.diff.as_ref().map(|d| Arc::ptr_eq(d, &diff)).unwrap_or(false)
-                    && s.detail.as_ref().map(|d| d.head_oid == detail.head_oid).unwrap_or(false);
+                if !s.file_content_loads.remove(&key)
+                    || s.detail.as_ref().is_none_or(|d| d.revision() != detail.revision())
+                {
+                    return;
+                }
+                let Some(file) = s.diff.as_ref().and_then(|d| d.file_index(&path)) else { return };
                 if let Some(e) = error {
                     s.banner = Some(format!("Couldn't load {path}: {e}"));
                 }
@@ -997,9 +996,6 @@ impl PRStore {
                     s.pending_expands.retain(|(f, _)| *f != file);
                     return;
                 };
-                if !same {
-                    return;
-                }
                 s.file_content_cache.insert(path, lines);
                 let pending: Vec<_> = s.pending_expands.iter().filter(|(f, _)| *f == file).map(|(_, e)| *e).collect();
                 s.pending_expands.retain(|(f, _)| *f != file);
@@ -1112,7 +1108,7 @@ impl PRStore {
         let Some(diff) = &self.diff else { return vec![] };
         let Some(fi) = diff.file_index(&anchor.path) else { return vec![] };
         let f = &diff.files[fi];
-        let mut by_line: HashMap<i64, String> = HashMap::new();
+        let mut by_line = BTreeMap::new();
         for l in f.lines.iter().filter(|l| l.kind != LineKind::NoNewline) {
             let n = l.line_number(anchor.side) as i64;
             let on_side = if anchor.side == DiffSide::Right { l.kind != LineKind::Deletion } else { l.kind != LineKind::Addition };
@@ -1122,38 +1118,42 @@ impl PRStore {
         }
         if anchor.side == DiffSide::Right {
             if let Some(content) = self.file_content_cache.get(&anchor.path) {
-                for n in anchor.start_line..=anchor.end_line {
-                    if !by_line.contains_key(&n) && n >= 1 && n as usize <= content.len() {
-                        by_line.insert(n, content[n as usize - 1].clone());
-                    }
+                for n in anchor.start_line.max(1)..=anchor.end_line.min(content.len() as i64) {
+                    by_line.entry(n).or_insert_with(|| content[n as usize - 1].clone());
                 }
             }
         }
-        (anchor.start_line..=anchor.end_line).filter_map(|n| by_line.remove(&n)).collect()
+        by_line.into_values().collect()
     }
 
     // MARK: - Comments
 
     pub fn start_comment(&mut self, anchor: Option<CodeAnchor>, text: &str, origin: Option<&str>) {
+        self.start_comment_at(anchor, text, origin, self.detail.as_ref().map(PRDetail::revision));
+    }
+
+    pub fn start_comment_at(&mut self, anchor: Option<CodeAnchor>, text: &str, origin: Option<&str>, revision: Option<ReviewRevision>) {
         let Some(anchor) = anchor.or_else(|| self.selection.as_ref().map(|s| s.anchor())) else { return };
         // Reuse an open composer on the same anchor.
-        let draft_head = self.detail.as_ref().map(|d| d.head_oid.clone());
-        let draft_base = self.detail.as_ref().map(|d| d.base_oid.clone());
-        if let Some(existing) = self.composers.values_mut().find(|c| {
-            c.anchor() == Some(&anchor) && c.draft_head == draft_head && c.draft_base == draft_base
-        }) {
-            if !text.is_empty() {
+        if let Some(existing) = self.composers.values_mut().find(|c| c.anchor() == Some(&anchor)
+            && c.revision == revision && !c.is_submitting && (text.is_empty() || c.text.is_empty() || c.text == text))
+        {
+            if existing.text.is_empty() && !text.is_empty() {
                 existing.text = text.to_string();
+                existing.origin = origin.map(str::to_string);
             }
             existing.wants_focus = true;
+            self.persist();
             return;
         }
         let mut c = Composer::new(ComposerKind::NewThread(anchor.clone()), text);
-        c.draft_head = draft_head;
-        c.draft_base = draft_base;
-        c.anchor_lines = self.lines_for(&anchor);
+        c.revision = revision;
+        if !self.draft_is_stale(&c) {
+            c.anchor_lines = self.lines_for(&anchor);
+        }
         c.origin = origin.map(str::to_string);
         self.composers.insert(c.id.clone(), c);
+        self.persist();
         self.selection = None;
         self.rebuild_layout(true);
     }
@@ -1183,57 +1183,99 @@ impl PRStore {
         if self.composer_for_reply(thread_id).is_some() {
             return;
         }
-        let c = Composer::new(ComposerKind::Reply { thread_id: thread_id.into() }, "");
+        let mut c = Composer::new(ComposerKind::Reply { thread_id: thread_id.into() }, "");
+        c.revision = self.detail.as_ref().map(PRDetail::revision);
         self.composers.insert(c.id.clone(), c);
+        self.persist();
         self.rebuild_layout(true);
     }
 
     pub fn start_edit(&mut self, thread_id: &str, comment: &ReviewComment) {
-        let c = Composer::new(
+        let mut c = Composer::new(
             ComposerKind::Edit { thread_id: thread_id.into(), comment_id: comment.id.clone() },
             comment.body.clone(),
         );
+        c.revision = self.detail.as_ref().map(PRDetail::revision);
         self.composers.insert(c.id.clone(), c);
+        self.persist();
         self.rebuild_layout(true);
     }
 
     pub fn composer_for_reply(&self, thread_id: &str) -> Option<&Composer> {
-        self.composers.values().find(|c| matches!(&c.kind, ComposerKind::Reply { thread_id: t } if t == thread_id))
+        self.composers.values().find(|c| !self.draft_is_stale(c) && matches!(&c.kind, ComposerKind::Reply { thread_id: t } if t == thread_id))
     }
 
     pub fn composer_for_edit(&self, comment_id: &str) -> Option<&Composer> {
-        self.composers.values().find(|c| matches!(&c.kind, ComposerKind::Edit { comment_id: x, .. } if x == comment_id))
+        self.composers.values().find(|c| !self.draft_is_stale(c) && matches!(&c.kind, ComposerKind::Edit { comment_id: x, .. } if x == comment_id))
     }
 
     pub fn update_composer(&mut self, id: &str, text: String) {
         if let Some(c) = self.composers.get_mut(id) {
             c.text = text;
+            self.persist();
         }
     }
 
     pub fn cancel_composer(&mut self, id: &str) {
+        if self.composers.get(id).is_some_and(|c| c.is_submitting) {
+            return;
+        }
         self.composers.remove(id);
+        self.persist();
         self.rebuild_layout(true);
+    }
+
+    pub fn draft_is_stale(&self, c: &Composer) -> bool {
+        match (&c.revision, &self.detail) {
+            (Some(revision), Some(detail)) => *revision != detail.revision(),
+            (None, None) => false, // Synthetic diff without a GitHub PR.
+            _ => true,
+        }
+    }
+
+    pub fn detached_draft(&self, c: &Composer) -> bool {
+        self.draft_is_stale(c) || match &c.kind {
+            ComposerKind::NewThread(a) => self.diff.as_ref().is_none_or(|d| d.file_index(&a.path).is_none()),
+            ComposerKind::Reply { thread_id } => !self.threads.contains_key(thread_id),
+            ComposerKind::Edit { thread_id, comment_id } => self.threads.get(thread_id)
+                .is_none_or(|t| !t.comments.iter().any(|c| c.id == *comment_id)),
+        }
+    }
+
+    pub fn review_mutation_running(&self) -> bool {
+        self.submit_state.is_running() || self.composers.values().any(|c| c.is_submitting)
+    }
+
+    fn pending_review_is_stale(&self, revision: &ReviewRevision) -> bool {
+        self.pending_review_id.as_ref().is_some_and(|id| {
+            self.pending_review.as_ref().is_none_or(|p| p.id != *id || p.revision != *revision)
+        })
+    }
+
+    fn review_revision_ready(&self) -> bool {
+        self.load_state == LoadState::Loaded && self.diff.is_some() && self.detail.is_some() && !self.is_outdated()
     }
 
     /// Posts the composer. `single` publishes it right away instead of adding it to the
     /// pending review (only offered while there is no pending review, as on GitHub).
     pub fn submit_composer(&mut self, id: &str, single: bool) {
         let Some(detail) = self.detail.clone() else { return };
-        // One composer at a time may create the pending review.
-        let creating_review = self.pending_review_id.is_none()
-            && self.composers.values().any(|c| c.is_submitting && !matches!(c.kind, ComposerKind::Edit { .. }));
-        let Some(c) = self.composers.get_mut(id) else { return };
-        if c.text.trim().is_empty() || c.is_submitting
-            || (!single && creating_review && !matches!(c.kind, ComposerKind::Edit { .. }))
-        {
+        if self.review_mutation_running() {
             return;
         }
-        if matches!(c.kind, ComposerKind::NewThread(_))
-            && (c.draft_head.as_ref().is_some_and(|sha| sha != &detail.head_oid)
-                || c.draft_base.as_ref().is_some_and(|sha| sha != &detail.base_oid))
+        let revision = detail.revision();
+        let ready = self.review_revision_ready();
+        let pending_stale = self.pending_review_is_stale(&revision);
+        let Some(c) = self.composers.get(id) else { return };
+        if c.text.trim().is_empty() {
+            return;
+        }
+        let has_location = !self.detached_draft(c);
+        let c = self.composers.get_mut(id).unwrap();
+        if !ready || !has_location || c.revision.as_ref() != Some(&revision)
+            || (pending_stale && (!single || matches!(c.kind, ComposerKind::Edit { .. })))
         {
-            c.error = Some("This draft belongs to an earlier revision. Copy its text to a new comment.".into());
+            c.error = Some("This draft or pending review is from an older or unknown revision. Refresh before publishing.".into());
             return;
         }
         c.is_submitting = true;
@@ -1251,12 +1293,16 @@ impl PRStore {
         self.spawner.spawn(move || {
             let gh = &env.github;
             let mut created_review = None;
-            let ensure_review = || -> Result<String, GitHubError> {
-                if let Some(id) = pending {
-                    return Ok(id);
-                }
-                let id = gh.start_review(&detail.node_id)?;
-                created_review = Some(id.clone());
+            let mut ensure_review = || -> Result<String, GitHubError> {
+                let id = match pending.clone() {
+                    Some(id) => id,
+                    None => {
+                        let id = gh.start_review(&detail.node_id, &revision.head_oid)?;
+                        created_review = Some(PendingReview { id: id.clone(), revision: revision.clone() });
+                        id
+                    }
+                };
+                env.verify_revision(&revision)?;
                 Ok(id)
             };
             enum Done {
@@ -1265,36 +1311,40 @@ impl PRStore {
                 Reply(String, ReviewComment),
                 Edited(String, ReviewComment),
             }
-            let r: Result<Done, GitHubError> = (|| match &c.kind {
-                ComposerKind::NewThread(anchor) if single => {
-                    gh.add_single_comment(&env.pr_ref, &detail.head_oid, anchor, &c.text)?;
-                    Ok(Done::Published)
-                }
-                ComposerKind::Reply { thread_id } if single => match first_db_id {
-                    Some(db) => {
-                        gh.reply_single(&env.pr_ref, thread_id, db, &c.text)?;
+            let r: Result<Done, GitHubError> = (|| {
+                env.verify_revision(&revision)?;
+                match &c.kind {
+                    ComposerKind::NewThread(anchor) if single => {
+                        gh.add_single_comment(&env.pr_ref, &detail.head_oid, anchor, &c.text)?;
                         Ok(Done::Published)
                     }
-                    // No REST id (shouldn't happen for GitHub data): a reply outside a review.
-                    None => Ok(Done::Reply(thread_id.clone(), gh.reply(thread_id, None, &c.text)?)),
-                },
-                ComposerKind::NewThread(anchor) => {
-                    let review = ensure_review()?;
-                    let t = gh.add_thread(&detail.node_id, &review, anchor, &c.text)?;
-                    Ok(Done::Thread(t))
-                }
-                ComposerKind::Reply { thread_id } => {
-                    let review = ensure_review()?;
-                    let comment = gh.reply(thread_id, Some(&review), &c.text)?;
-                    Ok(Done::Reply(thread_id.clone(), comment))
-                }
-                ComposerKind::Edit { thread_id, comment_id } => {
-                    Ok(Done::Edited(thread_id.clone(), gh.update_comment(comment_id, &c.text)?))
+                    ComposerKind::Reply { thread_id } if single => match first_db_id {
+                        Some(db) => {
+                            gh.reply_single(&env.pr_ref, thread_id, db, &c.text)?;
+                            Ok(Done::Published)
+                        }
+                        // No REST id (shouldn't happen for GitHub data): a reply outside a review.
+                        None => Ok(Done::Reply(thread_id.clone(), gh.reply(thread_id, None, &c.text)?)),
+                    },
+                    ComposerKind::NewThread(anchor) => {
+                        let review = ensure_review()?;
+                        let t = gh.add_thread(&detail.node_id, &review, anchor, &c.text)?;
+                        Ok(Done::Thread(t))
+                    }
+                    ComposerKind::Reply { thread_id } => {
+                        let review = ensure_review()?;
+                        let comment = gh.reply(thread_id, Some(&review), &c.text)?;
+                        Ok(Done::Reply(thread_id.clone(), comment))
+                    }
+                    ComposerKind::Edit { thread_id, comment_id } => {
+                        Ok(Done::Edited(thread_id.clone(), gh.update_comment(comment_id, &c.text)?))
+                    }
                 }
             })();
             with_pr(&env.pr_ref, move |s| {
                 if let Some(review) = created_review {
-                    s.pending_review_id = Some(review);
+                    s.pending_review_id = Some(review.id.clone());
+                    s.pending_review = Some(review);
                 }
                 match r {
                     Ok(done) => {
@@ -1327,6 +1377,7 @@ impl PRStore {
                         }
                     }
                 }
+                s.persist();
             })
         });
     }
@@ -1349,6 +1400,10 @@ impl PRStore {
 
     /// Applies a fresh fetch after a single comment: its thread, and the conversation.
     fn apply_reloaded_threads(&mut self, d: PRDetail) {
+        if self.detail.as_ref().is_none_or(|current| current.revision() != d.revision()) {
+            self.remote_revision = Some(d.revision());
+            return;
+        }
         self.set_threads(d.threads.iter().map(|t| (t.id.clone(), t.clone())).collect());
         if let Some(det) = &mut self.detail {
             det.threads = d.threads.clone();
@@ -1426,18 +1481,57 @@ impl PRStore {
         self.threads.values().map(|t| t.comments.iter().filter(|c| c.is_pending).count()).sum()
     }
 
+    pub fn update_review_body(&mut self, body: String) {
+        if self.review_body.is_empty() || body.is_empty() {
+            self.review_body_revision = self.detail.as_ref().map(PRDetail::revision);
+        }
+        self.review_body = body;
+        self.persist();
+    }
+
+    pub fn review_publish_problem(&self) -> Option<&'static str> {
+        let Some(detail) = self.detail.as_ref().filter(|_| self.review_revision_ready()) else {
+            return Some("Refresh the pull request before submitting a review.");
+        };
+        let revision = detail.revision();
+        if self.pending_review_is_stale(&revision) {
+            return Some("The pending review belongs to an older or unknown revision. Copy its text before discarding it.");
+        }
+        if !self.review_body.is_empty() && self.review_body_revision.as_ref() != Some(&revision) {
+            return Some("The review text belongs to an older revision. Copy it into a new review after checking the diff.");
+        }
+        None
+    }
+
     /// Submits the pending review; `done(true)` on success.
     pub fn submit_review(&mut self, event: ReviewEvent, done: impl FnOnce(&mut PRStore, bool) + Send + 'static) {
+        if self.review_mutation_running() {
+            done(self, false);
+            return;
+        }
+        if let Some(problem) = self.review_publish_problem() {
+            self.submit_state = TaskState::Failed(problem.into());
+            done(self, false);
+            return;
+        }
+        let detail = self.detail.clone().unwrap();
+        let revision = detail.revision();
         self.submit_state = TaskState::Running("Submitting…".into());
-        let Some(detail) = self.detail.clone() else { return };
         let pending = self.pending_review_id.clone();
         let body = self.review_body.clone();
         let env = self.env();
         self.spawner.spawn(move || {
+            let mut created_review = None;
             let r = (|| {
+                env.verify_revision(&revision)?;
                 let id = match pending {
                     Some(id) => id,
-                    None => env.github.start_review(&detail.node_id)?,
+                    None => {
+                        let id = env.github.start_review(&detail.node_id, &revision.head_oid)?;
+                        created_review = Some(PendingReview { id: id.clone(), revision: revision.clone() });
+                        env.verify_revision(&revision)?;
+                        id
+                    }
                 };
                 env.github.submit_review(&id, event, &body)
             })();
@@ -1446,7 +1540,10 @@ impl PRStore {
             with_pr(&env.pr_ref, move |s| match r {
                 Ok(()) => {
                     s.pending_review_id = None;
+                    s.pending_review = None;
                     s.review_body.clear();
+                    s.review_body_revision = None;
+                    s.review_event = None;
                     for t in s.threads.values_mut() {
                         for c in &mut t.comments {
                             c.is_pending = false;
@@ -1458,9 +1555,15 @@ impl PRStore {
                         s.apply_conversation(&d);
                     }
                     s.layout_version += 1;
+                    s.persist();
                     done(s, true);
                 }
                 Err(e) => {
+                    if let Some(review) = created_review {
+                        s.pending_review_id = Some(review.id.clone());
+                        s.pending_review = Some(review);
+                        s.persist();
+                    }
                     s.submit_state = TaskState::Failed(e.to_string());
                     done(s, false);
                 }
@@ -1469,13 +1572,18 @@ impl PRStore {
     }
 
     pub fn discard_pending_review(&mut self) {
+        if self.review_mutation_running() {
+            return;
+        }
         let Some(id) = self.pending_review_id.clone() else { return };
+        self.submit_state = TaskState::Running("Discarding…".into());
         let env = self.env();
         self.spawner.spawn(move || {
             let r = env.github.delete_review(&id);
             with_pr(&env.pr_ref, move |s| match r {
                 Ok(()) => {
                     s.pending_review_id = None;
+                    s.pending_review = None;
                     s.submit_state = TaskState::Idle;
                     s.threads.retain(|_, t| !t.is_pending());
                     for t in s.threads.values_mut() {
@@ -1483,8 +1591,9 @@ impl PRStore {
                     }
                     s.recompute_thread_counts();
                     s.rebuild_layout(true);
+                    s.persist();
                 }
-                Err(e) => s.banner = Some(format!("Couldn't discard review: {e}")),
+                Err(e) => s.submit_state = TaskState::Failed(format!("Couldn't discard review: {e}")),
             })
         });
     }
@@ -1601,6 +1710,10 @@ impl PRStore {
         self.options.collapsed = self.options.collapsed.iter().map(|&i| new_index[i]).collect();
         self.options.force_loaded = self.options.force_loaded.iter().map(|&i| new_index[i]).collect();
         self.options.expanded_below = self.options.expanded_below.iter().map(|(&k, &v)| (new_index[k], v)).collect();
+        self.options.below_complete = self.options.below_complete.iter().map(|&i| new_index[i]).collect();
+        for (file, _) in &mut self.pending_expands {
+            *file = new_index[*file];
+        }
         self.options.expanded_above = self
             .options
             .expanded_above
@@ -1634,13 +1747,16 @@ impl PRStore {
     /// Posts a PR comment (GitHub's Conversation tab). `done` gets an error message on failure.
     pub fn add_conversation_comment(&mut self, body: &str, done: impl FnOnce(&mut PRStore, Option<String>) + Send + 'static) {
         let text = body.trim().to_string();
-        let Some(d) = self.detail.clone() else { return };
         if text.is_empty() {
             return;
         }
+        let Some(d) = self.detail.clone().filter(|_| self.review_revision_ready()) else {
+            done(self, Some(GitHubError::StaleRevision.to_string()));
+            return;
+        };
         let env = self.env();
         self.spawner.spawn(move || {
-            let r = env.github.add_comment(&d.node_id, &text);
+            let r = env.verify_revision(&d.revision()).and_then(|_| env.github.add_comment(&d.node_id, &text));
             with_pr(&env.pr_ref, move |s| match r {
                 Ok(c) => {
                     if let Some(det) = &mut s.detail {
@@ -1660,10 +1776,15 @@ impl PRStore {
         bypass_rules: bool,
         done: impl FnOnce(&mut PRStore, Option<String>) + Send + 'static,
     ) {
-        let Some(d) = self.detail.clone() else { return };
+        let Some(d) = self.detail.clone().filter(|_| self.review_revision_ready()) else {
+            done(self, Some(GitHubError::StaleRevision.to_string()));
+            return;
+        };
         let env = self.env();
         self.spawner.spawn(move || {
-            let r = env.github.merge_pull_request(&env.pr_ref, &d.node_id, method, &d.head_oid, bypass_rules);
+            let r = env.verify_revision(&d.revision()).and_then(|_| {
+                env.github.merge_pull_request(&env.pr_ref, &d.node_id, method, &d.head_oid, bypass_rules)
+            });
             with_pr(&env.pr_ref, move |s| match r {
                 Ok(m) => {
                     match m {
@@ -1792,6 +1913,11 @@ impl PRStore {
             return;
         };
         let detail = self.detail.clone();
+        let update_checkout = update_checkout && detail.is_some() && !self.checkout_updating
+            && !self.is_fix_running("") && !self.push_state.is_running();
+        if update_checkout {
+            self.checkout_updating = true;
+        }
         let env = self.env();
         self.spawner.spawn(move || {
             if let Some(d) = &detail {
@@ -1804,68 +1930,157 @@ impl PRStore {
             let commits = w.local_commits(&wt).unwrap_or_default();
             let ahead = w.remote_ahead(&wt).unwrap_or(0);
             with_pr(&env.pr_ref, move |s| {
+                if update_checkout {
+                    s.checkout_updating = false;
+                }
                 s.local_commits = commits;
                 s.remote_ahead = ahead;
                 then(s);
+                s.run_next_queued_fix();
+            })
+        });
+    }
+
+    pub fn prepare_push_review(&mut self) {
+        if self.push_state.is_running() {
+            return;
+        }
+        self.push_review = None;
+        self.push_sent = false;
+        let (Some(wt), Some(w), Some(detail)) = (self.worktree(), self.services.worktrees.clone(), self.detail.clone()) else {
+            self.push_state = TaskState::Failed("No local checkout to review.".into());
+            return;
+        };
+        if let Some(reason) = self.push_disabled_reason() {
+            self.push_state = TaskState::Failed(reason);
+            return;
+        }
+        self.push_state = TaskState::Running("Reading local commits…".into());
+        let env = self.env();
+        self.spawner.spawn(move || {
+            let r = (|| {
+                let sha = w.head_sha(&wt)?;
+                let commits = w.commits_between(&wt, &detail.head_oid, &sha)?;
+                if commits.first().is_none_or(|c| c.sha != sha) {
+                    return Err("No local commits to push.".into());
+                }
+                Ok(PushReview {
+                    revision: detail.revision(), repository: detail.head_repo_name_with_owner.unwrap(),
+                    branch: detail.head_ref_name, sha, commits, patches: HashMap::new(),
+                })
+            })();
+            with_pr(&env.pr_ref, move |s| {
+                match r {
+                    Ok(plan) => {
+                        s.push_review = Some(plan);
+                        s.push_state = TaskState::Idle;
+                    }
+                    Err(e) => s.push_state = TaskState::Failed(e),
+                }
+                s.run_next_queued_fix();
+            })
+        });
+    }
+
+    pub fn request_commit_patch(&mut self, sha: String) {
+        let (Some(wt), Some(w), Some(plan)) = (self.worktree(), self.services.worktrees.clone(), &mut self.push_review) else { return };
+        if plan.patches.contains_key(&sha) || !plan.commits.iter().any(|c| c.sha == sha) {
+            return;
+        }
+        plan.patches.insert(sha.clone(), None);
+        let env = self.env();
+        self.spawner.spawn(move || {
+            let r = w.commit_diff(&wt, &sha).map(|p| String::from_utf8_lossy(&p).into_owned());
+            with_pr(&env.pr_ref, move |s| {
+                if let Some(p) = s.push_review.as_mut().and_then(|p| p.patches.get_mut(&sha)) {
+                    *p = Some(r);
+                }
             })
         });
     }
 
     pub fn push(&mut self, done: impl FnOnce(&mut PRStore, bool) + Send + 'static) {
-        let (Some(wt), Some(w), Some(detail)) = (self.worktree(), self.services.worktrees.clone(), self.detail.clone()) else {
+        let (Some(wt), Some(w), Some(plan)) = (self.worktree(), self.services.worktrees.clone(), self.push_review.take()) else {
             done(self, false);
             return;
         };
-        self.push_state = TaskState::Running("Pushing…".into());
+        if let Some(reason) = self.push_disabled_reason() {
+            self.push_state = TaskState::Failed(reason);
+            done(self, false);
+            return;
+        }
+        self.push_state = TaskState::Running("Pushing the confirmed commit…".into());
         let env = self.env();
         self.spawner.spawn(move || {
-            let r = w.push(&wt, &detail);
-            with_pr(&env.pr_ref, move |s| match r {
-                Ok(()) => {
-                    s.push_state = TaskState::Idle;
-                    let n = s.local_commits.len();
-                    s.banner = Some(format!("Pushed {n} commit{} to {}", if n == 1 { "" } else { "s" }, detail.head_ref_name));
-                    // The PR's head is now these commits: reload so the diff shows them.
-                    s.refresh();
-                    done(s, true);
+            let r = (|| {
+                let detail = env.github.pull_request(&env.pr_ref).map_err(String::from)?;
+                if detail.revision() != plan.revision || detail.head_repo_name_with_owner.as_deref() != Some(&plan.repository)
+                    || detail.head_ref_name != plan.branch || !detail.can_push_fixes()
+                {
+                    return Err("The PR destination, revision or permissions changed. Refresh and review the commits again.".into());
                 }
-                Err(e) => {
-                    s.push_state = TaskState::Failed(e);
-                    done(s, false);
+                if w.head_sha(&wt)? != plan.sha {
+                    return Err("Local HEAD changed. Review the commits again before pushing.".into());
                 }
+                w.push(&wt, &detail, &plan.sha)
+            })();
+            with_pr(&env.pr_ref, move |s| {
+                match r {
+                    Ok(()) => {
+                        s.push_sent = true;
+                        s.push_state = TaskState::Idle;
+                        let n = plan.commits.len();
+                        s.banner = Some(format!("Pushed {n} commit{} to {}:{}", if n == 1 { "" } else { "s" }, plan.repository, plan.branch));
+                        s.refresh();
+                        done(s, true);
+                    }
+                    Err(e) => {
+                        s.push_state = TaskState::Failed(e);
+                        done(s, false);
+                    }
+                }
+                s.run_next_queued_fix();
             })
         });
     }
 
     pub fn rebase_onto_remote(&mut self) {
         let (Some(wt), Some(w)) = (self.worktree(), self.services.worktrees.clone()) else { return };
+        if self.checkout_updating || self.is_fix_running("") || self.push_state.is_running() {
+            self.banner = Some("Wait for the current checkout operation before rebasing.".into());
+            return;
+        }
+        self.checkout_updating = true;
         let env = self.env();
         self.spawner.spawn(move || {
             let r = w.rebase_onto_remote(&wt);
-            with_pr(&env.pr_ref, move |s| match r {
-                Ok(()) => s.refresh_git_state(false),
-                Err(e) => s.banner = Some(format!("Rebase failed (aborted): {e}")),
+            with_pr(&env.pr_ref, move |s| {
+                s.checkout_updating = false;
+                match r {
+                    Ok(()) => s.refresh_git_state(false),
+                    Err(e) => s.banner = Some(format!("Rebase failed (aborted): {e}")),
+                }
+                s.run_next_queued_fix();
             })
         });
     }
 
     pub fn can_push(&self) -> bool {
-        self.detail.as_ref().map(|d| d.can_push_fixes()).unwrap_or(false)
+        self.push_disabled_reason().is_none()
     }
 
     pub fn push_disabled_reason(&self) -> Option<String> {
         let Some(d) = &self.detail else { return Some("Not loaded".into()) };
-        if d.can_push_fixes() {
-            return None;
+        if !d.can_push_fixes() {
+            return Some("Unknown push destination or missing write access to the PR branch.".into());
         }
-        let Some(head) = &d.head_repo_name_with_owner else {
-            return Some("GitHub did not report a head repository for this PR.".into());
-        };
-        Some(if d.is_from_fork() {
-            format!("You don't have push access to the fork {head}.")
-        } else {
-            format!("You don't have push access to {}.", self.pr_ref.name_with_owner())
-        })
+        if !self.review_revision_ready() {
+            return Some("Refresh the pull request before reviewing a push.".into());
+        }
+        if self.checkout_updating || self.is_fix_running("") || self.review_mutation_running() {
+            return Some("Wait for the current checkout or review operation.".into());
+        }
+        None
     }
 
     // MARK: - Persistence
@@ -1874,47 +2089,13 @@ impl PRStore {
         self.spawner.is_busy() || self.controllers.values().any(|c| c.is_running() || c.draft_state.is_running())
     }
 
-    fn load_review_draft(&mut self) {
-        match self.services.store.load_draft::<ReviewDraft>(&self.pr_ref) {
-            Ok(Some(draft)) => {
-                self.composers = draft.composers.into_iter().map(|c| (c.id.clone(), c)).collect();
-                self.review_body = draft.review_body;
-                self.conversation_comment = draft.conversation_comment;
-                for (id, input) in draft.discuss_inputs {
-                    if self.discuss_threads.contains_key(&id) {
-                        self.controller(&id).input = input;
-                    }
-                }
-            }
-            Ok(None) => {}
-            Err(e) => {
-                self.draft_read_failed = true;
-                self.banner = Some(format!("Couldn’t open the local review draft: {e}"));
-            }
+    pub fn save_review_draft(&self) -> Result<(), String> {
+        if let (_, Some(e)) = self.services.store.write_status(&self.pr_ref) {
+            return Err(e);
         }
-    }
-
-    pub fn save_review_draft(&self) -> std::io::Result<()> {
-        let composers: Vec<_> = self.composers.values().filter(|c| !c.text.is_empty()).cloned().collect();
-        let discuss_inputs: HashMap<_, _> = self.controllers.iter().filter(|(_, c)| !c.input.is_empty())
-            .map(|(id, c)| (id.clone(), c.input.clone())).collect();
-        let has_draft = !composers.is_empty() || !self.review_body.is_empty()
-            || !self.conversation_comment.is_empty() || !discuss_inputs.is_empty();
-        if self.draft_read_failed {
-            if !has_draft {
-                return Ok(());
-            }
-            if !matches!(self.services.store.load_draft::<ReviewDraft>(&self.pr_ref), Ok(None)) {
-                return Err(std::io::Error::other("an existing draft could not be read"));
-            }
-        }
-        let draft = has_draft.then(|| ReviewDraft {
-            composers,
-            review_body: self.review_body.clone(),
-            conversation_comment: self.conversation_comment.clone(),
-            discuss_inputs,
-        });
-        self.services.store.save_draft(&self.pr_ref, draft.as_ref())
+        self.persist();
+        self.services.store.flush_pr(&self.pr_ref);
+        self.services.store.write_status(&self.pr_ref).1.map_or(Ok(()), Err)
     }
 
     pub fn persist(&self) {
@@ -1933,6 +2114,17 @@ impl PRStore {
             }),
             last_seen_head: self.detail.as_ref().map(|d| d.head_oid.clone()),
             review_order: self.custom_review_order.clone(),
+            review_drafts: self.composers.values().map(|c| ReviewDraft {
+                id: c.id.clone(), kind: c.kind.clone(), text: c.text.clone(), revision: c.revision.clone(),
+                anchor_lines: c.anchor_lines.clone(), origin: c.origin.clone(),
+            }).collect(),
+            review_body: self.review_body.clone(),
+            conversation_comment: self.conversation_comment.clone(),
+            discuss_inputs: self.controllers.iter().filter(|(_, c)| !c.input.is_empty())
+                .map(|(id, c)| (id.clone(), c.input.clone())).collect(),
+            review_body_revision: self.review_body_revision.clone(),
+            review_event: self.review_event,
+            pending_review: self.pending_review.clone(),
         };
         self.services.store.save(&self.pr_ref, state);
     }
@@ -1958,9 +2150,12 @@ impl PRStore {
     }
 }
 
-/// Whether the diff covers the files GitHub lists for the PR (unknown lists match).
+/// Integrity check for incomplete API responses. The compare request pins the content.
 pub fn diff_matches(diff: &DiffSet, detail: &PRDetail) -> bool {
-    if detail.files.is_empty() || detail.files.len() as i64 != detail.changed_files {
+    if diff.files.len() as i64 != detail.changed_files {
+        return false;
+    }
+    if detail.files.len() as i64 != detail.changed_files {
         return true;
     }
     let a: HashSet<&str> = diff.files.iter().map(|f| f.path()).collect();

@@ -5,7 +5,6 @@
 
 use std::collections::HashSet;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
 
 use review_buddy_core::diff::layout::{DiffLayout, DiffLayoutOptions, DiffViewMode, RowKind};
 use review_buddy_core::support::synthetic::{Shape, SyntheticDiff};
@@ -206,7 +205,11 @@ fn push_reloads_the_diff() {
     h.worktrees.set_commits(vec![commit("c1", "fix")]);
     h.act(|s| s.refresh_git_state(false));
     let new_head = "c".repeat(40);
-    h.demo.simulate_push(&new_head, Some(new_diff()));
+    h.worktrees.set_head("c1");
+    h.act(|s| s.prepare_push_review());
+    let demo = h.demo.clone();
+    let pushed = new_head.clone();
+    *h.worktrees.push_update.lock().unwrap() = Some(Box::new(move || demo.simulate_push(&pushed, Some(new_diff()))));
     assert!(h.await_done(|s, done| s.push(done)));
     assert_eq!(h.s().detail.as_ref().unwrap().head_oid, new_head);
     assert_eq!(h.s().files()[0].hunks.len(), 3);
@@ -278,7 +281,7 @@ fn large_diff_refresh_fetches_existing_checkout() {
 }
 
 #[test]
-fn stale_diff_from_github_is_retried() {
+fn incomplete_diff_from_github_falls_back_to_pinned_git() {
     let full = SyntheticDiff::make(TEST_SHAPE);
     let last_file = full.rfind("diff --git").unwrap();
     let stale = full[..last_file].as_bytes().to_vec();
@@ -289,17 +292,35 @@ fn stale_diff_from_github_is_retried() {
     });
     h.load();
     assert_eq!(h.s().files().len(), TEST_SHAPE.files);
-    assert_eq!(h.demo_count("diff"), 1); // the retry reached the real diff
+    assert_eq!(h.s().diff_source, "local git");
 }
 
 #[test]
 fn matching_diff_is_not_refetched() {
     let mut h = Harness::new();
-    h.s().stale_diff_retry_delay = Duration::from_secs(10);
     h.load();
     assert_eq!(h.demo_count("diff"), 1);
     let s = h.s();
     assert!(diff_matches(s.diff.as_ref().unwrap(), s.detail.as_ref().unwrap()));
+}
+
+#[test]
+fn new_content_on_the_same_paths_during_fetch_does_not_replace_the_snapshot() {
+    let mut h = Harness::with(Opts { flaky: true, ..Default::default() });
+    h.load();
+    let old = h.s().detail.as_ref().unwrap().revision();
+    let displayed = h.s().diff.clone().unwrap();
+    let demo = h.demo.clone();
+    *h.flaky().after_diff.lock().unwrap() = Some(Box::new(move || {
+        demo.simulate_push(&"c".repeat(40), Some(new_diff()));
+    }));
+    h.act(|s| s.refresh());
+    assert!(matches!(h.s().load_state, LoadState::Failed(_)));
+    assert_eq!(h.s().detail.as_ref().unwrap().revision(), old);
+    assert!(std::sync::Arc::ptr_eq(h.s().diff.as_ref().unwrap(), &displayed));
+    h.act(|s| s.refresh());
+    assert_eq!(h.s().load_state, LoadState::Loaded);
+    assert_eq!(h.s().files()[0].hunks.len(), NEW_SHAPE.hunks_per_file);
 }
 
 #[test]
@@ -312,12 +333,11 @@ fn local_diff_is_pinned_to_the_loaded_head() {
     h.load();
     let head = h.s().detail.as_ref().unwrap().head_oid.clone();
     assert!(h.worktrees.calls().contains(&format!("diff:{head}")));
-    // Not fetched locally: fall back to the fetched branch tip rather than failing.
+    // A mutable ref must never replace a missing immutable commit.
     *h.worktrees.unknown_heads.lock().unwrap() = HashSet::from([head]);
     h.load();
-    assert_eq!(h.s().load_state, LoadState::Loaded);
-    let last = h.worktrees.calls().into_iter().filter(|c| c.starts_with("diff:")).last();
-    assert_eq!(last.as_deref(), Some("diff:refs/review-buddy/head-1"));
+    assert!(matches!(h.s().load_state, LoadState::Failed(_)));
+    assert!(!h.worktrees.calls().iter().any(|c| c == "diff:refs/review-buddy/head-1"));
 }
 
 #[test]

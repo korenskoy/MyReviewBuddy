@@ -56,7 +56,11 @@ if [[ -n "$NOTARY_PROFILE" ]]; then
   NOTARY_DIR=$(mktemp -d)
   trap 'rm -rf "$NOTARY_DIR"' EXIT
   ditto -c -k --keepParent "$APP" "$NOTARY_DIR/ReviewBuddy.zip"
-  xcrun notarytool submit "$NOTARY_DIR/ReviewBuddy.zip" --keychain-profile "$NOTARY_PROFILE" --wait --output-format json > "$NOTARY_DIR/result.json"
+  xcrun notarytool submit "$NOTARY_DIR/ReviewBuddy.zip" --keychain-profile "$NOTARY_PROFILE" --wait --output-format json > "$NOTARY_DIR/result.json" || {
+    result=$?
+    cat "$NOTARY_DIR/result.json" >&2
+    exit "$result"
+  }
   if [[ $(plutil -extract status raw -o - "$NOTARY_DIR/result.json") != Accepted ]]; then
     cat "$NOTARY_DIR/result.json" >&2
     exit 1

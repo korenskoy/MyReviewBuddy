@@ -20,15 +20,15 @@ pub trait WorktreeProviding: Send + Sync {
     fn ensure_worktree(&self, pr: &PRDetail, local_clone: Option<&Path>) -> GitResult<Worktree>;
     fn fetch_pr(&self, repo_dir: &Path, pr: &PRDetail) -> GitResult<()>;
     fn local_commits(&self, wt: &Worktree) -> GitResult<Vec<CommitInfo>>;
+    fn commits_between(&self, wt: &Worktree, from: &str, to: &str) -> GitResult<Vec<CommitInfo>>;
     fn remote_ahead(&self, wt: &Worktree) -> GitResult<usize>;
     fn rebase_onto_remote(&self, wt: &Worktree) -> GitResult<()>;
-    fn push(&self, wt: &Worktree, pr: &PRDetail) -> GitResult<()>;
+    fn push(&self, wt: &Worktree, pr: &PRDetail, confirmed_sha: &str) -> GitResult<()>;
     fn diff(&self, repo_dir: &Path, base: &str, head: &str) -> GitResult<Vec<u8>>;
     fn diff_path(&self, repo_dir: &Path, from: &str, to: &str, path: &str) -> GitResult<Vec<u8>>;
     fn merge_base(&self, repo_dir: &Path, base: &str, head: &str) -> GitResult<String>;
     fn file_contents(&self, repo_dir: &Path, sha: &str, path: &str) -> GitResult<Vec<u8>>;
     fn head_sha(&self, wt: &Worktree) -> GitResult<String>;
-    #[allow(dead_code)] // the push sheet lists commits; diffs per commit are not shown yet
     fn commit_diff(&self, wt: &Worktree, sha: &str) -> GitResult<Vec<u8>>;
     /// The PR's worktree if it already exists on disk (never clones or fetches).
     fn ensure_existing_worktree(&self, pr: &PRDetail, local_clone: Option<&Path>) -> GitResult<Option<Worktree>>;
@@ -49,14 +49,17 @@ impl WorktreeProviding for WorktreeManager {
     fn local_commits(&self, wt: &Worktree) -> GitResult<Vec<CommitInfo>> {
         s(WorktreeManager::local_commits(self, wt))
     }
+    fn commits_between(&self, wt: &Worktree, from: &str, to: &str) -> GitResult<Vec<CommitInfo>> {
+        s(WorktreeManager::commits_between(self, wt, from, to))
+    }
     fn remote_ahead(&self, wt: &Worktree) -> GitResult<usize> {
         s(WorktreeManager::remote_ahead(self, wt))
     }
     fn rebase_onto_remote(&self, wt: &Worktree) -> GitResult<()> {
         s(WorktreeManager::rebase_onto_remote(self, wt))
     }
-    fn push(&self, wt: &Worktree, pr: &PRDetail) -> GitResult<()> {
-        s(WorktreeManager::push(self, wt, pr))
+    fn push(&self, wt: &Worktree, pr: &PRDetail, confirmed_sha: &str) -> GitResult<()> {
+        s(WorktreeManager::push(self, wt, pr, confirmed_sha))
     }
     fn diff(&self, repo_dir: &Path, base: &str, head: &str) -> GitResult<Vec<u8>> {
         s(WorktreeManager::diff(self, repo_dir, base, head))

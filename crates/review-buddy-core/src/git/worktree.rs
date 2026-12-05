@@ -338,12 +338,20 @@ impl WorktreeManager {
 
     /// Commits on the worktree branch that are not in the PR head on GitHub.
     pub fn local_commits(&self, wt: &Worktree) -> Result<Vec<CommitInfo>> {
+        self.commits_between(wt, &wt.remote_head_ref, "HEAD")
+    }
+
+    pub fn commits_between(&self, wt: &Worktree, from: &str, to: &str) -> Result<Vec<CommitInfo>> {
         let r = self.check(args![
+            "--no-replace-objects",
             "-C",
             path_str(&wt.path),
             "log",
-            "--format=%H%x1f%s%x1f%an%x1f%aI",
-            format!("{}..HEAD", wt.remote_head_ref)
+            "--no-show-signature",
+            "-z",
+            "--format=%H%x00%s%x00%an%x00%aI",
+            format!("{from}..{to}"),
+            "--"
         ])?;
         Ok(Self::parse_log(&r.stdout_string()))
     }
@@ -364,23 +372,14 @@ impl WorktreeManager {
         Ok(trimmed(&self.check(args!["-C", path_str(&wt.path), "rev-parse", "HEAD"])?))
     }
 
-    /// Parses `git log --format=%H%x1f%s%x1f%an%x1f%aI` output; malformed lines are skipped.
-    pub fn parse_log(s: &str) -> Vec<CommitInfo> {
-        s.split('\n')
-            .filter(|l| !l.is_empty())
-            .filter_map(|line| {
-                let f: Vec<&str> = line.split('\u{1F}').collect();
-                if f.len() < 4 {
-                    return None;
-                }
-                Some(CommitInfo {
-                    sha: f[0].to_string(),
-                    subject: f[1].to_string(),
-                    author: f[2].to_string(),
-                    date: chrono::DateTime::parse_from_rfc3339(f[3]).ok().map(|d| d.with_timezone(&chrono::Utc)),
-                })
-            })
-            .collect()
+    fn parse_log(s: &str) -> Vec<CommitInfo> {
+        let fields: Vec<_> = s.split_terminator('\0').collect();
+        fields.chunks_exact(4).map(|f| CommitInfo {
+            sha: f[0].to_string(),
+            subject: f[1].to_string(),
+            author: f[2].to_string(),
+            date: chrono::DateTime::parse_from_rfc3339(f[3]).ok().map(|d| d.with_timezone(&chrono::Utc)),
+        }).collect()
     }
 
     /// Rebases local fix commits on top of the updated PR head; aborts the rebase on failure.
@@ -393,29 +392,49 @@ impl WorktreeManager {
         Ok(())
     }
 
-    /// Pushes the worktree HEAD to the PR head branch. Never force-pushes.
-    pub fn push(&self, wt: &Worktree, pr: &PRDetail) -> Result<()> {
-        let Some(repo) = pr.head_repo_name_with_owner.as_deref() else {
-            return Err(WorktreeError::CannotPush("GitHub did not report a head repository for this PR.".into()));
-        };
+    /// Pushes only the confirmed SHA, and only as a fast-forward of the expected branch tip.
+    pub fn push(&self, wt: &Worktree, pr: &PRDetail, confirmed_sha: &str) -> Result<()> {
         if !pr.can_push_fixes() {
-            return Err(WorktreeError::CannotPush(if pr.is_from_fork() {
-                format!("You don't have push access to the fork {repo}.")
-            } else {
-                format!("You don't have push access to {}.", pr.pr_ref.name_with_owner())
-            }));
+            return Err(WorktreeError::CannotPush("Unknown push destination or missing write access.".into()));
         }
+        let valid_oid = |oid: &str| oid.len() == 40 && oid.bytes().all(|b| b.is_ascii_hexdigit());
+        if !valid_oid(confirmed_sha) || !valid_oid(&pr.head_oid) || confirmed_sha == pr.head_oid {
+            return Err(WorktreeError::CannotPush("No valid local commit to push.".into()));
+        }
+        let repo = pr.head_repo_name_with_owner.as_deref().unwrap();
         let target = (self.remote_url)(repo);
+        let branch = format!("refs/heads/{}", pr.head_ref_name);
         let path = path_str(&wt.path);
-        let pat = self.pat();
-        let mut args = args!["-C", path.clone(), "push", "--quiet"];
-        if pat.is_some() {
-            args.extend(args!["--no-verify", "--recurse-submodules=no"]);
+        self.check(args!["check-ref-format", &branch])?;
+        let rewrites = self.run(args!["-C", &path, "config", "--null", "--get-regexp",
+            r"^url\..*\.(insteadof|pushinsteadof)$"])?;
+        // Git emits each match as key, newline, value, NUL. A matching prefix
+        // means Git may replace our explicit destination at transport time.
+        let matches_url = rewrites.stdout.split(|&b| b == 0).any(|entry| {
+            entry.iter().position(|&b| b == b'\n')
+                .is_some_and(|i| target.as_bytes().starts_with(&entry[i + 1..]))
+        });
+        if matches_url || !matches!(rewrites.status, 0 | 1) {
+            return Err(WorktreeError::CannotPush("Git rewrites the confirmed push URL. Check your Git URL settings.".into()));
         }
-        args.extend(args!["--", target, format!("HEAD:refs/heads/{}", pr.head_ref_name)]);
+        if self.check(args!["--no-replace-objects", "-C", &path, "merge-base", "--is-ancestor", &pr.head_oid, confirmed_sha]).is_err() {
+            return Err(WorktreeError::CannotPush("The confirmed commits are not a fast-forward of the PR branch. Fetch and rebase first.".into()));
+        }
+        if self.head_sha(wt)? != confirmed_sha {
+            return Err(WorktreeError::CannotPush("Local HEAD changed. Review the commits again before pushing.".into()));
+        }
+        // The ancestry check prohibits rewriting history. The lease also prohibits
+        // updating a branch that changed or disappeared after GitHub's last response.
+        let pat = self.pat();
+        let mut args = args!["--no-replace-objects", "-C", &path, "-c", "http.followRedirects=false", "push",
+            "--quiet", "--no-follow-tags", "--recurse-submodules=no", format!("--force-with-lease={branch}:{}", pr.head_oid)];
+        if pat.is_some() {
+            args.push("--no-verify".into());
+        }
+        args.extend(args!["--", target, format!("{confirmed_sha}:{branch}")]);
         self.remote_command(repo, "push to", args, pat.as_deref())?;
-        // Our view of the remote head is now our HEAD.
-        self.check(args!["-C", path, "update-ref", wt.remote_head_ref.clone(), "HEAD"])?;
+        // A failed local cache write must not turn a successful push into a retry.
+        let _ = self.run(args!["-C", path, "update-ref", wt.remote_head_ref.clone(), confirmed_sha]);
         Ok(())
     }
 
@@ -455,11 +474,14 @@ impl WorktreeManager {
     pub fn diff(&self, repo_dir: &Path, base: &str, head: &str) -> Result<Vec<u8>> {
         Ok(self
             .check(args![
+                "--no-replace-objects",
                 "--git-dir",
                 path_str(repo_dir),
                 "diff",
                 "--no-color",
                 "--no-ext-diff",
+                "--no-textconv",
+                "-U3",
                 "-M",
                 format!("{base}...{head}")
             ])?
@@ -470,11 +492,13 @@ impl WorktreeManager {
     pub fn diff_path(&self, repo_dir: &Path, from: &str, to: &str, path: &str) -> Result<Vec<u8>> {
         Ok(self
             .check(args![
+                "--no-replace-objects",
                 "--git-dir",
                 path_str(repo_dir),
                 "diff",
                 "--no-color",
                 "--no-ext-diff",
+                "--no-textconv",
                 "-U0",
                 from,
                 to,
@@ -495,7 +519,8 @@ impl WorktreeManager {
     }
 
     pub fn commit_diff(&self, wt: &Worktree, sha: &str) -> Result<Vec<u8>> {
-        Ok(self.check(args!["-C", path_str(&wt.path), "show", "--format=", "--no-color", sha])?.stdout)
+        Ok(self.check(args!["--no-replace-objects", "-C", path_str(&wt.path), "show", "--format=", "--no-color", "--no-ext-diff",
+            "--no-textconv", "--first-parent", "-m", sha, "--"])?.stdout)
     }
 }
 
@@ -517,7 +542,9 @@ mod tests {
             ) -> std::result::Result<ProcessResult, String> {
                 assert!(env.is_none(), "local Git must not receive the PAT");
                 assert!(!args.iter().any(|arg| arg.contains("mock-secret")));
-                Ok(ProcessResult { status: i32::from(args.iter().any(|arg| arg == "config")), ..Default::default() })
+                let status = i32::from(args.iter().any(|arg| arg == "config"));
+                let stdout = if args.iter().any(|arg| arg == "rev-parse") { "2".repeat(40).into_bytes() } else { vec![] };
+                Ok(ProcessResult { status, stdout, ..Default::default() })
             }
 
             fn run_isolated(
@@ -546,14 +573,14 @@ mod tests {
         ));
         let m = WorktreeManager::with_options(sb.dir.join("mock"), remote.clone(), Some(sb.git_path.clone()), None)
             .unwrap().with_github_auth(auth);
-        let mut pr = sb.pr("feature", true);
+        let mut pr = sb.pr(&"1".repeat(40), true);
         pr.head_repo_name_with_owner = Some("contributor/fork".into());
-        pr.viewer_can_push_to_head = true;
+        pr.viewer_can_push_head = true;
         let repo = m.ensure_repo("o/r", None).unwrap();
         m.fetch_pr(&repo, &pr).unwrap();
         m.push(&Worktree {
             path: sb.dir.clone(), repo_dir: repo, branch: "pr".into(), remote_head_ref: "refs/pr".into(),
-        }, &pr).unwrap();
+        }, &pr, &"2".repeat(40)).unwrap();
         assert!(m.ensure_repo("attacker.example/o/r", None).is_err());
         let calls = remote.0.lock().unwrap();
         assert_eq!(calls.len(), 5);
@@ -561,7 +588,8 @@ mod tests {
         assert!(calls[1].contains("https://github.com/o/r.git +refs/heads/main:"));
         assert!(calls[2].contains("https://github.com/contributor/fork.git +refs/heads/feature:"));
         assert!(calls[3].contains("https://github.com/o/r.git +refs/pull/1/head:"));
-        assert!(calls[4].contains("https://github.com/contributor/fork.git HEAD:refs/heads/feature"));
+        assert!(calls[4].contains(&format!("https://github.com/contributor/fork.git {}:refs/heads/feature", "2".repeat(40))));
+        assert!(calls[4].contains(&format!("--force-with-lease=refs/heads/feature:{}", "1".repeat(40))));
     }
 
     /// Isolates git from the user's global config (signing, hooks, identity).
@@ -915,7 +943,7 @@ mod tests {
         sb.write(&wt.path, "fix.txt", "fixed\n");
         sb.git(&wt.path, &["add", "."]);
         sb.git(&wt.path, &["commit", "-q", "-m", "Fix"]);
-        m.push(&wt, &pr).unwrap();
+        m.push(&wt, &pr, &m.head_sha(&wt).unwrap()).unwrap();
         // GitHub hasn't moved refs/pull/1/head yet; the branch has the new commit.
         assert_eq!(sb.git(&sb.origin, &["rev-parse", "refs/pull/1/head"]), head);
         m.fetch_pr(&wt.repo_dir, &pr).unwrap();
@@ -944,13 +972,67 @@ mod tests {
         sb.git(&wt.path, &["commit", "-q", "-m", "fix"]);
         let local = m.head_sha(&wt).unwrap();
 
-        let err = m.push(&wt, &sb.pr(&head, false)).unwrap_err();
-        assert_eq!(err, WorktreeError::CannotPush("You don't have push access to o/r.".into()));
+        let err = m.push(&wt, &sb.pr(&head, false), &local).unwrap_err();
+        assert_eq!(err, WorktreeError::CannotPush("Unknown push destination or missing write access.".into()));
         assert_eq!(sb.git(&sb.origin, &["rev-parse", "feature"]), head);
 
-        m.push(&wt, &sb.pr(&head, true)).unwrap();
+        m.push(&wt, &sb.pr(&head, true), &local).unwrap();
         assert_eq!(sb.git(&sb.origin, &["rev-parse", "feature"]), local);
         assert!(m.local_commits(&wt).unwrap().is_empty());
+    }
+
+    #[test]
+    fn push_to_fork_refuses_unconfirmed_commits_and_a_missing_branch() {
+        let sb = GitSandbox::new();
+        let fork = sb.dir.join("fork.git");
+        sb.git(&sb.dir, &["clone", "-q", "--bare", &path_str(&sb.origin), &path_str(&fork)]);
+        let base_repo = path_str(&sb.origin);
+        let fork_repo = path_str(&fork);
+        let m = WorktreeManager::with_options(
+            sb.dir.join("managed"),
+            Arc::new(EnvRunner { env: sb.env.clone() }),
+            Some(sb.git_path.clone()),
+            Some(Box::new(move |name| match name {
+                "o/r" => base_repo.clone(),
+                "alice/fork" => fork_repo.clone(),
+                _ => panic!("unexpected push repository"),
+            })),
+        ).unwrap();
+        let head = sb.git(&fork, &["rev-parse", "feature"]);
+        let mut pr = sb.pr(&head, false);
+        pr.viewer_login = "alice".into();
+        pr.head_repo_name_with_owner = Some("alice/fork".into());
+        pr.viewer_can_push_head = true;
+        let wt = m.ensure_worktree(&pr, None).unwrap();
+
+        sb.write(&wt.path, "fix.txt", "first fix\n");
+        sb.git(&wt.path, &["add", "."]);
+        sb.git(&wt.path, &["commit", "-q", "-m", "First fix"]);
+        let first = m.head_sha(&wt).unwrap();
+        assert!(text(m.commit_diff(&wt, &first).unwrap()).contains("+first fix"));
+        sb.write(&wt.path, "fix.txt", "second fix\n");
+        sb.git(&wt.path, &["add", "."]);
+        sb.git(&wt.path, &["commit", "-q", "-m", "Second fix"]);
+        let second = m.head_sha(&wt).unwrap();
+        assert!(text(m.commit_diff(&wt, &second).unwrap()).contains("+second fix"));
+        assert!(m.push(&wt, &pr, &first).unwrap_err().to_string().contains("Local HEAD changed"));
+        assert_eq!(sb.git(&fork, &["rev-parse", "feature"]), head);
+
+        sb.git(&fork, &["branch", "-D", "feature"]);
+        assert!(m.push(&wt, &pr, &second).is_err());
+        assert!(sb.git(&fork, &["branch", "--list", "feature"]).is_empty());
+        sb.git(&fork, &["branch", "feature", &head]);
+
+        let mut unknown = pr.clone();
+        unknown.head_repo_name_with_owner = None;
+        assert!(m.push(&wt, &unknown, &second).is_err());
+        let rewrite = format!("url.{}.insteadOf", path_str(&sb.origin));
+        sb.git(&wt.path, &["config", &rewrite, &path_str(&fork)]);
+        assert!(m.push(&wt, &pr, &second).unwrap_err().to_string().contains("rewrites"));
+        sb.git(&wt.path, &["config", "--unset", &rewrite]);
+        m.push(&wt, &pr, &second).unwrap();
+        assert_eq!(sb.git(&fork, &["rev-parse", "feature"]), second);
+        assert_eq!(sb.git(&sb.origin, &["rev-parse", "feature"]), head);
     }
 
     #[test]
@@ -965,7 +1047,7 @@ mod tests {
 
     #[test]
     fn parse_log() {
-        let s = "abc1234567\u{1F}Subject here\u{1F}Ann\u{1F}2026-01-02T03:04:05Z\nbad line\nd\u{1F}s\u{1F}a\u{1F}2026-01-02T05:04:05+02:00\n";
+        let s = "abc1234567\0Subject here\0Ann\x002026-01-02T03:04:05Z\0d\0s\0a\x002026-01-02T05:04:05+02:00\0";
         let c = WorktreeManager::parse_log(s);
         assert_eq!(c.len(), 2);
         assert!(c[0].sha == "abc1234567" && c[0].subject == "Subject here" && c[0].author == "Ann");

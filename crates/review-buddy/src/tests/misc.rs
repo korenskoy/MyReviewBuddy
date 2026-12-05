@@ -197,13 +197,21 @@ fn cache_keeps_a_draft_if_the_disk_write_fails() {
     }
     let first = pr(1);
     h.app.pr_mut(&first).unwrap().review_body = "keep me".into();
-    let path = h.services.store.root().join("drafts");
+    let path = h.services.store.root().join("prs");
+    let saved = path.with_extension("saved");
+    if path.exists() {
+        std::fs::rename(&path, &saved).unwrap();
+    }
     std::fs::write(&path, "not a directory").unwrap();
     h.app.open(pr(7));
     h.drain();
     assert_eq!(h.app.prs[&first].review_body, "keep me");
     assert!(h.app.cache_error.is_some());
-    std::fs::remove_file(path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    if saved.exists() {
+        std::fs::rename(saved, path).unwrap();
+    }
+    h.services.store.flush_pr(&first);
     h.app.trim_pr_cache();
     assert_eq!(h.app.prs.len(), 6);
     assert!(!h.app.prs.contains_key(&first));

@@ -2724,7 +2724,7 @@ checksum = "19b30a45b0cd0bcca8037f3d0dc3421eaf95327a17cad11964fb8179b4fc4832"
 
 [[package]]
 name = "review-buddy"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "chrono",
  "eframe",
@@ -2732,14 +2732,13 @@ dependencies = [
  "image",
  "png",
  "review_buddy_core",
- "serde",
  "serde_json",
  "ureq",
 ]
 
 [[package]]
 name = "review_buddy_core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "base64",
  "chrono",

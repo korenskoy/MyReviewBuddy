@@ -69,6 +69,11 @@ impl PRStore {
     }
 
     pub fn delete_discuss(&mut self, id: &str) {
+        if self.fix_requests.iter().any(|f| f.thread_id == id && f.status == FixStatus::Running) {
+            self.banner = Some("Wait for the running fix before deleting its discussion.".into());
+            return;
+        }
+        self.fix_requests.retain(|f| f.thread_id != id || f.status != FixStatus::Queued);
         if let Some(c) = self.controllers.remove(id) {
             c.shutdown();
         }
@@ -170,7 +175,8 @@ impl PRStore {
     }
 
     pub fn run_next_queued_fix(&mut self) {
-        if self.fix_requests.iter().any(|f| f.status == FixStatus::Running) {
+        if self.checkout_updating || self.push_state.is_running()
+            || self.fix_requests.iter().any(|f| f.status == FixStatus::Running) {
             return;
         }
         let Some(next) = self.fix_requests.iter().find(|f| f.status == FixStatus::Queued).cloned() else { return };
