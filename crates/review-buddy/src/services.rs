@@ -3,7 +3,8 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use review_buddy_core::ai::{self, Action, Effort, Model, Profile, Provider, ProviderAdapter, ProviderError};
 use review_buddy_core::git::process::ToolLocator;
@@ -11,6 +12,8 @@ use review_buddy_core::git::worktree::{CommitInfo, Worktree, WorktreeManager};
 use review_buddy_core::github::client::{GHTokenProvider, GitHubAPI, GitHubClient};
 use review_buddy_core::persistence::{AppSettings, LocalStore};
 use review_buddy_core::PRDetail;
+
+use crate::rt::Wake;
 
 pub type GitResult<T> = Result<T, String>;
 
@@ -109,11 +112,32 @@ pub struct Services {
     pub github: Arc<dyn GitHubAPI>,
     pub store: Arc<LocalStore>,
     settings: Arc<RwLock<AppSettings>>,
-    settings_write: Arc<std::sync::Mutex<()>>,
+    settings_write: Arc<SettingsWrite>,
     pub worktrees: Option<Arc<dyn WorktreeProviding>>,
     pub adapters: HashMap<Provider, Arc<dyn ProviderAdapter>>,
     catalogs: Arc<RwLock<HashMap<(Provider, PathBuf), Catalog>>>,
     capabilities: Arc<RwLock<HashMap<(Provider, Action), Option<Result<(), ProviderError>>>>>,
+}
+
+#[derive(Default)]
+struct SettingsWrite {
+    pending: AtomicBool,
+    lock: Mutex<()>,
+}
+
+impl SettingsWrite {
+    fn flush(&self, store: &LocalStore, settings: &RwLock<AppSettings>) -> std::io::Result<()> {
+        let _write = self.lock.lock().unwrap();
+        if !self.pending.swap(false, Ordering::AcqRel) {
+            return Ok(());
+        }
+        let snapshot = settings.read().unwrap().clone();
+        let result = store.save_settings(&snapshot);
+        if result.is_err() {
+            self.pending.store(true, Ordering::Release);
+        }
+        result
+    }
 }
 
 impl Services {
@@ -169,15 +193,18 @@ impl Services {
         self.save_settings();
     }
 
-    pub fn save_settings(&self) {
+    fn save_settings(&self) {
+        self.settings_write.pending.store(true, Ordering::Release);
         let store = self.store.clone();
         let settings = self.settings.clone();
         let write = self.settings_write.clone();
         std::thread::spawn(move || {
-            let _write = write.lock().unwrap();
-            let s = settings.read().unwrap().clone();
-            let _ = store.save_settings(&s);
+            let _ = write.flush(&store, &settings);
         });
+    }
+
+    pub fn flush_settings(&self) -> std::io::Result<()> {
+        self.settings_write.flush(&self.store, &self.settings)
     }
 
     pub fn local_clone(&self, name_with_owner: &str) -> Option<PathBuf> {
@@ -188,7 +215,7 @@ impl Services {
         self.catalogs.read().unwrap().get(&(provider, cwd.to_path_buf())).cloned()
     }
 
-    pub fn refresh_catalog(&self, ctx: &egui::Context, provider: Provider, cwd: &Path) {
+    pub fn refresh_catalog(&self, wake: &Wake, provider: Provider, cwd: &Path) {
         let key = (provider, cwd.to_path_buf());
         let Some(adapter) = self.adapters.get(&provider).cloned() else { return };
         {
@@ -199,14 +226,14 @@ impl Services {
             catalogs.insert(key.clone(), Catalog::Loading);
         }
         let catalogs = self.catalogs.clone();
-        let ctx = ctx.clone();
+        let wake = wake.clone();
         std::thread::spawn(move || {
             let state = match adapter.catalog(&key.1) {
                 Ok(models) => Catalog::Loaded(models),
                 Err(e) => Catalog::Failed(e),
             };
             catalogs.write().unwrap().insert(key, state);
-            ctx.request_repaint();
+            wake.signal();
         });
     }
 
@@ -221,7 +248,7 @@ impl Services {
     }
 
     /// Capability probes can start a local service. Never run one on the UI thread.
-    pub fn action_error(&self, ctx: &egui::Context, provider: Provider, action: Action, refresh: bool) -> Option<ProviderError> {
+    pub fn action_error(&self, wake: &Wake, provider: Provider, action: Action, refresh: bool) -> Option<ProviderError> {
         let adapter = match self.adapter(provider) {
             Ok(adapter) => adapter,
             Err(error) => return Some(error),
@@ -237,11 +264,11 @@ impl Services {
             capabilities.insert(key, None);
         }
         let capabilities = self.capabilities.clone();
-        let ctx = ctx.clone();
+        let wake = wake.clone();
         std::thread::spawn(move || {
             let status = adapter.supports(action);
             capabilities.write().unwrap().insert(key, Some(status));
-            ctx.request_repaint();
+            wake.signal();
         });
         None
     }

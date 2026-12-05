@@ -1,0 +1,174 @@
+pub(crate) mod controls;
+pub(crate) mod shell;
+
+use std::{cell::RefCell, process::ExitCode, rc::Rc, sync::Arc};
+
+use gpui::{prelude::*, *};
+use review_buddy_core::{persistence::*, support::synthetic::Shape, PRRef};
+
+use crate::{
+    app::AppState,
+    demo::DemoGitHub,
+    rt::{Spawner, Wake},
+    services::Services,
+};
+
+use shell::{
+    CloseWindow, Dismiss, NextFocus, OpenPullRequest, PreviousFocus, Quit, ReviewBuddyWindow,
+    ShowSettings,
+};
+
+pub(super) fn run(args: Vec<String>) -> ExitCode {
+    let arg = |key| {
+        args.iter()
+            .position(|a| a == key)
+            .and_then(|i| args.get(i + 1))
+    };
+    let synthetic = args.iter().any(|a| a == "--synthetic");
+    let verify = args.iter().any(|a| a == "--gpui-verify-window");
+    if verify && !synthetic {
+        eprintln!("--gpui-verify-window requires --synthetic");
+        return ExitCode::FAILURE;
+    }
+    let shape = match arg("--synthetic").map(String::as_str) {
+        Some("small") => Shape::SMALL,
+        Some("huge") => Shape::HUGE,
+        _ => Shape::LARGE,
+    };
+    let mut synthetic_root = match synthetic
+        .then(|| tempfile::Builder::new().prefix("rb-synthetic-").tempdir())
+        .transpose()
+    {
+        Ok(root) => root,
+        Err(error) => {
+            eprintln!("Could not create temporary storage: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let services = if let Some(root) = &synthetic_root {
+        Services::new(
+            Arc::new(DemoGitHub::synthetic(shape, 25)),
+            Arc::new(LocalStore::new(root.path())),
+            AppSettings::default(),
+            None,
+            None,
+        )
+    } else {
+        Services::live()
+    };
+
+    // At most one wake needs to be pending. Results stay in the shared model queue.
+    let (wake_tx, wake_rx) = async_channel::bounded(1);
+    let (spawner, jobs) = Spawner::new(Some(Wake::new(move || {
+        let _ = wake_tx.try_send(());
+    })));
+    let spawner = spawner.tracked();
+    let deep_link = spawner.clone();
+    let mut state = AppState::new(Arc::new(services), spawner);
+    let launch_pr = arg("--open")
+        .and_then(|raw| PRRef::parse(raw))
+        .or_else(|| (args.len() == 2).then(|| PRRef::parse(&args[1])).flatten());
+    let invalid_open = !synthetic && launch_pr.is_none() && args.iter().any(|a| a == "--open");
+    state.refresh_inbox();
+    if let Some(pr) = if synthetic {
+        Some(PRRef::new("demo", "synthetic", 1))
+    } else {
+        launch_pr
+    } {
+        state.open(pr);
+    }
+
+    let status = Rc::new(RefCell::new(ExitCode::SUCCESS));
+    let result = status.clone();
+    let application = Application::new();
+    application.on_open_urls(move |urls| {
+        if let Some(pr) = urls.iter().find_map(|url| PRRef::parse(url)) {
+            deep_link.post(Box::new(move |state| {
+                state.open(pr);
+                state.ui.show_open_url = false;
+                state.ui.show_settings = false;
+            }));
+        }
+    });
+    application.run(move |cx| {
+        let quit_status = result.clone();
+        cx.on_app_quit(move |_| {
+            let root = synthetic_root.take();
+            let status = *quit_status.borrow();
+            async move {
+                drop(root);
+                // AppKit terminates the process without returning from its run loop.
+                if status != ExitCode::SUCCESS {
+                    std::process::exit(1);
+                }
+            }
+        })
+        .detach();
+        controls::bind_keys(cx);
+        cx.bind_keys([
+            KeyBinding::new("cmd-l", OpenPullRequest, None),
+            KeyBinding::new("cmd-,", ShowSettings, None),
+            KeyBinding::new("cmd-w", CloseWindow, None),
+            KeyBinding::new("cmd-q", Quit, None),
+            KeyBinding::new("tab", NextFocus, None),
+            KeyBinding::new("shift-tab", PreviousFocus, None),
+            KeyBinding::new("escape", Dismiss, None),
+        ]);
+        cx.set_menus(vec![
+            Menu {
+                name: "Review Buddy".into(),
+                items: vec![
+                    MenuItem::action("Settings…", ShowSettings),
+                    MenuItem::separator(),
+                    MenuItem::action("Quit Review Buddy", Quit),
+                ],
+            },
+            Menu {
+                name: "File".into(),
+                items: vec![
+                    MenuItem::action("Open Pull Request…", OpenPullRequest),
+                    MenuItem::action("Close Window", CloseWindow),
+                ],
+            },
+            controls::edit_menu(),
+        ]);
+        cx.on_window_closed(|cx| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
+
+        let bounds = Bounds::centered(
+            None,
+            size(px(if verify { 660. } else { 1120. }), px(740.)),
+            cx,
+        );
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_min_size: Some(size(px(400.), px(360.))),
+            titlebar: Some(TitlebarOptions {
+                title: Some("Review Buddy".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        match cx.open_window(options, move |window, cx| {
+            cx.new(|cx| ReviewBuddyWindow::new(state, jobs, wake_rx, invalid_open, window, cx))
+        }) {
+            Ok(window) => {
+                cx.activate(true);
+                if verify {
+                    shell::verify_window(window, shape.files, result, cx);
+                }
+            }
+            Err(error) => {
+                eprintln!("Could not open Review Buddy: {error}");
+                *result.borrow_mut() = ExitCode::FAILURE;
+                cx.quit();
+            }
+        }
+    });
+    let exit = *status.borrow();
+    exit
+}

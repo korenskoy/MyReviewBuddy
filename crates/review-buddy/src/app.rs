@@ -192,6 +192,28 @@ impl AppState {
         self.refresh_inbox();
     }
 
+    pub fn update_settings(&mut self, edit: impl FnOnce(&mut persistence::AppSettings)) {
+        let before = self.services.settings();
+        let mut after = before.clone();
+        edit(&mut after);
+        if after == before {
+            return;
+        }
+        let pinned = after.pinned_repos != before.pinned_repos;
+        let layout = after.view_mode != before.view_mode
+            || after.large_file_threshold != before.large_file_threshold
+            || after.hide_whitespace != before.hide_whitespace;
+        self.services.update_settings(|settings| *settings = after);
+        if layout {
+            for pr in self.prs.values_mut() {
+                pr.apply_settings();
+            }
+        }
+        if pinned {
+            self.pinned_repos_changed();
+        }
+    }
+
     pub fn refresh_inbox(&mut self) {
         self.inbox.rebuild_sections(&self.services);
         self.inbox.last_refresh = Some(Instant::now());

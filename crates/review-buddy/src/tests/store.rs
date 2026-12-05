@@ -83,6 +83,22 @@ fn apply_settings_uses_threshold() {
     assert!(h.s().layout.as_ref().unwrap().rows.iter().any(|r| r.kind == RowKind::Placeholder));
 }
 
+#[test]
+fn settings_gateway_applies_layout_and_refreshes_pinned_repositories() {
+    let mut h = Harness::new();
+    h.app.update_settings(|settings| {
+        settings.large_file_threshold = 1;
+        settings.pinned_repos.push("test/pinned".into());
+    });
+    h.drain();
+    h.services.flush_settings().unwrap();
+    assert_eq!(h.s().options.large_file_threshold, 1);
+    assert!(h.app.inbox.sections.iter().any(|section| {
+        section.id == "repo:test/pinned" && !section.is_loading && !section.items.is_empty()
+    }));
+    assert_eq!(h.services.store.load_settings().pinned_repos, ["test/pinned"]);
+}
+
 // MARK: - Viewed
 
 #[test]
@@ -188,6 +204,7 @@ fn text_selection_within_and_across_lines() {
     assert!(!s.is_empty_text_selection() && s.selected_text().as_deref() == Some(line10.as_str()));
 }
 
+#[cfg(feature = "egui-ui")]
 #[test]
 fn double_click_word_range() {
     use crate::ui::diff_canvas::word_range;

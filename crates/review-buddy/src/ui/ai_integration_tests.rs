@@ -273,7 +273,7 @@ fn probe(provider: Provider) -> Arc<Probe> {
 }
 
 fn wait_for_catalog(services: &crate::services::Services, ctx: &egui::Context, provider: Provider, cwd: &Path) {
-    services.refresh_catalog(ctx, provider, cwd);
+    services.refresh_catalog(&crate::rt::Wake::from_egui(ctx), provider, cwd);
     let deadline = Instant::now() + Duration::from_secs(3);
     while !matches!(services.catalog(provider, cwd), Some(Catalog::Loaded(_))) {
         assert!(Instant::now() < deadline, "fixture model catalog never loaded");

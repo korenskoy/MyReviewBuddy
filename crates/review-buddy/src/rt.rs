@@ -9,10 +9,32 @@ use crate::app::AppState;
 /// A state change computed off the UI thread, applied on it.
 pub type Job = Box<dyn FnOnce(&mut AppState) + Send>;
 
+/// Signals the frontend after a background worker publishes a result.
+#[derive(Clone, Default)]
+pub struct Wake(Option<Arc<dyn Fn() + Send + Sync>>);
+
+impl Wake {
+    pub fn new(f: impl Fn() + Send + Sync + 'static) -> Self {
+        Self(Some(Arc::new(f)))
+    }
+
+    #[cfg(feature = "egui-ui")]
+    pub fn from_egui(ctx: &egui::Context) -> Self {
+        let ctx = ctx.clone();
+        Self::new(move || ctx.request_repaint())
+    }
+
+    pub fn signal(&self) {
+        if let Some(f) = &self.0 {
+            f();
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Spawner {
     tx: Sender<Job>,
-    ctx: Option<egui::Context>,
+    wake: Wake,
     /// Tests: run work on the calling thread so results are deterministic.
     inline: bool,
     activity: Option<Arc<Activity>>,
@@ -33,16 +55,16 @@ impl Drop for Pending {
 }
 
 impl Spawner {
-    pub fn new(ctx: Option<egui::Context>) -> (Spawner, Receiver<Job>) {
+    pub fn new(wake: Option<Wake>) -> (Spawner, Receiver<Job>) {
         let (tx, rx) = channel();
-        (Spawner { tx, ctx, inline: false, activity: None }, rx)
+        (Spawner { tx, wake: wake.unwrap_or_default(), inline: false, activity: None }, rx)
     }
 
     /// A spawner that runs work synchronously; jobs still queue until drained.
     #[allow(dead_code)]
     pub fn inline() -> (Spawner, Receiver<Job>) {
         let (tx, rx) = channel();
-        (Spawner { tx, ctx: None, inline: true, activity: None }, rx)
+        (Spawner { tx, wake: Wake::default(), inline: true, activity: None }, rx)
     }
 
     pub fn tracked(mut self) -> Self {
@@ -95,18 +117,21 @@ impl Spawner {
     /// Queues a job for the UI thread (callable from any thread).
     pub fn post(&self, job: Job) {
         let pending = self.track();
-        let _ = self.tx.send(Box::new(move |app| {
+        if self.tx.send(Box::new(move |app| {
             if !pending.as_ref().is_some_and(|p| p.0.closed.load(Ordering::Acquire)) {
                 job(app);
             }
-        }));
-        self.repaint();
+        })).is_ok() {
+            self.repaint();
+        }
     }
 
     pub fn repaint(&self) {
-        if let Some(ctx) = &self.ctx {
-            ctx.request_repaint();
-        }
+        self.wake().signal();
+    }
+
+    pub fn wake(&self) -> &Wake {
+        &self.wake
     }
 }
 

@@ -135,6 +135,15 @@ open build/ReviewBuddy.app --args --open https://github.com/owner/repo/pull/123
 cargo run --release -- --open owner/repo#123   # or straight from the workspace
 ```
 
+The macOS GPUI migration build is opt-in. The default build still uses egui.
+
+```sh
+cargo run --locked -p review-buddy --no-default-features --features gpui-ui -- --synthetic small
+cargo run --locked -p review-buddy --no-default-features --features gpui-ui -- --open owner/repo#123
+```
+
+`--synthetic small` and `--synthetic huge` use a local fixture and temporary storage. The shell follows the system appearance. Set `REVIEW_BUDDY_APPEARANCE=light` or `REVIEW_BUDDY_APPEARANCE=dark` to override its palette. Add `--gpui-verify-window` to a synthetic run to draw and check the native window without requiring display-link callbacks.
+
 The bundle script verifies its signature and fails if signing or verification fails.
 It signs ad hoc by default. To prepare a distributable pilot build, set
 `REVIEW_BUDDY_SIGN_IDENTITY` to an installed **Developer ID Application** identity

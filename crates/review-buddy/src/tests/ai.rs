@@ -496,6 +496,7 @@ fn stop_interrupts() {
     let (mut h, id) = setup();
     send(&mut h, &id, "q");
     assert!(h.controller(&id).can_stop());
+    #[cfg(feature = "egui-ui")]
     assert!(!press_discuss_stop_shortcut(&mut h));
     h.ctl(&id, |c, s| c.stop(s));
     assert_eq!(h.sessions.get(0).interrupts.load(Ordering::SeqCst), 1);
@@ -509,6 +510,7 @@ fn stop_interrupts() {
 }
 
 /// Returns whether Discuss left the shortcut available to the rest of the UI.
+#[cfg(feature = "egui-ui")]
 fn press_discuss_stop_shortcut(h: &mut Harness) -> bool {
     use egui::{Event, Key, Modifiers, RawInput, Rect, Pos2, Vec2};
     let ctx = egui::Context::default();
@@ -558,6 +560,7 @@ fn completed_provider_cannot_be_stopped_while_local_commit_is_pending() {
     assert_eq!(h.controller(&id).status.as_deref(), Some("Checking changes and creating a local commit…"));
     assert!(h.controller(&id).is_running());
     assert!(!h.controller(&id).can_stop());
+    #[cfg(feature = "egui-ui")]
     assert!(press_discuss_stop_shortcut(&mut h));
     h.ctl(&id, |c, s| {
         c.stop(s);

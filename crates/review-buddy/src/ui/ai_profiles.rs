@@ -38,7 +38,7 @@ pub fn menu(ui: &mut egui::Ui, services: &Services, cwd: &Path, action: Action, 
             if let Some(why) = unavailable(ui.ctx(), services, cwd, action, override_.as_ref().unwrap_or(inherited)) {
                 ui.label(why);
                 if ui.button("Recheck access").clicked() {
-                    services.action_error(ui.ctx(), override_.as_ref().unwrap_or(inherited).provider, action, true);
+                    services.action_error(&crate::rt::Wake::from_egui(ui.ctx()), override_.as_ref().unwrap_or(inherited).provider, action, true);
                 }
             }
         })
@@ -49,7 +49,7 @@ pub fn menu(ui: &mut egui::Ui, services: &Services, cwd: &Path, action: Action, 
 
 pub fn unavailable(ctx: &egui::Context, services: &Services, cwd: &Path, action: Action, profile: &Profile) -> Option<String> {
     services
-        .action_error(ctx, profile.provider, action, false)
+        .action_error(&crate::rt::Wake::from_egui(ctx), profile.provider, action, false)
         .or_else(|| services.validate_selection(profile, cwd).err())
         .map(|error| error.to_string())
 }
@@ -77,7 +77,7 @@ pub fn editor(ui: &mut egui::Ui, services: &Services, cwd: &Path, profile: &mut 
     }
     let catalog = services.catalog(provider, cwd);
     if catalog.is_none() {
-        services.refresh_catalog(ui.ctx(), provider, cwd);
+        services.refresh_catalog(&crate::rt::Wake::from_egui(ui.ctx()), provider, cwd);
     }
     let models = match catalog {
         Some(Catalog::Loaded(models)) => Some(models),
@@ -92,7 +92,7 @@ pub fn editor(ui: &mut egui::Ui, services: &Services, cwd: &Path, profile: &mut 
         }
     };
     if ui.button("Refresh catalog").clicked() {
-        services.refresh_catalog(ui.ctx(), provider, cwd);
+        services.refresh_catalog(&crate::rt::Wake::from_egui(ui.ctx()), provider, cwd);
     }
     let old_model = profile.model.clone();
     let display = profile.model.as_deref().map_or("Provider default", |selected| {

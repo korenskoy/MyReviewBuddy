@@ -102,7 +102,6 @@ pub fn settings_window(ctx: &egui::Context, state: &mut AppState, s: &mut Settin
 
     let before = state.services.settings();
     let mut edited = before.clone();
-    let mut pinned_changed = false;
 
     let mut open = true;
     egui::Window::new("Settings")
@@ -120,7 +119,7 @@ pub fn settings_window(ctx: &egui::Context, state: &mut AppState, s: &mut Settin
             egui::ScrollArea::vertical().scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible).max_height(520.0).auto_shrink([false, true]).show(ui, |ui| match s.tab {
                 Tab::Accounts => accounts_tab(ui, s),
                 Tab::Ai => ai_tab(ui, state, &mut edited),
-                Tab::Repositories => pinned_changed = repos_tab(ui, s, &mut edited),
+                Tab::Repositories => repos_tab(ui, s, &mut edited),
                 Tab::Review => review_tab(ui, &mut edited),
             });
         });
@@ -131,18 +130,7 @@ pub fn settings_window(ctx: &egui::Context, state: &mut AppState, s: &mut Settin
         {
             ctx.request_discard("code typography settings changed");
         }
-        let affects_layout = edited.view_mode != before.view_mode
-            || edited.large_file_threshold != before.large_file_threshold
-            || edited.hide_whitespace != before.hide_whitespace;
-        state.services.update_settings(|x| *x = edited);
-        if affects_layout {
-            for pr in state.prs.values_mut() {
-                pr.apply_settings();
-            }
-        }
-        if pinned_changed {
-            state.pinned_repos_changed();
-        }
+        state.update_settings(|settings| *settings = edited);
     }
 
     if !open {
@@ -327,11 +315,9 @@ fn ai_tab(ui: &mut Ui, state: &AppState, edited: &mut AppSettings) {
 
 // MARK: Repositories
 
-/// Returns true when the pinned list changed.
-fn repos_tab(ui: &mut Ui, s: &mut SettingsState, edited: &mut AppSettings) -> bool {
+fn repos_tab(ui: &mut Ui, s: &mut SettingsState, edited: &mut AppSettings) {
     let p = pal(ui);
     let mono = FontId::monospace(13.0);
-    let mut pinned_changed = false;
 
     section(ui, "Pinned repositories", None, |ui| {
         let mut remove = None;
@@ -349,7 +335,6 @@ fn repos_tab(ui: &mut Ui, s: &mut SettingsState, edited: &mut AppSettings) -> bo
         }
         if let Some(r) = remove {
             edited.pinned_repos.retain(|x| *x != r);
-            pinned_changed = true;
         }
         let mut add = false;
         ui.horizontal(|ui| {
@@ -372,7 +357,6 @@ fn repos_tab(ui: &mut Ui, s: &mut SettingsState, edited: &mut AppSettings) -> bo
             if parts.len() == 2 && parts.iter().all(|x| !x.is_empty()) && !edited.pinned_repos.contains(&r) {
                 edited.pinned_repos.push(r);
                 s.new_repo.clear();
-                pinned_changed = true;
             }
         }
     });
@@ -462,7 +446,6 @@ fn repos_tab(ui: &mut Ui, s: &mut SettingsState, edited: &mut AppSettings) -> bo
             }
         },
     );
-    pinned_changed
 }
 
 fn expand_tilde(path: &str) -> String {

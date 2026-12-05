@@ -1,4 +1,8 @@
 //! Native GitHub pull request reviewer.
+#![cfg_attr(all(feature = "gpui-ui", not(feature = "egui-ui")), allow(dead_code))]
+
+#[cfg(not(any(feature = "egui-ui", feature = "gpui-ui")))]
+compile_error!("Enable either egui-ui or gpui-ui.");
 
 mod app;
 mod demo;
@@ -8,12 +12,23 @@ mod pr_store;
 mod pr_store_ai;
 mod rt;
 mod services;
+#[cfg(feature = "egui-ui")]
 mod theme;
+#[cfg(feature = "egui-ui")]
 mod ui;
+
+#[cfg(feature = "gpui-ui")]
+mod gpui_ui;
 
 #[cfg(test)]
 mod tests;
 
+#[cfg(feature = "gpui-ui")]
+fn main() -> std::process::ExitCode {
+    gpui_ui::run(std::env::args().collect())
+}
+
+#[cfg(all(feature = "egui-ui", not(feature = "gpui-ui")))]
 fn main() -> std::process::ExitCode {
     let args: Vec<String> = std::env::args().collect();
     let captures = args.iter().any(|a| a == "--snapshot")

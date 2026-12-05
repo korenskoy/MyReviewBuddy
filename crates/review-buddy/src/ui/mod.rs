@@ -33,7 +33,7 @@ use review_buddy_core::*;
 use crate::app::AppState;
 use crate::demo::DemoGitHub;
 use crate::pr_store::{LoadState, TaskState};
-use crate::rt::{Job, Spawner};
+use crate::rt::{Job, Spawner, Wake};
 use crate::services::Services;
 use crate::theme::{DiffMetrics, Palette};
 use common::{gh_button, pal, BtnKind};
@@ -81,7 +81,7 @@ impl ReviewBuddyApp {
         let ctx = cc.egui_ctx.clone();
         let fonts = ui_fonts(&ctx);
         install_style(&ctx);
-        let (spawner, jobs) = Spawner::new(Some(ctx.clone()));
+        let (spawner, jobs) = Spawner::new(Some(Wake::from_egui(&ctx)));
         let arg = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
         let synthetic = args.iter().any(|a| a == "--synthetic");
         let services = if synthetic {
@@ -336,6 +336,9 @@ impl ReviewBuddyApp {
 
     fn shutdown(&mut self) {
         self.state.services.store.flush();
+        if let Err(error) = self.state.services.flush_settings() {
+            eprintln!("Could not save Review Buddy settings: {error}");
+        }
         for s in self.state.prs.values() {
             for c in s.controllers.values() {
                 c.shutdown();
