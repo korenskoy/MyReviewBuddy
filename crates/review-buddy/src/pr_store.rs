@@ -305,6 +305,7 @@ pub struct PRStore {
     // View state
     pub options: DiffLayoutOptions,
     pub selection: Option<DiffSelection>,
+    /// Last file reported by the canvas. Use `current_diff_file` to target a command.
     pub current_file: usize,
     pub file_filter: String,
     pub owner_filter: Option<OwnerFilter>,
@@ -839,6 +840,14 @@ impl PRStore {
                 self.current_file = l.file_index_for_row(row);
             }
         }
+    }
+
+    pub fn current_diff_file(&self) -> Option<usize> {
+        if self.show_overview {
+            return None;
+        }
+        self.layout.as_ref()?.file_header_row(self.current_file)?;
+        Some(self.current_file)
     }
 
     // MARK: - Viewed

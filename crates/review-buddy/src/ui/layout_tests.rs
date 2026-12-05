@@ -172,6 +172,10 @@ struct Harness {
 
 impl Harness {
     fn new(steps: &[Step], dark: bool) -> Harness {
+        Self::with_app(steps, dark, |ctx| ReviewBuddyApp::headless(ctx, DiffShape::SMALL))
+    }
+
+    fn with_app(steps: &[Step], dark: bool, app: impl FnOnce(&egui::Context) -> ReviewBuddyApp) -> Harness {
         let ctx = egui::Context::default();
         ctx.enable_accesskit();
         ctx.set_theme(if dark { egui::Theme::Dark } else { egui::Theme::Light });
@@ -181,7 +185,7 @@ impl Harness {
         if let Some(ppp) = std::env::var("SWEEP_PPP").ok().and_then(|v| v.parse().ok()) {
             ctx.set_pixels_per_point(ppp);
         }
-        let app = ReviewBuddyApp::headless(&ctx, DiffShape::SMALL);
+        let app = app(&ctx);
         let mut h = Harness { ctx, app, time: 0.0, pointer: None, screen: SCREEN, first_frame_jumps: vec![] };
         h.settle();
         for step in steps {
@@ -354,6 +358,57 @@ fn codeowners_menu_filters_the_native_tree_and_diff() {
     h.click("All files");
     h.settle();
     assert_eq!(headers(&h).len(), 50);
+}
+
+#[test]
+fn current_file_commands_skip_an_empty_or_refreshing_owner_filter() {
+    use crate::demo::DemoGitHub;
+    use egui::Key;
+    use std::sync::Arc;
+
+    let demo = Arc::new(DemoGitHub::synthetic(DiffShape::new(6, 2, 20), 0));
+    let mut h = Harness::with_app(&[], false, |ctx| ReviewBuddyApp::headless_with_demo(ctx, demo.clone()));
+    let key = |key, modifiers| Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
+    let palette = |h: &mut Harness, name: &str| {
+        h.frame(vec![key(Key::K, Modifiers::COMMAND)]);
+        assert!(h.app.state.ui.show_palette);
+        h.frame(vec![Event::Text(name.into())]);
+        h.frame(vec![key(Key::Enter, Modifiers::NONE)]);
+        assert!(!h.app.state.ui.show_palette);
+    };
+    let viewed_calls = || demo.calls().into_iter().filter(|call| call.starts_with("setViewed:")).collect::<Vec<_>>();
+
+    h.click("Code owner ▾");
+    h.click("Unowned");
+    h.settle();
+    assert!(!h.app.state.current_pr().unwrap().layout.as_ref().unwrap().rows.is_empty());
+
+    demo.set_detail(|d| d.base_oid = "c".repeat(40));
+    demo.set_codeowners(Ok(Some("* @all".into())));
+    h.app.state.current_pr_mut().unwrap().refresh();
+    h.app.jobs.try_recv().unwrap()(&mut h.app.state);
+    // Keep the new base's lookup pending while the native commands run.
+    let owner_result = h.app.jobs.try_recv().unwrap();
+    assert!(h.settle().texts.contains_key("Loading CODEOWNERS…"));
+    h.frame(vec![key(Key::V, Modifiers::NONE), key(Key::X, Modifiers::NONE)]);
+    assert!(viewed_calls().is_empty());
+    assert!(h.app.state.current_pr().unwrap().options.collapsed.is_empty());
+
+    owner_result(&mut h.app.state);
+    assert!(h.settle().texts.contains_key("No files match the Code owner filter."));
+    palette(&mut h, "Toggle viewed");
+    palette(&mut h, "Collapse / expand file");
+    assert!(viewed_calls().is_empty());
+    assert!(h.app.state.current_pr().unwrap().options.collapsed.is_empty());
+
+    h.click("Clear");
+    h.settle();
+    let current_file = h.app.state.current_pr().unwrap().current_file;
+    h.frame(vec![key(Key::X, Modifiers::NONE)]);
+    assert!(h.app.state.current_pr().unwrap().options.collapsed.contains(&current_file));
+    palette(&mut h, "Toggle viewed");
+    assert!(h.app.state.current_pr().unwrap().is_viewed(current_file));
+    assert_eq!(viewed_calls(), ["setViewed:true"]);
 }
 
 fn on_screen(r: &Q, screen: Vec2) -> bool {

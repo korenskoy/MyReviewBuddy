@@ -212,11 +212,16 @@ impl ReviewBuddyApp {
     /// An app on the synthetic demo PR, without eframe, for layout tests.
     #[cfg(test)]
     pub fn headless(ctx: &egui::Context, shape: Shape) -> Self {
+        Self::headless_with_demo(ctx, Arc::new(DemoGitHub::synthetic(shape, 25)))
+    }
+
+    #[cfg(test)]
+    fn headless_with_demo(ctx: &egui::Context, demo: Arc<DemoGitHub>) -> Self {
         install_fonts(ctx);
         install_style(ctx);
         let (spawner, jobs) = Spawner::inline();
         let root = std::env::temp_dir().join(format!("rb-headless-{}", new_id()));
-        let services = Services::new(Arc::new(DemoGitHub::synthetic(shape, 25)), Arc::new(LocalStore::new(root)), AppSettings::default(), None, None);
+        let services = Services::new(demo, Arc::new(LocalStore::new(root)), AppSettings::default(), None, None);
         let mut state = AppState::new(Arc::new(services), spawner);
         state.refresh_inbox();
         state.open(PRRef::new("demo", "synthetic", 1));
@@ -599,12 +604,14 @@ impl ReviewBuddyApp {
                     ReviewAction::PreReview => s.start_pre_review(),
                     ReviewAction::ToggleSplit => s.toggle_mode(),
                     ReviewAction::ToggleViewed => {
-                        let f = s.current_file;
-                        s.toggle_viewed(f)
+                        if let Some(file) = s.current_diff_file() {
+                            s.toggle_viewed(file);
+                        }
                     }
                     ReviewAction::CollapseFile => {
-                        let f = s.current_file;
-                        s.toggle_collapsed(f)
+                        if let Some(file) = s.current_diff_file() {
+                            s.toggle_collapsed(file);
+                        }
                     }
                     ReviewAction::Comment => s.start_comment(None, "", None),
                     ReviewAction::Discuss => {
