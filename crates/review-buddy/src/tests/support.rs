@@ -443,6 +443,9 @@ impl GitHubAPI for FlakyGitHub {
         }
         self.base.file_contents(owner, repo, path, git_ref)
     }
+    fn confirm_contents_access(&self, owner: &str, repo: &str, commit_oid: &str) -> GitHubResult<()> {
+        self.base.confirm_contents_access(owner, repo, commit_oid)
+    }
     fn start_review(&self, id: &str, head_oid: &str) -> GitHubResult<String> {
         self.base.start_review(id, head_oid)
     }

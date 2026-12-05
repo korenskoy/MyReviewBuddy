@@ -361,6 +361,36 @@ fn codeowners_menu_filters_the_native_tree_and_diff() {
 }
 
 #[test]
+fn codeowners_menu_retries_a_masked_denial_before_allowing_unowned() {
+    use crate::demo::DemoGitHub;
+    use crate::pr_store::{OwnerFilter, OwnerLookup};
+    use std::sync::Arc;
+
+    let demo = Arc::new(DemoGitHub::synthetic(DiffShape::new(6, 2, 20), 0));
+    demo.set_codeowners(Ok(None));
+    let mut h = Harness::with_app(&[], false, |ctx| ReviewBuddyApp::headless_with_demo(ctx, demo.clone()));
+    let base = h.app.state.current_pr().unwrap().detail.as_ref().unwrap().base_oid.clone();
+    // Both the file paths and the pinned base probe return 404 until access is restored.
+    demo.set_detail(|d| d.base_oid = "c".repeat(40));
+
+    h.click("Code owner ▾");
+    let failed = h.settle();
+    assert!(matches!(h.app.state.current_pr().unwrap().owner_lookup, OwnerLookup::Failed(_)));
+    assert!(failed.texts.contains_key("Could not load CODEOWNERS"));
+    assert!(failed.texts.contains_key("Retry"));
+    assert!(!failed.texts.contains_key("Unowned"));
+
+    demo.set_detail(|d| d.base_oid = base);
+    h.click("Retry");
+    let missing = h.settle();
+    assert!(matches!(h.app.state.current_pr().unwrap().owner_lookup, OwnerLookup::Missing));
+    assert!(missing.texts.contains_key("Unowned"));
+    h.click("Unowned");
+    assert!(h.settle().texts.contains_key("6 of 6 files"));
+    assert_eq!(h.app.state.current_pr().unwrap().owner_filter, Some(OwnerFilter::Unowned));
+}
+
+#[test]
 fn current_file_commands_skip_an_empty_or_refreshing_owner_filter() {
     use crate::demo::DemoGitHub;
     use egui::Key;

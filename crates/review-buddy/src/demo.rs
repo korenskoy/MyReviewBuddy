@@ -245,6 +245,16 @@ impl GitHubAPI for DemoGitHub {
         Ok(lines.join("\n").into_bytes())
     }
 
+    fn confirm_contents_access(&self, owner: &str, repo: &str, commit_oid: &str) -> GitHubResult<()> {
+        let g = self.inner.lock().unwrap();
+        let detail = &g.detail;
+        if owner == detail.pr_ref.owner && repo == detail.pr_ref.repo && commit_oid == detail.base_oid {
+            Ok(())
+        } else {
+            Err(GitHubError::NotFound)
+        }
+    }
+
     fn start_review(&self, _pull_request_id: &str, head_oid: &str) -> GitHubResult<String> {
         self.record("startReview");
         let id = self.new_id("R");
