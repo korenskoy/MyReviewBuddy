@@ -219,6 +219,7 @@ impl FakeSessionInner {
             text: Some(text.into()),
             cost_usd: Some(0.0),
             structured_output: None,
+            ..Default::default()
         }));
     }
 }
@@ -305,6 +306,7 @@ impl ClaudeOneShotRunning for FakeOneShot {
             text: lock(&self.text).clone(),
             cost_usd: Some(0.0),
             structured_output: lock(&self.structured).clone(),
+            ..Default::default()
         })
     }
 }
