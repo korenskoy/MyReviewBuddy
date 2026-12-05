@@ -10,7 +10,7 @@ egui = "0.35.0"
 fontdb = "0.23.0"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 png = "0.18.1"
-review_buddy_core = { version = "0.5.0", path = "../review-buddy-core" }
+review_buddy_core = { version = "0.6.0", path = "../review-buddy-core" }
 serde_json = "1.0.154"
 skrifa = "0.42.1"
 ureq = "2"

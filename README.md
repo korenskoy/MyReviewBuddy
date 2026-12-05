@@ -22,6 +22,7 @@ selected lines. Use **Fix it** when you want a local change to inspect.
 ### A fast, GitHub-style diff
 
 - Unified and split views, syntax highlighting, and expandable context.
+- Choose a monospaced font, style, size, and line height in **Settings → Review → Code font**.
 - A file tree, "Viewed" checkboxes that sync with GitHub, and collapsible files.
 - Filter changed files by a user, team, or email declared in the base branch's
   `CODEOWNERS`. The filter covers the file tree and diff. For a rename, either
