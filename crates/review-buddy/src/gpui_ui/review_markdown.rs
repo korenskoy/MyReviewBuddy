@@ -1,8 +1,8 @@
 use std::ops::Range;
 
 use gpui::{
-    div, prelude::*, px, rgb, AnyElement, ElementId, FontWeight, HighlightStyle, InteractiveText,
-    StyledText, UnderlineStyle, Window,
+    div, prelude::*, px, rgb, AnyElement, ElementId, FontStyle, FontWeight, HighlightStyle,
+    InteractiveText, StrikethroughStyle, StyledText, TextStyle, UnderlineStyle, Window,
 };
 use review_buddy_core::{
     highlight::{
@@ -18,12 +18,29 @@ pub(crate) fn render(
     text: &str,
     palette: Palette,
     code: &CodeTypography,
-    _window: &Window,
+    window: &Window,
 ) -> AnyElement {
-    blocks(&MarkdownParser::parse(text), palette, code)
+    render_with_anchor(text, palette, code, window, &[])
 }
 
-fn blocks(content: &[MarkdownBlock], p: Palette, code: &CodeTypography) -> AnyElement {
+pub(super) fn render_with_anchor(
+    text: &str,
+    palette: Palette,
+    code: &CodeTypography,
+    window: &Window,
+    original: &[String],
+) -> AnyElement {
+    let style = TextStyle { color: palette.text.into(), ..window.text_style() };
+    blocks(&MarkdownParser::parse(text), &style, palette, code, original)
+}
+
+fn blocks(
+    content: &[MarkdownBlock],
+    style: &TextStyle,
+    p: Palette,
+    code: &CodeTypography,
+    original: &[String],
+) -> AnyElement {
     div()
         .min_w_0()
         .flex()
@@ -31,27 +48,26 @@ fn blocks(content: &[MarkdownBlock], p: Palette, code: &CodeTypography) -> AnyEl
         .gap_1()
         .children(content.iter().enumerate().map(|(i, block)| {
             div().id(ElementId::named_usize("markdown-block", i)).min_w_0().child(match block {
-                MarkdownBlock::Paragraph(text) => inline("paragraph", text, p),
+                MarkdownBlock::Paragraph(text) => inline("paragraph", text, style, p, code),
                 MarkdownBlock::Heading { level, text } => div()
                     .text_size(px(if *level == 1 { 18. } else { 15. }))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(inline("heading", text, p))
+                    .child(inline(
+                        "heading",
+                        text,
+                        &TextStyle { font_weight: FontWeight::SEMIBOLD, ..style.clone() },
+                        p,
+                        code,
+                    ))
                     .into_any_element(),
                 MarkdownBlock::Code { language, text } => {
                     code_block(text, language.as_deref(), p, code)
                 }
-                MarkdownBlock::Suggestion(text) => div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(div().text_color(p.muted).child("Suggested replacement"))
-                    .child(code_block(text, None, p, code))
-                    .into_any_element(),
+                MarkdownBlock::Suggestion(text) => suggestion(original, text, p, code),
                 MarkdownBlock::Quote(inner) => div()
                     .border_l_2()
                     .border_color(p.border)
                     .pl_2()
-                    .child(blocks(inner, p, code))
+                    .child(blocks(inner, style, p, code, original))
                     .into_any_element(),
                 MarkdownBlock::List(list) => div()
                     .flex()
@@ -71,8 +87,16 @@ fn blocks(content: &[MarkdownBlock], p: Palette, code: &CodeTypography) -> AnyEl
                             .flex()
                             .items_start()
                             .gap_2()
-                            .child(div().text_color(p.muted).child(label))
-                            .child(blocks(&item.blocks, p, code))
+                            .child(
+                                div().flex_none().min_w(px(18.)).text_color(p.muted).child(label),
+                            )
+                            .child(div().flex_1().min_w_0().child(blocks(
+                                &item.blocks,
+                                style,
+                                p,
+                                code,
+                                original,
+                            )))
                     }))
                     .into_any_element(),
                 MarkdownBlock::Table(table) => div()
@@ -85,7 +109,7 @@ fn blocks(content: &[MarkdownBlock], p: Palette, code: &CodeTypography) -> AnyEl
                                 .id(("markdown-table-row", i))
                                 .border_b_1()
                                 .border_color(p.border)
-                                .child(inline("table-row", &row.join(" | "), p))
+                                .child(inline("table-row", &row.join(" | "), style, p, code))
                         },
                     ))
                     .into_any_element(),
@@ -93,6 +117,69 @@ fn blocks(content: &[MarkdownBlock], p: Palette, code: &CodeTypography) -> AnyEl
             })
         }))
         .into_any_element()
+}
+
+fn suggestion(
+    original: &[String],
+    replacement: &str,
+    p: Palette,
+    code: &CodeTypography,
+) -> AnyElement {
+    let dark = p.bg.r < 0.5;
+    let remove_bg = rgb(if dark { 0x392529 } else { 0xffebe9 });
+    let add_bg = rgb(if dark { 0x223329 } else { 0xe6ffec });
+    let row = |line: &str, added: bool| {
+        let (key, marker, bg, marker_color) = if added {
+            ("suggestion-added", "+", add_bg, addition_color(p))
+        } else {
+            ("suggestion-removed", "−", remove_bg, p.danger)
+        };
+        div()
+            .debug_selector(|| key.into())
+            .min_w_0()
+            .flex()
+            .items_start()
+            .bg(bg)
+            .px(px(8.))
+            .font(code.font.clone())
+            .text_size(code.size)
+            .line_height(code.row_height)
+            .child(div().flex_none().w(px(18.)).text_color(marker_color).child(marker))
+            .child(div().flex_1().min_w_0().text_color(p.text).child(line.to_owned()))
+    };
+    div()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .rounded_md()
+        .border_1()
+        .border_color(p.border)
+        .overflow_hidden()
+        .child(
+            div()
+                .px(px(8.))
+                .py_1()
+                .bg(p.panel)
+                .font_weight(FontWeight::SEMIBOLD)
+                .child("Suggested change"),
+        )
+        .when(original.is_empty(), |view| {
+            let label = if replacement.is_empty() {
+                "Delete original lines · original lines unavailable"
+            } else {
+                "Original lines unavailable"
+            };
+            view.child(div().px(px(8.)).text_color(p.muted).child(label))
+        })
+        .children(original.iter().map(|line| row(line, false)))
+        .when(!replacement.is_empty(), |view| {
+            view.children(replacement.split('\n').map(|line| row(line, true)))
+        })
+        .into_any_element()
+}
+
+fn addition_color(p: Palette) -> gpui::Rgba {
+    rgb(if p.bg.r < 0.5 { 0x7ee787 } else { 0x116329 })
 }
 
 fn code_block(text: &str, language: Option<&str>, p: Palette, code: &CodeTypography) -> AnyElement {
@@ -103,7 +190,7 @@ fn code_block(text: &str, language: Option<&str>, p: Palette, code: &CodeTypogra
     for line in text.split('\n') {
         if matches!(language, Some("diff" | "patch")) {
             let color = match line.as_bytes().first() {
-                Some(b'+') => Some(if p.bg.r < 0.5 { rgb(0x7ee787) } else { rgb(0x116329) }),
+                Some(b'+') => Some(addition_color(p)),
                 Some(b'-') => Some(p.danger),
                 Some(b'@') => Some(p.accent),
                 _ => None,
@@ -198,33 +285,63 @@ fn syntax_color(kind: TokenKind, p: Palette) -> gpui::Rgba {
     })
 }
 
-fn inline(id: &'static str, text: &str, p: Palette) -> AnyElement {
-    let (rendered, links) = inline_links(text);
-    let base = StyledText::new(rendered);
-    if links.is_empty() {
-        return base.into_any_element();
+fn inline(
+    id: &'static str,
+    text: &str,
+    base: &TextStyle,
+    p: Palette,
+    code: &CodeTypography,
+) -> AnyElement {
+    let Inline { text, spans } = Inline::parse(text);
+    let mut ranges = Vec::new();
+    let mut urls = Vec::new();
+    let runs = spans
+        .into_iter()
+        .map(|span| {
+            let mut style = base.clone();
+            if span.style.bold {
+                style.font_weight = FontWeight::BOLD;
+            }
+            if span.style.italic {
+                style.font_style = FontStyle::Italic;
+            }
+            if span.style.strike {
+                style.strikethrough = Some(StrikethroughStyle { thickness: px(1.), color: None });
+            }
+            if let Some(url) = span.url {
+                style.color = p.accent.into();
+                style.underline =
+                    Some(UnderlineStyle { thickness: px(1.), color: None, wavy: false });
+                ranges.push(span.range.clone());
+                urls.push(url);
+            }
+            if span.style.code {
+                style.background_color = Some(p.hover.into());
+            }
+            let mut run = style.to_run(span.range.len());
+            if span.style.code {
+                run.font = code.font.clone();
+            }
+            run
+        })
+        .collect();
+    let view = StyledText::new(text).with_runs(runs);
+    if urls.is_empty() {
+        return view.into_any_element();
     }
-    let ranges: Vec<_> = links.iter().map(|(range, _)| range.clone()).collect();
-    let style = HighlightStyle {
-        underline: Some(UnderlineStyle {
-            color: Some(p.accent.into()),
-            thickness: px(1.),
-            wavy: false,
-        }),
-        ..highlight(p.accent)
-    };
-    InteractiveText::new(
-        id,
-        base.with_highlights(ranges.iter().cloned().map(|range| (range, style))),
-    )
-    .on_click(ranges, move |i, _, cx| cx.open_url(&links[i].1))
-    .into_any_element()
+    InteractiveText::new(id, view)
+        .on_click(ranges, move |i, _, cx| cx.open_url(&urls[i]))
+        .into_any_element()
 }
 
+// Never pass Markdown destinations to the OS without an explicit HTTP(S) scheme and authority.
 fn safe_url(url: &str) -> bool {
-    let host = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://"));
-    host.is_some_and(|host| !host.is_empty() && !host.starts_with(['/', '?', '#', '\\']))
-        && !url.chars().any(|c| c.is_control() || c.is_whitespace())
+    let authority = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .and_then(|rest| rest.split(['/', '?', '#']).next());
+    authority.is_some_and(|value| !value.is_empty() && !value.contains('@'))
+        && !url.chars().any(|c| c.is_control() || c.is_whitespace() || c == '\\')
 }
 
 fn explicit_link(rest: &str) -> Option<(&str, &str, usize)> {
@@ -247,56 +364,185 @@ fn explicit_link(rest: &str) -> Option<(&str, &str, usize)> {
     None
 }
 
-// shortcut: keep inline emphasis and unsupported markup as text until richer Markdown is needed.
-fn inline_links(text: &str) -> (String, Vec<(Range<usize>, String)>) {
-    let mut rest = text;
-    let mut rendered = String::new();
-    let mut links = Vec::new();
-    while !rest.is_empty() {
-        if rest.starts_with('`') {
-            let ticks = rest.bytes().take_while(|b| *b == b'`').count();
-            if let Some(end) = rest[ticks..].find(&rest[..ticks]) {
-                rendered.push_str(&rest[ticks..ticks + end]);
-                rest = &rest[ticks + end + ticks..];
+fn bare_link(rest: &str) -> Option<(&str, &str, usize)> {
+    if !rest.starts_with("http://") && !rest.starts_with("https://") {
+        return None;
+    }
+    let end = rest
+        .find(|c: char| c.is_whitespace() || matches!(c, ')' | '>' | '<' | '`'))
+        .unwrap_or(rest.len());
+    let url = rest[..end].trim_end_matches(['.', ',', ';', ':']);
+    Some((url, url, url.len()))
+}
+
+#[derive(Clone, Copy, Default)]
+struct InlineStyle {
+    bold: bool,
+    italic: bool,
+    strike: bool,
+    code: bool,
+}
+
+struct Span {
+    range: Range<usize>,
+    style: InlineStyle,
+    url: Option<String>,
+}
+
+#[derive(Default)]
+struct Inline {
+    text: String,
+    spans: Vec<Span>,
+}
+
+impl Inline {
+    fn parse(text: &str) -> Self {
+        let mut parsed = Self::default();
+        parsed.scan(text, InlineStyle::default(), 0);
+        parsed
+    }
+
+    fn push(&mut self, text: &str, style: InlineStyle, url: Option<&str>) {
+        if text.is_empty() {
+            return;
+        }
+        let start = self.text.len();
+        self.text.push_str(text);
+        self.spans.push(Span { range: start..self.text.len(), style, url: url.map(str::to_owned) });
+    }
+
+    fn scan(&mut self, text: &str, style: InlineStyle, depth: usize) {
+        let mut i = 0;
+        let mut start = 0;
+        while i < text.len() {
+            let rest = &text[i..];
+            if rest.starts_with('`') {
+                let ticks = rest.bytes().take_while(|b| *b == b'`').count();
+                if let Some(end) = code_end(&rest[ticks..], ticks) {
+                    self.push(&text[start..i], style, None);
+                    self.push(
+                        rest[ticks..ticks + end].trim(),
+                        InlineStyle { code: true, ..style },
+                        None,
+                    );
+                    i += ticks + end + ticks;
+                    start = i;
+                } else {
+                    i += ticks;
+                }
                 continue;
             }
-        }
-        let explicit = explicit_link(rest);
-        let candidate = explicit.or_else(|| {
-            if !rest.starts_with("http://") && !rest.starts_with("https://") {
-                return None;
+            let previous = text[..i].chars().next_back();
+            let candidate = explicit_link(rest).or_else(|| {
+                if previous.is_none_or(|c| c.is_whitespace() || matches!(c, '(' | '[' | '{' | '<'))
+                {
+                    bare_link(rest)
+                } else {
+                    None
+                }
+            });
+            if let Some((label, url, len)) = candidate {
+                if safe_url(url) {
+                    self.push(&text[start..i], style, None);
+                    self.push(if label.is_empty() { url } else { label }, style, Some(url));
+                    start = i + len;
+                }
+                i += len;
+                continue;
             }
-            let end = rest
-                .find(|c: char| c.is_whitespace() || matches!(c, ')' | '>' | '<' | '`'))
-                .unwrap_or(rest.len());
-            let url = rest[..end].trim_end_matches(['.', ',', ';', ':']);
-            Some((url, url, url.len()))
-        });
-        if let Some((label, url, advance)) = candidate {
-            if safe_url(url) {
-                let start = rendered.len();
-                rendered.push_str(if label.is_empty() { url } else { label });
-                links.push((start..rendered.len(), url.to_owned()));
-            } else {
-                rendered.push_str(&rest[..advance]);
+            if depth < 8 {
+                let in_word = previous.is_some_and(char::is_alphanumeric);
+                if let Some((marker, inner, nested)) = emphasis(rest, in_word, style) {
+                    self.push(&text[start..i], style, None);
+                    self.scan(inner, nested, depth + 1);
+                    i += marker.len() * 2 + inner.len();
+                    start = i;
+                    continue;
+                }
             }
-            rest = &rest[advance..];
-        } else if let Some(c) = rest.chars().next() {
-            rendered.push(c);
-            rest = &rest[c.len_utf8()..];
+            i += rest.chars().next().unwrap().len_utf8();
         }
+        self.push(&text[start..], style, None);
     }
-    (rendered, links)
+}
+
+fn code_end(mut text: &str, count: usize) -> Option<usize> {
+    let mut offset = 0;
+    while let Some(next) = text.find('`') {
+        let ticks = text[next..].bytes().take_while(|b| *b == b'`').count();
+        if ticks == count {
+            return Some(offset + next);
+        }
+        offset += next + ticks;
+        text = &text[next + ticks..];
+    }
+    None
+}
+
+fn emphasis(
+    text: &str,
+    in_word: bool,
+    style: InlineStyle,
+) -> Option<(&'static str, &str, InlineStyle)> {
+    let marker =
+        ["***", "___", "**", "__", "~~", "*", "_"].into_iter().find(|m| text.starts_with(m))?;
+    let delimiter = marker.chars().next()?;
+    if delimiter == '_' && in_word {
+        return None;
+    }
+    let rest = &text[marker.len()..];
+    if rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let end = rest.match_indices(marker).find_map(|(end, _)| {
+        let before = rest[..end].chars().next_back()?;
+        let after = rest[end + marker.len()..].chars().next();
+        if before.is_whitespace()
+            || (marker.len() == 1 && (before == delimiter || after == Some(delimiter)))
+            || (delimiter == '_' && after.is_some_and(char::is_alphanumeric))
+        {
+            return None;
+        }
+        Some(end)
+    })?;
+    let nested = InlineStyle {
+        bold: style.bold || (delimiter != '~' && marker.len() >= 2),
+        italic: style.italic || (delimiter != '~' && marker.len() != 2),
+        strike: style.strike || delimiter == '~',
+        ..style
+    };
+    Some((marker, &rest[..end], nested))
 }
 
 #[test]
 fn links_keep_unicode_ranges_and_do_not_activate_other_schemes() {
-    let (body, links) = inline_links("α [説明](https://github.com/x(a)) [no](file:///tmp/x) `https://plain.test` https://ok.test.");
+    let parsed = Inline::parse("α [説明](https://github.com/x(a)) [no](file:///tmp/x) [no](javascript:alert(1)) `https://plain.test` https://ok.test.");
+    let body = parsed.text;
+    let links: Vec<_> = parsed.spans.into_iter().filter_map(|s| Some((s.range, s.url?))).collect();
     assert_eq!(links.len(), 2);
     assert_eq!(&body[links[0].0.clone()], "説明");
     assert_eq!(&links[0].1, "https://github.com/x(a)");
     assert!(body.contains("[no](file:///tmp/x)"));
+    assert!(body.contains("[no](javascript:alert(1))"));
     assert_eq!(&body[links[1].0.clone()], "https://ok.test");
+}
+
+#[test]
+fn inline_formats_text_without_rewriting_source() {
+    let source = "**жирный** *курсив* ~~старое~~ ``a_`б`` ***оба*** обычный_текст";
+    let parsed = Inline::parse(source);
+    assert_eq!(parsed.text, "жирный курсив старое a_`б оба обычный_текст");
+    let spans: Vec<_> = parsed
+        .spans
+        .iter()
+        .filter(|s| s.style.bold || s.style.italic || s.style.strike || s.style.code)
+        .collect();
+    assert!(spans[0].style.bold && !spans[0].style.italic);
+    assert!(spans[1].style.italic && !spans[1].style.bold);
+    assert!(spans[2].style.strike);
+    assert!(spans[3].style.code);
+    assert!(spans[4].style.italic && spans[4].style.bold);
+    assert!(parsed.spans.iter().all(|span| parsed.text.get(span.range.clone()).is_some()));
 }
 
 #[test]
@@ -305,4 +551,45 @@ fn language_names_use_the_shared_syntax_lexer() {
     let tokens =
         Lexer::new(fence_language("python")).tokenize("def run():", &mut LexState::default());
     assert_eq!(tokens[0].kind, TokenKind::Keyword);
+}
+
+#[cfg(all(test, feature = "gpui-test-support"))]
+#[gpui::test]
+fn markdown_links_only_open_valid_destinations(cx: &mut gpui::TestAppContext) {
+    struct Fixture;
+    impl gpui::Render for Fixture {
+        fn render(&mut self, window: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+            let p = Palette::for_window(window);
+            let code = CodeTypography::from_settings(&Default::default(), window);
+            let style = window.text_style();
+            div().flex().flex_col().gap_2().p_2().children(
+                [
+                    ("unsafe-markdown-link", "[local](file:///tmp/priv)"),
+                    ("literal-markdown-link", "`https://example.test/no`"),
+                    ("safe-markdown-link", "[documentation](https://example.test/docs)"),
+                ]
+                .map(|(id, text)| {
+                    div()
+                        .id(id)
+                        .debug_selector(|| id.into())
+                        .child(inline(id, text, &style, p, &code))
+                }),
+            )
+        }
+    }
+
+    let platform = cx.clone();
+    let (_, cx) = cx.add_window_view(|_, _| Fixture);
+    cx.update(|window, app| window.draw(app).clear());
+    for (id, expected) in [
+        ("unsafe-markdown-link", None),
+        ("literal-markdown-link", None),
+        ("safe-markdown-link", Some("https://example.test/docs")),
+    ] {
+        let bounds = cx.debug_bounds(id).unwrap();
+        let pos = gpui::point(bounds.left() + px(4.), bounds.center().y);
+        cx.simulate_mouse_move(pos, None, gpui::Modifiers::none());
+        cx.simulate_click(pos, gpui::Modifiers::none());
+        assert_eq!(platform.opened_url().as_deref(), expected, "link row {id}");
+    }
 }

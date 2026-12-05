@@ -118,14 +118,52 @@ fn review_widgets_save_rejected_drafts_and_control_github_mutations(cx: &mut Tes
     let submit_key = if cfg!(target_os = "macos") { "cmd-enter" } else { "ctrl-enter" };
     cx.simulate_keystrokes(submit_key);
     drain(cx);
-    root.update(cx, |root, cx| {
-        let store = root.state.current_pr_mut().unwrap();
+    let thread_id = root.read_with(cx, |root, _| {
+        let store = root.state.current_pr().unwrap();
         assert!(!store.composers.contains_key(&id));
-        assert!(store.threads.values().any(|thread| thread.path == anchor.path
-            && thread.side == anchor.side
-            && thread.line == Some(anchor.end_line)
-            && thread.comments.iter().any(|c| c.body == with_suggestion && c.is_pending)));
-        store.update_review_body("Summary stays until published".into());
+        let thread = store
+            .threads
+            .values()
+            .find(|thread| {
+                thread.path == anchor.path
+                    && thread.side == anchor.side
+                    && thread.line == Some(anchor.end_line)
+                    && thread.comments.iter().any(|c| c.body == with_suggestion && c.is_pending)
+            })
+            .unwrap();
+        let expected = store.lines_for(&anchor);
+        assert!(!expected.is_empty());
+        assert_eq!(suggestion_lines(store, thread), expected);
+        let mut outdated = thread.clone();
+        outdated.is_outdated = true;
+        assert!(suggestion_lines(store, &outdated).is_empty());
+        thread.id.clone()
+    });
+    wrapper.update(cx, |wrapper, cx| {
+        wrapper.block = InlineBlockRef::new(
+            thread_id,
+            InlineBlockKind::ReviewThread,
+            anchor.side,
+            anchor.end_line,
+        );
+        cx.notify();
+    });
+    draw(cx);
+    let removed = cx.debug_bounds("suggestion-removed").unwrap();
+    let added = cx.debug_bounds("suggestion-added").unwrap();
+    assert!(added.top() > removed.top());
+    assert!(added.top() + gpui::px(1.) >= removed.bottom(), "removed {removed:?}, added {added:?}");
+    click(cx, "edit-comment");
+    root.read_with(cx, |root, _| {
+        let store = root.state.current_pr().unwrap();
+        assert_eq!(store.composers.values().next().unwrap().text, with_suggestion);
+    });
+    click(cx, "cancel-composer");
+    root.update(cx, |root, cx| {
+        root.state
+            .current_pr_mut()
+            .unwrap()
+            .update_review_body("Summary stays until published".into());
         root.state.ui.show_submit_review = true;
         cx.notify();
     });
@@ -165,7 +203,8 @@ fn review_widgets_save_rejected_drafts_and_control_github_mutations(cx: &mut Tes
             store.composers.keys().next().unwrap().clone()
         });
         wrapper.update(cx, |wrapper, cx| {
-            wrapper.block.id = id;
+            wrapper.block =
+                InlineBlockRef::new(id, InlineBlockKind::Composer, anchor.side, anchor.end_line);
             cx.notify();
         });
     };

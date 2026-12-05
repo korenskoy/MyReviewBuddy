@@ -103,6 +103,19 @@ fn thread_anchor(thread: &ReviewThread) -> Option<CodeAnchor> {
     Some(CodeAnchor::new(thread.path.clone(), thread.side, thread.start_line.unwrap_or(line), line))
 }
 
+fn suggestion_lines(store: &PRStore, thread: &ReviewThread) -> Vec<String> {
+    let Some(end) = thread.line.filter(|_| !thread.is_outdated) else { return vec![] };
+    let anchor =
+        CodeAnchor::new(thread.path.clone(), thread.side, thread.start_line.unwrap_or(end), end);
+    let lines = store.lines_for(&anchor);
+    let count = anchor.end_line.saturating_sub(anchor.start_line).saturating_add(1);
+    if usize::try_from(count) == Ok(lines.len()) {
+        lines
+    } else {
+        vec![]
+    }
+}
+
 fn location(anchor: &CodeAnchor) -> String {
     let side = if anchor.side == DiffSide::Left { "base" } else { "head" };
     if anchor.is_multiline() {
@@ -154,6 +167,7 @@ fn thread_card(
         _ => "Open conversation",
     };
     let mut panel = card(p).child(div().text_color(p.muted).child(status));
+    let original = std::cell::OnceCell::new();
     for comment in &thread.comments {
         let mut tools = bar()
             .child(div().font_weight(FontWeight::SEMIBOLD).child(format!("@{}", comment.author)))
@@ -219,6 +233,14 @@ fn thread_card(
         }
         let body = if let Some(edit) = edit {
             composer(view, store, edit, p, window, cx)
+        } else if comment.body.contains("suggestion") {
+            markdown::render_with_anchor(
+                &comment.body,
+                p,
+                &code,
+                window,
+                original.get_or_init(|| suggestion_lines(store, thread)),
+            )
         } else {
             markdown::render(&comment.body, p, &code, window)
         };
