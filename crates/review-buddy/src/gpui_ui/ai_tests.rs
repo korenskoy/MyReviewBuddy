@@ -1,0 +1,577 @@
+use std::{
+    path::{Path, PathBuf},
+    sync::{atomic::Ordering, Arc, Mutex},
+    time::Duration,
+};
+
+use gpui::{
+    div, prelude::*, px, size, AppContext, Context, Entity, Modifiers, Render, Subscription,
+    TestAppContext, VisualTestContext, Window,
+};
+use review_buddy_core::{
+    ai::{
+        Action, Cancellation, ContentBlock, Effort, Event, Model, OutputSink, Profile, Provider,
+        ProviderAdapter, ProviderError, RunRequest, RunResult, Session, ToolResult,
+    },
+    persistence::AppSettings,
+    support::synthetic::SyntheticDiff,
+    DiffSide, FindingState, FixStatus,
+};
+use serde_json::json;
+
+use crate::{
+    app::AppState,
+    gpui_ui::{
+        controls::{ButtonKind, Palette},
+        discuss,
+        shell::ReviewBuddyWindow,
+        text_editor::TextEditor,
+    },
+    pr_store::{OwnerFilter, PRStore, TaskState},
+    rt::Spawner,
+    tests::support::{commit, first_addition, Harness, Opts, TEST_SHAPE},
+};
+
+use super::{
+    profiles::{col, command, row},
+    render,
+};
+
+struct Scene {
+    root: Entity<ReviewBuddyWindow>,
+    _observe: Subscription,
+    _wake: async_channel::Sender<()>,
+}
+
+impl Render for Scene {
+    fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.root.update(cx, |root, cx| {
+            let tools = row()
+                .child(command(
+                    "fixture-summary",
+                    "Summary",
+                    ButtonKind::Normal,
+                    Palette::for_window(w),
+                    cx,
+                    |root, _, _| {
+                        root.ai.show(Action::Summary);
+                    },
+                ))
+                .child(command(
+                    "fixture-pre-review",
+                    "Pre-review",
+                    ButtonKind::Normal,
+                    Palette::for_window(w),
+                    cx,
+                    |root, _, _| {
+                        root.ai.show(Action::PreReview);
+                    },
+                ))
+                .child(command(
+                    "fixture-discuss-selection",
+                    "Discuss selection",
+                    ButtonKind::Normal,
+                    Palette::for_window(w),
+                    cx,
+                    |root, _, _| {
+                        assert!(discuss::start_selected(&mut root.state).is_some());
+                    },
+                ));
+            let body = if root.ai.selected().is_some() {
+                render(&mut root.ai, &mut root.state, w, cx)
+            } else if root.state.ui.show_discuss_panel {
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w(px(530.))
+                    .child(discuss::render(&mut root.discuss, &mut root.state, w, cx))
+                    .into_any_element()
+            } else {
+                div().into_any_element()
+            };
+            col().size_full().child(tools).child(body)
+        })
+    }
+}
+
+fn mount<'a>(
+    fixture: &mut Harness,
+    cx: &'a mut TestAppContext,
+) -> (Entity<ReviewBuddyWindow>, &'a mut VisualTestContext) {
+    cx.update(TextEditor::bind_keys);
+    let spare = AppState::new(fixture.services.clone(), fixture.app.spawner.clone());
+    let app = std::mem::replace(&mut fixture.app, spare);
+    let (scene, cx) = cx.add_window_view(move |w, cx| {
+        let (wake, idle) = async_channel::bounded(1);
+        let (_, unused_jobs) = Spawner::inline();
+        let root = cx.new(|cx| ReviewBuddyWindow::new(app, unused_jobs, idle, false, w, cx));
+        let observe = cx.observe(&root, |_, _, cx| cx.notify());
+        Scene {
+            root,
+            _observe: observe,
+            _wake: wake,
+        }
+    });
+    cx.simulate_resize(size(px(1080.), px(900.)));
+    let root = scene.read_with(cx, |s, _| s.root.clone());
+    (root, cx)
+}
+
+fn draw(cx: &mut VisualTestContext) {
+    cx.update(|w, app| {
+        w.refresh();
+        w.draw(app).clear();
+    });
+    cx.run_until_parked();
+}
+
+fn click(cx: &mut VisualTestContext, id: &'static str) {
+    draw(cx);
+    let target = cx
+        .debug_bounds(id)
+        .unwrap_or_else(|| panic!("Missing control {id}"));
+    cx.simulate_mouse_move(target.center(), None, Modifiers::none());
+    cx.simulate_click(target.center(), Modifiers::none());
+    cx.run_until_parked();
+}
+
+fn drain(root: &Entity<ReviewBuddyWindow>, h: &Harness, cx: &mut VisualTestContext) {
+    root.update(cx, |root, cx| {
+        while let Ok(job) = h.rx.try_recv() {
+            job(&mut root.state);
+        }
+        cx.notify();
+    });
+    cx.run_until_parked();
+}
+
+fn edit_pr<R>(
+    root: &Entity<ReviewBuddyWindow>,
+    cx: &mut VisualTestContext,
+    f: impl FnOnce(&mut PRStore) -> R,
+) -> R {
+    root.update(cx, |root, cx| {
+        let r = f(root.state.current_pr_mut().unwrap());
+        cx.notify();
+        r
+    })
+}
+
+fn inspect_pr<R>(
+    root: &Entity<ReviewBuddyWindow>,
+    cx: &mut VisualTestContext,
+    f: impl FnOnce(&PRStore) -> R,
+) -> R {
+    root.read_with(cx, |root, _| f(root.state.current_pr().unwrap()))
+}
+
+fn selector(base: &str, id: &str) -> &'static str {
+    Box::leak(format!("{base}{id}").into_boxed_str())
+}
+
+#[derive(Default)]
+struct CatalogAdapter {
+    runs: Mutex<Vec<(Profile, PathBuf, String)>>,
+}
+
+impl ProviderAdapter for CatalogAdapter {
+    fn catalog(&self, _: &Path) -> Result<Vec<Model>, ProviderError> {
+        Ok(vec![Model {
+            id: "fixture".into(),
+            label: "Fixture model".into(),
+            effort: Effort::Levels(vec!["high".into()]),
+        }])
+    }
+
+    fn supports(&self, _: Action) -> Result<(), ProviderError> {
+        Ok(())
+    }
+
+    fn session(&self, _: RunRequest, _: OutputSink) -> Result<Box<dyn Session>, ProviderError> {
+        panic!("Summary must not start a session")
+    }
+
+    fn run(
+        &self,
+        request: RunRequest,
+        prompt: &str,
+        _: &Cancellation,
+    ) -> Result<RunResult, ProviderError> {
+        assert_eq!(request.action, Action::Summary);
+        self.runs
+            .lock()
+            .unwrap()
+            .push((request.profile, request.cwd, prompt.to_owned()));
+        Ok(RunResult {
+            structured_output: Some(json!({
+                "summary": "Fixture summary",
+                "readingOrder": [{"path":"Sources/Module0/Feature1/File1.swift", "reason":"Read it first"}],
+                "risks":[{"description":"Watch the first change"}]
+            })),
+            ..Default::default()
+        })
+    }
+}
+
+#[gpui::test]
+fn ai_widgets_run_cancel_switch_profiles_and_handle_findings(cx: &mut TestAppContext) {
+    let adapter = Arc::new(CatalogAdapter::default());
+    let mut fixture = Harness::with_adapters(Opts::default(), |services| {
+        services
+            .adapters
+            .insert(Provider::OpenCode, adapter.clone());
+    });
+    fixture.load();
+    fixture.ensure_worktree().unwrap();
+    let path = fixture.path(1);
+    let line = first_addition(fixture.s(), 1);
+    fixture.act(|store| store.request_codeowners());
+    fixture.s().set_owner_filter(Some(OwnerFilter::Unowned));
+    assert!(fixture.s().options.hidden_files.contains(&1));
+    let original_head = fixture.s().detail.as_ref().unwrap().head_oid.clone();
+    let (root, cx) = mount(&mut fixture, cx);
+    click(cx, "fixture-summary");
+    click(cx, "ai-profile");
+    click(cx, "ai-profile-override");
+    click(cx, "ai-provider-OpenCode");
+    for _ in 0..100 {
+        draw(cx);
+        if cx.debug_bounds("ai-model-fixture").is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    click(cx, "ai-model-fixture");
+    click(cx, "ai-effort-high");
+    click(cx, "ai-profile");
+    click(cx, "ai-run");
+    click(cx, "ai-cancel");
+    inspect_pr(&root, cx, |store| {
+        assert!(store.ai_cancellations[&Action::Summary].is_cancelled());
+        assert!(
+            matches!(&store.summary_state, TaskState::Running(status) if status == "Cancelling…")
+        );
+    });
+    drain(&root, &fixture, cx);
+    inspect_pr(&root, cx, |store| {
+        assert_eq!(store.summary_state, TaskState::Cancelled);
+        assert!(store.summary.is_none());
+    });
+
+    click(cx, "ai-run");
+    edit_pr(&root, cx, |store| {
+        store.detail.as_mut().unwrap().head_oid = "newer".into()
+    });
+    drain(&root, &fixture, cx);
+    inspect_pr(&root, cx, |store| assert!(store.summary.is_none()));
+    edit_pr(&root, cx, |store| {
+        store.detail.as_mut().unwrap().head_oid = original_head.clone()
+    });
+    click(cx, "ai-run");
+    drain(&root, &fixture, cx);
+    inspect_pr(&root, cx, |store| {
+        let result = store.summary.as_ref().unwrap();
+        assert_eq!(result.summary, "Fixture summary");
+        assert_eq!(
+            result.run.as_ref().unwrap().key.profile,
+            Profile {
+                provider: Provider::OpenCode,
+                model: Some("fixture".into()),
+                effort: Some("high".into())
+            }
+        );
+    });
+    let canonical = SyntheticDiff::make(TEST_SHAPE);
+    for (_, cwd, prompt) in adapter.runs.lock().unwrap().iter() {
+        assert_eq!(cwd, &fixture.worktrees.dir);
+        assert_eq!(
+            prompt
+                .split_once("<pr_diff>\n")
+                .unwrap()
+                .1
+                .strip_suffix("\n</pr_diff>")
+                .unwrap(),
+            canonical
+        );
+    }
+    edit_pr(&root, cx, |store| store.pending_scroll = None);
+    click(cx, "ai-order-0");
+    inspect_pr(&root, cx, |store| {
+        assert!(store.pending_scroll.is_some());
+        assert!(store.owner_filter.is_none());
+    });
+
+    click(cx, "fixture-pre-review");
+    fixture
+        .one_shot
+        .set_error(Some("rate limited, private-debug-data"));
+    click(cx, "ai-run");
+    drain(&root, &fixture, cx);
+    click(cx, "ai-copy-error");
+    let copied = cx.read_from_clipboard().unwrap().text().unwrap();
+    assert!(copied.contains("Rate limit") && !copied.contains("private-debug-data"));
+    fixture.one_shot.set_error(None);
+    let findings = ["Accept me", "Discuss me", "Dismiss me"].map(|title| {
+        json!({
+            "path":path, "side":"RIGHT", "startLine":line, "endLine":line,
+            "title":title, "body":"Check this line", "severity":"high", "suggestion":null
+        })
+    });
+    fixture
+        .one_shot
+        .set_structured(&json!({"findings": findings}).to_string());
+    click(cx, "ai-run");
+    drain(&root, &fixture, cx);
+    let id = |cx: &mut VisualTestContext, title| {
+        inspect_pr(&root, cx, |s| {
+            s.findings
+                .values()
+                .find(|f| f.title == title)
+                .unwrap()
+                .id
+                .clone()
+        })
+    };
+    let accept_id = id(cx, "Accept me");
+    let dismiss_id = id(cx, "Dismiss me");
+    let discuss_id = id(cx, "Discuss me");
+    let accept = selector("ai-accept-", &accept_id);
+    edit_pr(&root, cx, |store| {
+        store.detail.as_mut().unwrap().head_oid = "stale".into()
+    });
+    draw(cx);
+    inspect_pr(&root, cx, |store| {
+        assert!(store.findings_are_outdated());
+        assert!(store.composers.is_empty());
+    });
+    edit_pr(&root, cx, |store| {
+        store.detail.as_mut().unwrap().head_oid = original_head.clone()
+    });
+    click(cx, selector("ai-dismiss-", &dismiss_id));
+    edit_pr(&root, cx, |store| store.pending_scroll = None);
+    click(cx, selector("ai-jump-", &accept_id));
+    inspect_pr(&root, cx, |s| assert!(s.pending_scroll.is_some()));
+    click(cx, "fixture-pre-review");
+    click(cx, accept);
+    inspect_pr(&root, cx, |s| {
+        let draft = s.composers.values().next().unwrap();
+        assert_eq!(draft.revision.as_ref().unwrap().head_oid, original_head);
+        assert_eq!(draft.anchor().unwrap().path, path);
+    });
+    click(cx, "fixture-pre-review");
+    click(cx, selector("ai-discuss-", &discuss_id));
+    inspect_pr(&root, cx, |s| {
+        assert!(s.controllers[s.active_discuss_id.as_ref().unwrap()]
+            .input
+            .contains("Discuss me"));
+        assert_eq!(
+            s.findings
+                .values()
+                .filter(|f| f.state == FindingState::Dismissed)
+                .count(),
+            1
+        );
+    });
+    assert!(!fixture
+        .demo
+        .calls()
+        .iter()
+        .any(|call| call == "startReview"));
+}
+
+#[gpui::test]
+fn discuss_widgets_restore_stop_transfer_draft_and_commit_locally(cx: &mut TestAppContext) {
+    let settings = AppSettings {
+        ai_actions: [(
+            Action::Fix,
+            Profile {
+                provider: Provider::Codex,
+                ..Profile::default()
+            },
+        )]
+        .into(),
+        ..Default::default()
+    };
+    let mut fixture = Harness::with(Opts {
+        settings,
+        ..Default::default()
+    });
+    fixture.load();
+    let (root, cx) = mount(&mut fixture, cx);
+    let select = |file, cx: &mut VisualTestContext| {
+        edit_pr(&root, cx, |store| {
+            store.select(
+                file,
+                DiffSide::Right,
+                first_addition(store, file),
+                false,
+                None,
+            );
+        })
+    };
+    select(0, cx);
+    click(cx, "fixture-discuss-selection");
+    let id = inspect_pr(&root, cx, |store| store.active_discuss_id.clone().unwrap());
+    drain(&root, &fixture, cx);
+    draw(cx);
+    click(cx, "review-text-editor");
+    cx.simulate_keystrokes("q");
+    cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+        "cmd-enter"
+    } else {
+        "ctrl-enter"
+    });
+    drain(&root, &fixture, cx);
+    let session = fixture.sessions.get(0);
+    session.event(Event::TextDelta {
+        message_id: Some("answer".into()),
+        text: "First answer".into(),
+    });
+    drain(&root, &fixture, cx);
+    let delta = inspect_pr(&root, cx, |s| {
+        let visible = s.controllers[&id].messages().last().unwrap();
+        assert!(visible.is_streaming);
+        visible.id.clone()
+    });
+    click(cx, selector("discuss-copy-", &delta));
+    assert_eq!(
+        cx.read_from_clipboard().unwrap().text().as_deref(),
+        Some("First answer")
+    );
+    session.event(Event::Assistant {
+        message_id: "tool-message".into(),
+        blocks: vec![ContentBlock::ToolUse {
+            id: "tool".into(),
+            name: "Read".into(),
+            input: json!({"file_path":"fixture.txt"}).to_string(),
+        }],
+    });
+    session.event(Event::ToolResults(vec![ToolResult {
+        tool_use_id: "tool".into(),
+        content: "fixture tool output".into(),
+        is_error: false,
+    }]));
+    session.reply("First answer", "restorable-session");
+    drain(&root, &fixture, cx);
+    click(cx, "discuss-tool-tool");
+    click(cx, "discuss-copy-tool-tool");
+    assert!(cx
+        .read_from_clipboard()
+        .unwrap()
+        .text()
+        .unwrap()
+        .contains("fixture tool output"));
+
+    click(cx, "discuss-back");
+    select(1, cx);
+    click(cx, "fixture-discuss-selection");
+    let other = inspect_pr(&root, cx, |store| store.active_discuss_id.clone().unwrap());
+    click(cx, "discuss-delete");
+    edit_pr(&root, cx, |store| {
+        assert!(!store.discuss_threads.contains_key(&other));
+        store.services.store.flush_pr(&store.pr_ref);
+        let saved = store.services.store.load(&store.pr_ref);
+        let thread = saved
+            .discuss_threads
+            .into_iter()
+            .find(|thread| thread.id == id)
+            .unwrap();
+        assert_eq!(thread.session_id.as_deref(), Some("restorable-session"));
+        store.controllers.remove(&id).unwrap().shutdown();
+        store.discuss_threads.insert(id.clone(), thread);
+    });
+    click(cx, selector("discuss-open-", &id));
+    click(cx, "review-text-editor");
+    cx.simulate_keystrokes("s t o p");
+    click(cx, "discuss-send");
+    drain(&root, &fixture, cx);
+    let resumed = fixture.sessions.get(1);
+    assert_eq!(
+        resumed.config.resume_session_id.as_deref(),
+        Some("restorable-session")
+    );
+    click(cx, "discuss-stop");
+    assert_eq!(resumed.interrupts.load(Ordering::SeqCst), 1);
+    inspect_pr(&root, cx, |store| {
+        assert!(!store.controllers[&id].can_stop())
+    });
+    resumed.event(Event::Result(RunResult {
+        subtype: "cancelled".into(),
+        ..Default::default()
+    }));
+    drain(&root, &fixture, cx);
+
+    click(cx, "discuss-profile-discuss");
+    click(cx, "ai-profile-override");
+    click(cx, "ai-provider-Codex");
+    click(cx, "discuss-profile-discuss");
+    click(cx, "review-text-editor");
+    cx.simulate_keystrokes("n e w");
+    click(cx, "discuss-send");
+    assert_eq!(fixture.sessions.count(), 2);
+    click(cx, "discuss-transfer-cancel");
+    inspect_pr(&root, cx, |store| {
+        assert_eq!(store.controllers[&id].input, "new")
+    });
+    click(cx, "discuss-send");
+    click(cx, "discuss-transfer-without");
+    drain(&root, &fixture, cx);
+    let new_session = fixture.sessions.get(2);
+    assert!(!new_session.sent()[0].contains("First answer"));
+    new_session.reply("New answer", "new-session");
+    drain(&root, &fixture, cx);
+
+    fixture.one_shot.set_text(Some("Fixture draft"));
+    click(cx, "discuss-draft");
+    click(cx, "discuss-transfer-send");
+    click(cx, "discuss-stop-draft");
+    drain(&root, &fixture, cx);
+    inspect_pr(&root, cx, |store| {
+        assert_eq!(store.controllers[&id].draft_state, TaskState::Cancelled);
+        assert!(store.composers.is_empty());
+    });
+    click(cx, "discuss-draft");
+    click(cx, "discuss-transfer-send");
+    drain(&root, &fixture, cx);
+    assert!(fixture.one_shot.last_prompt().contains("New answer"));
+    inspect_pr(&root, cx, |store| {
+        let draft = store
+            .composers
+            .values()
+            .find(|c| c.text == "Fixture draft")
+            .unwrap();
+        assert_eq!(draft.anchor(), Some(&store.discuss_threads[&id].anchor));
+        assert_eq!(draft.revision, store.detail.as_ref().map(|d| d.revision()));
+    });
+
+    fixture.worktrees.set_head("before");
+    click(cx, "discuss-fix");
+    click(cx, "discuss-transfer-send");
+    drain(&root, &fixture, cx);
+    inspect_pr(&root, cx, |store| {
+        assert_eq!(store.fix_status(&id).unwrap().status, FixStatus::Running)
+    });
+    fixture.worktrees.set_head("after");
+    fixture
+        .worktrees
+        .set_commits(vec![commit("after", "fixture fix")]);
+    fixture
+        .sessions
+        .get(3)
+        .reply("Committed locally", "fix-session");
+    drain(&root, &fixture, cx);
+    inspect_pr(&root, cx, |store| {
+        assert_eq!(store.fix_status(&id).unwrap().commits, ["after"]);
+        assert_eq!(store.discuss_threads[&id].fix_commits, ["after"]);
+    });
+    assert!(!fixture
+        .worktrees
+        .calls()
+        .iter()
+        .any(|call| call.starts_with("push")));
+    assert!(!fixture
+        .demo
+        .calls()
+        .iter()
+        .any(|call| call == "startReview"));
+}
