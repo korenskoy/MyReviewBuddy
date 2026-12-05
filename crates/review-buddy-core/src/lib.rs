@@ -7,6 +7,7 @@ pub mod highlight;
 pub mod ai;
 pub mod claude;
 pub mod github;
+pub mod codeowners;
 pub mod git;
 pub mod review;
 pub mod support;
