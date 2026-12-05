@@ -452,3 +452,148 @@ int main(void) {{
         .unwrap();
     assert_eq!(result.text.as_deref(), Some("synthetic response"));
 }
+
+#[cfg(target_os = "macos")]
+pub(super) const LOOPBACK_RULES: &str = r#"(deny network-outbound)(allow network-outbound (remote ip "localhost:*"))"#;
+
+#[cfg(target_os = "macos")]
+pub(super) fn loopback_fixture() -> bool {
+    std::env::var_os("REVIEW_BUDDY_TEST_AGY_LOOPBACK").is_some()
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires installed agy, loopback TCP, and the macOS process sandbox"]
+fn installed_agy_uses_the_gemini_key_and_effort_over_loopback() {
+    use std::net::TcpListener;
+
+    const TEST: &str = "ai::antigravity::tests::installed_agy_uses_the_gemini_key_and_effort_over_loopback";
+    const KEY: &str = "fake-review-buddy-loopback-key";
+    const REPLY: &str = "Synthetic reply from loopback.";
+    const EXEC_ENV: &str = "REVIEW_BUDDY_TEST_AGY_LOOPBACK";
+
+    if !loopback_fixture() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let (observed, received) = mpsc::channel();
+        thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut reader = BufReader::new(&stream);
+                let mut first = String::new();
+                reader.read_line(&mut first).unwrap();
+                let target = first.split_ascii_whitespace().nth(1).unwrap();
+                let mut authenticated = target
+                    .split_once('?')
+                    .is_some_and(|(_, query)| query.split('&').any(|kv| kv.strip_prefix("key=") == Some(KEY)));
+                let mut length = 0;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                        break;
+                    }
+                    let (name, value) = line.split_once(':').unwrap();
+                    if name.eq_ignore_ascii_case("x-goog-api-key") {
+                        authenticated |= value.trim() == KEY;
+                    }
+                    if name.eq_ignore_ascii_case("content-length") {
+                        length = value.trim().parse::<usize>().unwrap();
+                    }
+                }
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                let body: Value = serde_json::from_slice(&body).unwrap();
+                let budget = body["generationConfig"]["thinkingConfig"]["thinkingBudget"].as_u64();
+                observed
+                    .send((target.split('?').next().unwrap().to_string(), authenticated, budget))
+                    .unwrap();
+                let event = json!({
+                    "candidates": [{"content": {"role": "model", "parts": [{"text": REPLY}]}, "finishReason": "STOP"}],
+                    "usageMetadata": {"promptTokenCount": 1, "candidatesTokenCount": 1, "totalTokenCount": 2}
+                });
+                let body = format!("data: {event}\n\n");
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            }
+        });
+
+        let agy = std::env::var_os("PATH")
+            .iter()
+            .flat_map(std::env::split_paths)
+            .map(|dir| dir.join("agy"))
+            .find(|path| path.is_file())
+            .unwrap()
+            .canonicalize()
+            .unwrap();
+        let home = Room::new().unwrap();
+        let config = home.0.join(".gemini/antigravity-cli");
+        fs::create_dir_all(&config).unwrap();
+        let settings = r#"{"modelProvider":"gemini","disableTelemetry":true}"#;
+        fs::write(config.join("settings.json"), settings).unwrap();
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--ignored", "--nocapture"])
+            .env_clear()
+            .env("HOME", &home.0)
+            .env("PATH", "/usr/bin:/bin")
+            .env(EXEC_ENV, agy)
+            .env("GEMINI_API_KEY", KEY)
+            .env("GOOGLE_GEMINI_BASE_URL", endpoint)
+            .env("GOOGLE_API_KEY", "not-an-agy-variable")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        for _ in 0..2 {
+            let (target, authenticated, budget) = received.recv_timeout(Duration::from_secs(1)).unwrap();
+            assert_eq!(target, "/v1beta/models/gemini-3.1-pro-preview:streamGenerateContent");
+            assert!(authenticated);
+            assert_eq!(budget, Some(1024));
+        }
+        assert_eq!(fs::read_to_string(config.join("settings.json")).unwrap(), settings);
+        assert!(!home.0.join(".gemini/config/projects").exists());
+        return;
+    }
+
+    let agy = std::env::var(EXEC_ENV).unwrap();
+    let adapter = Adapter::new(agy);
+    let checkout = Room::new().unwrap();
+    let request = |resume_session_id| RunRequest {
+        action: Action::Discuss,
+        profile: Profile {
+            provider: Provider::Antigravity,
+            model: Some("gemini-3.1-pro-high".into()),
+            effort: Some("low".into()),
+        },
+        cwd: checkout.0.clone(),
+        resume_session_id,
+        fork_session: false,
+        system_prompt: None,
+        json_schema: None,
+    };
+    let room = Room::new().unwrap();
+    let discovery = Room::new().unwrap();
+    for command in [
+        adapter.discovery_command(&discovery).unwrap(),
+        adapter.command(&room, &checkout.0).unwrap(),
+    ] {
+        assert!(command.get_envs().all(|(name, _)| name != "GOOGLE_API_KEY"));
+    }
+    let result = adapter
+        .run(
+            request(None),
+            "Return the synthetic loopback response.",
+            &Cancellation::default(),
+        )
+        .unwrap();
+    assert_eq!(result.text.as_deref().map(str::trim), Some(REPLY));
+    assert_eq!(result.effective_model.as_deref(), Some("gemini-3.1-pro-low"));
+    assert_eq!(result.effective_effort.as_deref(), Some("low"));
+    let resumed = adapter
+        .run(
+            request(result.session_id.clone()),
+            "Continue the synthetic conversation.",
+            &Cancellation::default(),
+        )
+        .unwrap();
+    assert_eq!(resumed.session_id, result.session_id);
+    assert_eq!(resumed.text.as_deref().map(str::trim), Some(REPLY));
+}

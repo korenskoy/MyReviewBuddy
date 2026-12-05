@@ -50,7 +50,7 @@ impl Adapter {
 
     fn discover(&self, cancel: &Cancellation) -> Result<Catalog, ProviderError> {
         let room = Room::new()?;
-        let (output, _) = capture(self.discovery_command(&room).arg("models"), cancel, PROBE_TIMEOUT)?;
+        let (output, _) = capture(self.discovery_command(&room)?.arg("models"), cancel, PROBE_TIMEOUT)?;
         let mut models = parse_catalog(&output)?;
         // The CLI advertises separate slugs for effort tiers of the same model.
         let mut representatives = HashMap::new();
@@ -65,10 +65,7 @@ impl Adapter {
             thread::scope(|scope| {
                 let jobs: Vec<_> = batch
                     .iter()
-                    .map(|&id| {
-                        let room = &room;
-                        scope.spawn(move || self.effort(room, id, cancel).map(|effort| (id.clone(), effort)))
-                    })
+                    .map(|&id| scope.spawn(move || self.effort(id, cancel).map(|effort| (id.clone(), effort))))
                     .collect();
                 for job in jobs {
                     let (id, effort) = job.join().map_err(|_| ProviderError::BadOutput)??;
@@ -98,21 +95,27 @@ impl Adapter {
         })
     }
 
-    fn discovery_command(&self, room: &Room) -> Command {
+    fn discovery_command(&self, room: &Room) -> Result<Command, ProviderError> {
+        let home = dirs::home_dir().and_then(|path| path.canonicalize().ok());
+        if home.as_deref().and_then(gemini_api_key).is_some() {
+            // Even local catalog commands may rewrite the settings file at startup.
+            return sandbox_command(&self.executable, room, &room.0.join("no-checkout"));
+        }
         let mut command = Command::new(&self.executable);
         command.current_dir(&room.0).env_clear();
-        if let Some(home) = dirs::home_dir() {
+        if let Some(home) = home {
             command.env("HOME", home);
         }
         if let Some(path) = std::env::var_os("PATH") {
             command.env("PATH", path);
         }
-        command
+        Ok(command)
     }
 
-    fn effort(&self, room: &Room, model: &str, cancel: &Cancellation) -> Result<Effort, ProviderError> {
+    fn effort(&self, model: &str, cancel: &Cancellation) -> Result<Effort, ProviderError> {
+        let room = Room::new()?;
         let (output, _) = capture(
-            self.discovery_command(room)
+            self.discovery_command(&room)?
                 .args(["--model", model, "-p", "/effort", "--output-format", "json"]),
             cancel,
             PROBE_TIMEOUT,
@@ -213,7 +216,7 @@ impl Adapter {
     fn command(&self, room: &Room, checkout: &Path) -> Result<Command, ProviderError> {
         #[cfg(test)]
         if self.fixture_root.is_some() {
-            return Ok(self.discovery_command(room));
+            return self.discovery_command(room);
         }
         sandbox_command(&self.executable, room, checkout)
     }
@@ -548,6 +551,8 @@ fn process_error(diagnostics: &str) -> ProviderError {
     let lower = diagnostics.to_ascii_lowercase();
     if lower.contains("location is not supported") {
         failed("Google does not serve the selected account from this location")
+    } else if lower.contains("gemini_api_key") || lower.contains("api key not valid") {
+        failed("check GEMINI_API_KEY for the selected Gemini API key mode")
     } else if [
         "authentication",
         "log in",
@@ -775,6 +780,19 @@ impl Drop for Room {
     }
 }
 
+fn gemini_api_key(home: &Path) -> Option<std::ffi::OsString> {
+    let key = std::env::var_os("GEMINI_API_KEY").filter(|value| !value.is_empty())?;
+    let path = home.join(".gemini/antigravity-cli/settings.json");
+    // Read only agy's own configuration, not a symlink target or a credential store.
+    let selected = path.canonicalize().ok().as_ref() == Some(&path)
+        && path.metadata().is_ok_and(|metadata| metadata.is_file())
+        && fs::File::open(&path)
+            .ok()
+            .and_then(|file| serde_json::from_reader::<_, Value>(file.take(1024 * 1024)).ok())
+            .is_some_and(|settings| settings["modelProvider"] == "gemini");
+    selected.then_some(key)
+}
+
 #[cfg(target_os = "macos")]
 fn sandbox_command(executable: &str, room: &Room, checkout: &Path) -> Result<Command, ProviderError> {
     // Deny the checkout even if the configured worktree root is outside the home directory.
@@ -826,10 +844,38 @@ fn sandbox_command(executable: &str, room: &Room, checkout: &Path) -> Result<Com
             .ok_or_else(|| failed("the sandbox requires UTF-8 paths"))?;
         command.args(["-D", &format!("{name}={path}")]);
     }
-    command.args(["-p", POLICY]).arg(&binary).current_dir(&room.0);
+    #[cfg(test)]
+    let restricted_policy: String;
+    #[cfg(test)]
+    let policy = if tests::loopback_fixture() {
+        restricted_policy = format!("{POLICY}{}", tests::LOOPBACK_RULES);
+        &restricted_policy
+    } else {
+        POLICY
+    };
+    #[cfg(not(test))]
+    let policy = POLICY;
+    command.args(["-p", policy]).arg(&binary).current_dir(&room.0);
+    command.env_clear();
+    let runtime_home = if let Some(key) = gemini_api_key(&home) {
+        // Pass only the documented variables, never through arguments, files, or diagnostics.
+        command.env("GEMINI_API_KEY", key);
+        if let Some(endpoint) = std::env::var_os("GOOGLE_GEMINI_BASE_URL").filter(|value| !value.is_empty()) {
+            command.env("GOOGLE_GEMINI_BASE_URL", endpoint);
+        }
+        // agy needs a default project record even in API key mode. Keep it disposable
+        // and expose only the existing allowlisted CLI state for settings and resume.
+        let isolated = room.0.join("home");
+        let gemini = isolated.join(".gemini");
+        fs::create_dir_all(gemini.join("config/projects"))
+            .and_then(|_| std::os::unix::fs::symlink(&data, gemini.join("antigravity-cli")))
+            .map_err(|_| failed("cannot prepare the isolated Gemini CLI project"))?;
+        isolated
+    } else {
+        home
+    };
     command
-        .env_clear()
-        .env("HOME", home)
+        .env("HOME", runtime_home)
         .env("PATH", "/usr/bin:/bin")
         .env("TMPDIR", &room.0)
         .env("LANG", "en_US.UTF-8");
