@@ -3,6 +3,7 @@
 use egui::{Color32, CornerRadius, FontId, Response, RichText, Sense, Stroke, Ui, Vec2};
 use review_buddy_core::Date;
 
+use super::code_font::CodeFont;
 use crate::theme::Palette;
 
 pub fn pal(ui: &Ui) -> Palette {
@@ -111,14 +112,14 @@ pub fn suggestion_preview(ui: &mut Ui, old: &[String], new: &[String]) {
             ui.set_width(ui.available_width());
             ui.label(RichText::new("± Suggested change").strong().size(13.0));
         });
-        let mono = FontId::monospace(13.0);
+        let font = CodeFont::current(ui);
         for (lines, bg, marker, mc) in [(old, p.del_bg, "-", p.del_marker), (new, p.add_bg, "+", p.add_marker)] {
             for l in lines {
                 egui::Frame::new().fill(bg).inner_margin(egui::Margin::symmetric(8, 1)).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(marker).font(mono.clone()).color(mc));
-                        ui.label(RichText::new(l).font(mono.clone()).color(p.text));
+                        ui.add(font.label(marker, mc));
+                        ui.add(font.label(l, p.text));
                     });
                 });
             }

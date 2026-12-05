@@ -17,6 +17,9 @@ use std::time::{Duration, Instant};
 /// Default delay before a PR state save hits the disk.
 pub const DEFAULT_DEBOUNCE: Duration = Duration::from_millis(400);
 
+pub const CODE_SIZE_RANGE: std::ops::RangeInclusive<f64> = 9.0..=24.0;
+pub const CODE_LINE_HEIGHT_RANGE: std::ops::RangeInclusive<f64> = 1.2..=2.5;
+
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
@@ -35,6 +38,10 @@ pub struct AppSettings {
     pub notify_on_review_requests: bool,
     pub large_file_threshold: i64,
     pub font_size: f64,
+    /// None uses the same system font (or bundled fallback) as older versions.
+    pub code_font_face: Option<String>,
+    pub code_font_style: Option<String>,
+    pub code_line_height: f64,
     pub hide_whitespace: bool,
 }
 
@@ -52,12 +59,23 @@ impl Default for AppSettings {
             notify_on_review_requests: true,
             large_file_threshold: 2000,
             font_size: 12.0,
+            code_font_face: None,
+            code_font_style: None,
+            code_line_height: 1.65,
             hide_whitespace: false,
         }
     }
 }
 
 impl AppSettings {
+    pub fn code_size(&self) -> f64 {
+        bounded_number(self.font_size, CODE_SIZE_RANGE, 12.0)
+    }
+
+    pub fn code_spacing(&self) -> f64 {
+        bounded_number(self.code_line_height, CODE_LINE_HEIGHT_RANGE, 1.65)
+    }
+
     pub fn global_ai_profile(&self) -> Profile {
         self.ai_profile.clone().unwrap_or_else(|| {
             let legacy_model = self.claude_model.trim();
@@ -92,10 +110,17 @@ impl AppSettings {
             ai_actions: field(obj, "aiActions", d.ai_actions),
             notify_on_review_requests: field(obj, "notifyOnReviewRequests", d.notify_on_review_requests),
             large_file_threshold: field(obj, "largeFileThreshold", d.large_file_threshold),
-            font_size: field(obj, "fontSize", d.font_size),
+            font_size: bounded_number(field(obj, "fontSize", d.font_size), CODE_SIZE_RANGE, d.font_size),
+            code_font_face: field::<Option<String>>(obj, "codeFontFace", None).filter(|s| !s.trim().is_empty()),
+            code_font_style: field::<Option<String>>(obj, "codeFontStyle", None).filter(|s| !s.trim().is_empty()),
+            code_line_height: bounded_number(field(obj, "codeLineHeight", d.code_line_height), CODE_LINE_HEIGHT_RANGE, d.code_line_height),
             hide_whitespace: field(obj, "hideWhitespace", d.hide_whitespace),
         })
     }
+}
+
+fn bounded_number(value: f64, range: std::ops::RangeInclusive<f64>, default: f64) -> f64 {
+    if value.is_finite() { value.clamp(*range.start(), *range.end()) } else { default }
 }
 
 impl<'de> Deserialize<'de> for AppSettings {
@@ -475,6 +500,10 @@ mod tests {
             repo_clones: HashMap::from([("o/r".into(), "/code/r".into())]),
             view_mode: DiffViewMode::Split,
             claude_model: "opus".into(),
+            font_size: 15.5,
+            code_font_face: Some("Menlo".into()),
+            code_font_style: Some("Bold Italic".into()),
+            code_line_height: 1.8,
             ..Default::default()
         };
         store.save_settings(&s).unwrap();
@@ -532,6 +561,14 @@ mod tests {
         // Through serde too.
         let s2: AppSettings = serde_json::from_str(r#"{"hideWhitespace":true,"fontSize":14}"#).unwrap();
         assert!(s2.hide_whitespace && s2.font_size == 14.0);
+        assert_eq!((s2.code_font_face, s2.code_font_style, s2.code_line_height), (None, None, 1.65));
+        let s3: AppSettings = serde_json::from_str(r#"{"fontSize":999,"codeFontFace":[],"codeFontStyle":" ","codeLineHeight":-4}"#).unwrap();
+        assert_eq!((s3.code_size(), s3.code_spacing()), (24.0, 1.2));
+        assert!(s3.code_font_face.is_none() && s3.code_font_style.is_none());
+        let s4: AppSettings = serde_json::from_str(r#"{"codeLineHeight":"large","codeFontFace":"Unknown","codeFontStyle":1}"#).unwrap();
+        assert_eq!(s4.code_font_face.as_deref(), Some("Unknown"));
+        assert!(s4.code_font_style.is_none());
+        assert_eq!(s4.code_spacing(), 1.65);
         std::fs::write(&path, "garbage").unwrap();
         assert_eq!(store.load_settings(), AppSettings::default());
         std::fs::write(&path, "[1,2]").unwrap();

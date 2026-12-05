@@ -5,9 +5,10 @@ use std::sync::{Arc, Mutex};
 use egui::{Align, FontId, Layout, RichText, Ui};
 use review_buddy_core::diff::layout::DiffViewMode;
 use review_buddy_core::git::process::ToolLocator;
-use review_buddy_core::persistence::AppSettings;
+use review_buddy_core::persistence::{AppSettings, CODE_LINE_HEIGHT_RANGE, CODE_SIZE_RANGE};
 use review_buddy_core::support::keychain::Keychain;
 
+use super::code_font::{Catalog, CodeFont, SYSTEM};
 use super::common::{card, gh_button, pal, BtnKind};
 use crate::app::AppState;
 
@@ -125,6 +126,11 @@ pub fn settings_window(ctx: &egui::Context, state: &mut AppState, s: &mut Settin
         });
 
     if edited != before {
+        if edited.code_font_face != before.code_font_face || edited.code_font_style != before.code_font_style
+            || edited.font_size != before.font_size || edited.code_line_height != before.code_line_height
+        {
+            ctx.request_discard("code typography settings changed");
+        }
         let affects_layout = edited.view_mode != before.view_mode
             || edited.large_file_threshold != before.large_file_threshold
             || edited.hide_whitespace != before.hide_whitespace;
@@ -196,11 +202,15 @@ fn divider(ui: &mut Ui) {
 
 /// A labelled row with its control right-aligned.
 fn row(ui: &mut Ui, label: &str, control: impl FnOnce(&mut Ui)) {
+    labelled_row(ui, label, |ui, _| control(ui));
+}
+
+fn labelled_row(ui: &mut Ui, label: &str, control: impl FnOnce(&mut Ui, egui::Id)) {
     let p = pal(ui);
     ui.horizontal(|ui| {
         ui.set_min_height(24.0);
-        ui.label(RichText::new(label).size(14.0).color(p.text));
-        ui.with_layout(Layout::right_to_left(Align::Center), control);
+        let label = ui.label(RichText::new(label).size(14.0).color(p.text));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| control(ui, label.id));
     });
 }
 
@@ -470,8 +480,69 @@ fn head_truncate(s: &str, max: usize) -> String {
 
 // MARK: Review
 
+fn code_number(ui: &mut Ui, input: egui::DragValue<'_>) -> egui::Response {
+    // DragValue switches from a button to a TextEdit, which ignores interact_size.y.
+    let text_height = ui.text_style_height(&ui.style().drag_value_text_style);
+    let margin = egui::Margin::from(ui.spacing().button_padding);
+    ui.spacing_mut().interact_size = egui::vec2(60.0, text_height + margin.sum().y);
+    ui.add(input)
+}
+
 fn review_tab(ui: &mut Ui, s: &mut AppSettings) {
     let p = pal(ui);
+    section(ui, "Code font", None, |ui| {
+        let catalog = Catalog::installed();
+        let mut face = catalog.family(s.code_font_face.as_deref());
+        labelled_row(ui, "Face", |ui, label| {
+            let mut picked = false;
+            egui::ComboBox::from_id_salt("code-font-face").width(240.0).selected_text(face.unwrap_or(SYSTEM)).show_ui(ui, |ui| {
+                picked |= ui.selectable_value(&mut face, None, SYSTEM).clicked();
+                for name in catalog.families() {
+                    picked |= ui.selectable_value(&mut face, Some(name), name).clicked();
+                }
+                if picked {
+                    ui.close();
+                }
+            }).response.labelled_by(label);
+            if picked && s.code_font_face.as_deref() != face {
+                s.code_font_face = face.map(str::to_owned);
+                s.code_font_style = None;
+            }
+        });
+        labelled_row(ui, "Style", |ui, label| {
+            let preferred = if s.code_font_face.is_some() && face.is_none() { None } else { s.code_font_style.as_deref() };
+            let mut style = catalog.style(face, preferred);
+            let current = style;
+            egui::ComboBox::from_id_salt("code-font-style").width(240.0).selected_text(style).show_ui(ui, |ui| {
+                for name in catalog.styles(face) {
+                    if ui.selectable_value(&mut style, name, name).clicked() {
+                        ui.close();
+                    }
+                }
+            }).response.labelled_by(label);
+            if style != current {
+                s.code_font_face = face.map(str::to_owned);
+                s.code_font_style = Some(style.to_owned());
+            }
+        });
+        labelled_row(ui, "Size (pt)", |ui, label| {
+            let mut size = s.code_size();
+            if code_number(ui, egui::DragValue::new(&mut size).range(CODE_SIZE_RANGE).speed(0.1).max_decimals(1)).labelled_by(label).changed() {
+                s.font_size = size;
+            }
+        });
+        labelled_row(ui, "Line height", |ui, label| {
+            let mut height = s.code_spacing();
+            if code_number(ui, egui::DragValue::new(&mut height).range(CODE_LINE_HEIGHT_RANGE).speed(0.01).fixed_decimals(2).suffix("×")).labelled_by(label).changed() {
+                s.code_line_height = height;
+            }
+        });
+        egui::Frame::new().fill(p.subtle).corner_radius(6).inner_margin(egui::Margin::symmetric(10, 4)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.add(CodeFont::current(ui).label("let rows = lines.iter();\n// Review the diff", p.text).extend());
+        });
+    });
+
     section(ui, "AI", None, |ui| {
         toggle(ui, "Summarize pull requests automatically when opened", &mut s.auto_summarize);
         divider(ui);
@@ -505,13 +576,6 @@ fn review_tab(ui: &mut Ui, s: &mut AppSettings) {
         divider(ui);
         let label = format!("Collapse files with more than {} changed lines", s.large_file_threshold);
         stepper(ui, &label, &mut s.large_file_threshold, 200, 20000, 200);
-        divider(ui);
-        let mut size = s.font_size.round() as i64;
-        stepper(ui, &format!("Code font size: {size} pt"), &mut size, 10, 18, 1);
-        if size != s.font_size.round() as i64 {
-            s.font_size = size as f64;
-        }
-        divider(ui);
     });
 
     section(ui, "Notifications", None, |ui| {

@@ -7,8 +7,13 @@ edition.workspace = true
 chrono = "0.4.45"
 eframe = { version = "0.35.0", features = ["glow"] }
 egui = "0.35.0"
+fontdb = "0.23.0"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 png = "0.18.1"
 review_buddy_core = { version = "0.5.0", path = "../review-buddy-core" }
 serde_json = "1.0.154"
+skrifa = "0.42.1"
 ureq = "2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+core-foundation = "0.9.4"

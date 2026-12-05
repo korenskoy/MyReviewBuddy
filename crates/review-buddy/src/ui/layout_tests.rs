@@ -297,6 +297,178 @@ fn center(r: &Q) -> Pos2 {
     Pos2::new((r[0] as i64 + r[2] as i64) as f32 / 200.0, (r[1] as i64 + r[3] as i64) as f32 / 200.0)
 }
 
+fn painted(out: &egui::FullOutput) -> Vec<(&egui::epaint::TextShape, Rect)> {
+    fn walk<'a>(s: &'a Shape, clip: Rect, found: &mut Vec<(&'a egui::epaint::TextShape, Rect)>) {
+        match s {
+            Shape::Text(t) if clip.intersects(Rect::from_min_size(t.pos, t.galley.size())) => found.push((t, clip)),
+            Shape::Vec(items) => items.iter().for_each(|s| walk(s, clip, found)),
+            _ => {}
+        }
+    }
+    let mut found = vec![];
+    for s in &out.shapes {
+        walk(&s.shape, s.clip_rect, &mut found);
+    }
+    found
+}
+
+#[test]
+fn markdown_uses_review_typography_only_for_code_and_keeps_links_clickable() {
+    let ctx = egui::Context::default();
+    let mut fonts = egui::FontDefinitions::default();
+    let family = egui::FontFamily::Name("test code face".into());
+    fonts.families.insert(family.clone(), fonts.families[&egui::FontFamily::Monospace].clone());
+    ctx.set_fonts(fonts);
+    let font = egui::FontId::new(18.0, family);
+    super::code_font::CodeFont { id: font.clone(), line_height: 32.0 }.set_current(&ctx);
+    let document = "Try `example()` and [the docs](https://example.invalid).\n\n```rust\nlet a = 1;\nlet b = 2;\n```\n\n```suggestion\nreplacement()\n```";
+    let frame = |events| ctx.run_ui(RawInput { events, screen_rect: Some(Rect::from_min_size(Pos2::ZERO, SCREEN)), ..Default::default() }, |ui| {
+        super::markdown::markdown(ui, document, &["original()".into()]);
+    });
+    frame(vec![]);
+    let out = frame(vec![]);
+    let text = painted(&out);
+    let paragraph = text.iter().find(|(t, _)| t.galley.text() == "Try example() and the docs.").unwrap().0;
+    for s in &paragraph.galley.job.sections {
+        let run = &paragraph.galley.text()[s.byte_range.start.0..s.byte_range.end.0];
+        assert_eq!(s.format.font_id, if run == "example()" { font.clone() } else { egui::FontId::proportional(13.0) });
+    }
+    let block = text.iter().find(|(t, _)| t.galley.text().starts_with("let a")).unwrap().0;
+    assert!(block.galley.job.sections.iter().all(|s| s.format.font_id == font && s.format.line_height == Some(32.0)));
+    let suggestion = text.iter().find(|(t, _)| t.galley.text() == "replacement()").unwrap().0;
+    assert_eq!(suggestion.galley.job.sections[0].format.font_id, font);
+
+    let link_pos = paragraph.pos + paragraph.galley.pos_from_cursor(egui::text::CCursor::new(22)).center().to_vec2();
+    let click = |pressed| Event::PointerButton { pos: link_pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    frame(vec![Event::PointerMoved(link_pos)]);
+    frame(vec![click(true)]);
+    let out = frame(vec![click(false)]);
+    assert!(out.platform_output.commands.iter().any(|c| matches!(c, egui::OutputCommand::OpenUrl(url) if url.url == "https://example.invalid")));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn native_code_font_controls_update_diff_geometry_and_persist() {
+    use egui::accesskit::{ActionData, ActionRequest, TreeId};
+    use review_buddy_core::diff::layout::DiffViewMode;
+
+    fn click_painted(h: &mut Harness, label: &str) {
+        let snap = h.frame(vec![]);
+        let p = center(snap.texts.get(label).unwrap_or_else(|| panic!("no visible label {label:?}")).last().unwrap());
+        h.move_to(Some(p));
+        h.button(p, true);
+        h.button(p, false);
+        h.settle();
+    }
+
+    let mut h = Harness::new(&[Step::Cmd("settings"), Step::Click("Review")], false);
+    let default = h.app.metrics.clone().unwrap();
+    assert_eq!(default.font(), &egui::FontId::monospace(12.0));
+    assert_eq!(default.line_height, 20.0);
+    let reference = h.app.state.current.clone().unwrap();
+    h.app.view.canvases.get_mut(&reference).unwrap().block_heights.insert("stale".into(), 234.0);
+
+    click_painted(&mut h, "System Default");
+    h.click("Menlo");
+    h.settle();
+    assert_eq!(h.app.state.services.settings().code_font_face.as_deref(), Some("Menlo"));
+    click_painted(&mut h, "Regular");
+    click_painted(&mut h, "Bold Italic");
+    h.settle();
+    let face = h.app.metrics.clone().unwrap();
+    assert!(matches!(face.font().family, egui::FontFamily::Name(_)));
+    assert_eq!(face.font().size, 12.0);
+    assert_ne!(default.font(), face.font());
+    assert!(!h.app.view.canvases[&reference].block_heights.contains_key("stale"));
+    h.ctx.fonts(|f| {
+        let defs = f.definitions();
+        let data = &defs.font_data[&defs.families[&face.font().family][0]];
+        let font = skrifa::FontRef::from_index(&data.font, data.index).unwrap();
+        use skrifa::MetadataProvider;
+        assert_eq!(font.localized_strings(skrifa::raw::types::NameId::SUBFAMILY_NAME).english_or_first().unwrap().to_string(), "Bold Italic");
+    });
+    h.app.view.canvases.get_mut(&reference).unwrap().block_heights.insert("stale-height".into(), 234.0);
+
+    let out = h.frame_output(vec![]);
+    let (spacing_id, _) = out.platform_output.accesskit_update.as_ref().unwrap().nodes.iter()
+        .find(|(_, n)| n.min_numeric_value() == Some(1.2) && n.supports_action(Action::SetValue)).unwrap();
+    h.frame(vec![Event::AccessKitActionRequest(ActionRequest {
+        action: Action::SetValue, target_tree: TreeId::ROOT, target_node: *spacing_id, data: Some(ActionData::NumericValue(2.4)),
+    })]);
+    h.settle();
+    let current = h.app.metrics.clone().unwrap();
+    assert_eq!(face.font(), current.font());
+    assert!(current.line_height > face.line_height);
+    assert!(!h.app.view.canvases[&reference].block_heights.contains_key("stale-height"));
+    let out = h.frame_output(vec![]);
+    let text = painted(&out);
+    let sample = text.iter().find(|(t, _)| t.galley.text().contains("rows = lines.iter()"))
+        .unwrap_or_else(|| panic!("no visible sample; Review panel: {:?}", text.iter().map(|(t, _)| t.galley.text()).filter(|t| t.contains("Review") || t.contains("row") || t.contains("Line height")).collect::<Vec<_>>())).0;
+    assert_eq!(sample.galley.job.sections[0].format.font_id, *current.font());
+    assert!((sample.galley.rows[1].pos.y - sample.galley.rows[0].pos.y - current.line_height).abs() < 0.1);
+    let label = text.iter().find(|(t, _)| t.galley.text() == "Line height").unwrap().0;
+    assert_eq!(label.galley.job.sections[0].format.font_id.family, egui::FontFamily::Proportional);
+
+    let expected = h.app.state.services.settings();
+    assert_eq!(expected.code_font_face.as_deref(), Some("Menlo"));
+    assert_eq!(expected.code_font_style.as_deref(), Some("Bold Italic"));
+    assert_eq!(expected.code_line_height, 2.4);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while h.app.state.services.store.load_settings() != expected && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(h.app.state.services.store.load_settings(), expected);
+    h.app.state.ui.show_settings = false;
+
+    for mode in [DiffViewMode::Unified, DiffViewMode::Split] {
+        if mode == DiffViewMode::Split {
+            h.ctx.set_zoom_factor(1.25);
+        }
+        h.app.state.services.update_settings(|s| s.view_mode = mode);
+        let store = h.app.state.current_pr_mut().unwrap();
+        store.apply_settings();
+        store.scroll_to_file(0);
+        h.settle();
+        let metrics = h.app.metrics.clone().unwrap();
+        assert_eq!(current.font(), metrics.font());
+        if mode == DiffViewMode::Split {
+            assert_ne!(current, metrics);
+        }
+        let out = h.frame_output(vec![]);
+        let (row, clip) = painted(&out).into_iter()
+            .find(|(t, c)| t.galley.job.sections.first().is_some_and(|s| s.format.font_id == *current.font())
+                && t.galley.text().trim_start().starts_with("const ") && (c.height() - metrics.line_height).abs() < 0.1)
+            .unwrap_or_else(|| panic!("no code row with updated metrics in {mode:?}"));
+        let line = row.galley.text();
+        let start = line.find("const ").unwrap();
+        let point = |col| Pos2::new(
+            row.pos.x + row.galley.pos_from_cursor(egui::text::CCursor::new(col)).left(),
+            clip.center().y,
+        );
+        h.move_to(Some(point(start)));
+        h.button(point(start), true);
+        h.move_to(Some(point(start + 5)));
+        h.button(point(start + 5), false);
+        let store = h.app.state.current_pr().unwrap();
+        let selection = store.selection.as_ref().unwrap();
+        assert_eq!(store.selected_text().as_deref(), Some("const"));
+        assert_eq!(selection.start, selection.end);
+        let anchor = selection.anchor();
+
+        let gutter = Pos2::new(row.pos.x - metrics.marker_width - 12.0, clip.center().y);
+        h.move_to(Some(gutter));
+        h.button(gutter, true);
+        h.button(gutter, false);
+        let selection = h.app.state.current_pr().unwrap().selection.as_ref().unwrap();
+        assert!(!selection.is_partial());
+        assert_eq!(selection.anchor(), anchor);
+    }
+
+    h.app.state.services.update_settings(|s| s.code_font_face = Some("Uninstalled family".into()));
+    h.settle();
+    assert_eq!(h.app.metrics.as_ref().unwrap().font(), &egui::FontId::monospace(12.0));
+}
+
 #[test]
 fn codeowners_menu_filters_the_native_tree_and_diff() {
     use review_buddy_core::diff::layout::{DiffViewMode, RowKind};

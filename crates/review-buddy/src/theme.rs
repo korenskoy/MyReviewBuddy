@@ -228,11 +228,14 @@ impl Palette {
     }
 }
 
-/// Row heights and widths shared by drawing and layout. Monospaced, so widths are arithmetic.
-#[derive(Clone, Copy, Debug)]
+/// The same font and row metrics drive drawing, scrolling, and hit testing.
+#[derive(Clone, Debug, PartialEq)]
 pub struct DiffMetrics {
-    pub font_size: f32,
+    font: egui::FontId,
+    spacing: f32,
+    pixels_per_point: f32,
     pub char_width: f32,
+    digit_width: f32,
     pub line_height: f32,
     pub file_header_height: f32,
     pub hunk_header_height: f32,
@@ -241,27 +244,42 @@ pub struct DiffMetrics {
 }
 
 impl DiffMetrics {
-    pub fn new(ctx: &egui::Context, font_size: f32) -> DiffMetrics {
-        let font = egui::FontId::monospace(font_size);
-        let char_width = ctx.fonts_mut(|f| f.glyph_width(&font, 'M'));
+    pub fn new(ctx: &egui::Context, font: egui::FontId, spacing: f32) -> DiffMetrics {
+        let (char_width, digit_width, min_row) = ctx.fonts_mut(|f| {
+            let mut measure = |text: &str| f.layout_no_wrap(text.into(), font.clone(), egui::Color32::WHITE);
+            let sample = measure("ÁÉÅ|JjQğypqgj_{}[]()/\\");
+            let size = sample.size().y;
+            let mesh = sample.mesh_bounds;
+            let min_row = size + 2.0 * (-mesh.min.y).max(mesh.max.y - size).max(0.0);
+            let width = measure("MMMM").size().x / 4.0;
+            let digits = measure("0123456789").size().x / 10.0;
+            (width.max(1.0), digits.max(1.0), min_row)
+        });
         DiffMetrics {
-            font_size,
+            line_height: (font.size * spacing).max(min_row).ceil(),
+            font,
+            spacing,
+            pixels_per_point: ctx.pixels_per_point(),
             char_width,
-            line_height: (font_size * 1.65).ceil(),
+            digit_width,
             file_header_height: 38.0,
             hunk_header_height: 24.0,
             placeholder_height: 64.0,
-            marker_width: 22.0,
+            marker_width: (char_width + 14.0).max(22.0),
         }
     }
 
-    pub fn font(&self) -> egui::FontId {
-        egui::FontId::monospace(self.font_size)
+    pub fn font(&self) -> &egui::FontId {
+        &self.font
+    }
+
+    pub fn matches(&self, ctx: &egui::Context, font: &egui::FontId, spacing: f32) -> bool {
+        self.font == *font && self.spacing == spacing && self.pixels_per_point == ctx.pixels_per_point()
     }
 
     /// Width of a line-number column for numbers up to `max_line`.
     pub fn number_column_width(&self, max_line: i64) -> f32 {
         let digits = max_line.to_string().len().max(3);
-        digits as f32 * self.char_width + 20.0
+        digits as f32 * self.digit_width + 20.0
     }
 }

@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
-use egui::text::LayoutJob;
+use egui::text::{CCursor, Galley, LayoutJob};
 use egui::{Align2, Color32, CornerRadius, CursorIcon, FontId, Pos2, Rect, Sense, Stroke, TextFormat, Ui, Vec2};
 use review_buddy_core::diff::layout::{DiffViewMode, InlineBlockKind, InlineBlockRef, LayoutRow, PlaceholderReason, RowKind};
 use review_buddy_core::diff::split::{IntralineDiff, SplitAligner};
@@ -24,11 +24,12 @@ use crate::theme::{DiffMetrics, Palette};
 pub struct CanvasState {
     layout_version: u64,
     width: f32,
-    font_size: f32,
+    metrics: Option<DiffMetrics>,
     offsets: Vec<f32>,
     pub block_heights: HashMap<String, f32>,
     h_offset: f32,
     max_code_chars: usize,
+    max_painted_width: f32,
     drag: Option<DragAnchor>,
     /// Pointer position of the last mouse-up, for placing the selection bar.
     bar_point: Option<Pos2>,
@@ -142,21 +143,31 @@ pub fn diff_canvas(ui: &mut Ui, store: &mut PRStore, cs: &mut CanvasState, metri
     };
 
     // Rebuild the row index when the layout or geometry changed; keep the reading position.
-    if cs.layout_version != store.layout_version || cs.width != width || cs.font_size != metrics.font_size || cs.offsets.len() != layout_rows + 1 {
+    let geometry_changed = cs.metrics.as_ref() != Some(metrics) || cs.width != width;
+    let relayout = cs.layout_version != store.layout_version || cs.offsets.len() != layout_rows + 1;
+    if relayout || geometry_changed {
         let anchor = cs.anchor.clone();
-        let relayout = cs.layout_version != store.layout_version;
         cs.layout_version = store.layout_version;
         cs.width = width;
-        cs.font_size = metrics.font_size;
+        if geometry_changed {
+            if let Some(old) = &cs.metrics {
+                cs.h_offset *= metrics.char_width / old.char_width;
+            }
+            cs.metrics = Some(metrics.clone());
+            cs.block_heights.clear();
+        }
+        cs.max_painted_width = 0.0;
         rebuild_offsets(store, cs, metrics);
-        cs.max_code_chars = max_code_chars(store);
-        if relayout && store.pending_scroll.is_none() {
+        if relayout {
+            cs.max_code_chars = max_code_chars(store);
+        }
+        if store.pending_scroll.is_none() {
             if let Some((path, rows_in, px)) = anchor {
                 if let (Some(l), Some(f)) = (&store.layout, store.diff.as_ref().and_then(|d| d.file_index(&path))) {
                     let r = l.row_range_for_file(f);
                     if !r.is_empty() {
                         let row = (r.start + rows_in).min(r.end - 1);
-                        let y = cs.offsets[row] + px;
+                        let y = cs.offsets[row] + px.min((cs.offsets[row + 1] - cs.offsets[row] - 0.1).max(0.0));
                         if (y - cs.scroll_y).abs() > 0.5 {
                             cs.force_scroll = Some(y);
                         }
@@ -181,12 +192,11 @@ pub fn diff_canvas(ui: &mut Ui, store: &mut PRStore, cs: &mut CanvasState, metri
         painter.rect_filled(viewport.translate(origin.to_vec2()), 0.0, p.canvas);
 
         // Horizontal scrolling of the code columns.
-        if resp.hovered() {
-            let dx = ui.input(|i| i.smooth_scroll_delta.x);
-            if dx != 0.0 {
-                let max = (cs.max_code_chars as f32 * metrics.char_width + 40.0 - geo.code_width(DiffSide::Right)).max(0.0);
-                cs.h_offset = (cs.h_offset - dx).clamp(0.0, max);
-            }
+        let dx = if resp.hovered() { ui.input(|i| i.smooth_scroll_delta.x) } else { 0.0 };
+        if geometry_changed || dx != 0.0 {
+            let widest = (cs.max_code_chars as f32 * metrics.char_width).max(cs.max_painted_width);
+            let max = (widest + 40.0 - geo.code_width(DiffSide::Right)).max(0.0);
+            cs.h_offset = (cs.h_offset - dx).clamp(0.0, max);
         }
 
         let first = row_at(cs, viewport.top());
@@ -223,9 +233,9 @@ pub fn diff_canvas(ui: &mut Ui, store: &mut PRStore, cs: &mut CanvasState, metri
             let rect = Rect::from_min_size(Pos2::new(origin.x, origin.y + cs.offsets[i]), Vec2::new(width, cs.offsets[i + 1] - cs.offsets[i]));
             match row.kind {
                 RowKind::Line | RowKind::Pair | RowKind::Expanded => draw_code_row(ui, &painter, store, cs, &geo, metrics, &p, row, rect),
-                RowKind::HunkHeader => draw_hunk_header(ui, &painter, store, &geo, metrics, &p, row, rect),
+                RowKind::HunkHeader => draw_hunk_header(ui, &painter, store, &geo, &p, row, rect),
                 RowKind::ExpandFooter => draw_expand_footer(ui, &painter, store, &geo, &p, row, rect),
-                RowKind::FileHeader => file_header(ui, store, &p, metrics, row.file as usize, rect),
+                RowKind::FileHeader => file_header(ui, store, &p, row.file as usize, rect),
                 RowKind::Placeholder => placeholder(ui, &painter, store, &p, row, rect),
                 RowKind::Block => block_rows.push((i, row, rect)),
             }
@@ -234,7 +244,7 @@ pub fn diff_canvas(ui: &mut Ui, store: &mut PRStore, cs: &mut CanvasState, metri
         if let Some(h) = hover_hit {
             if cs.drag.is_none() {
                 let rect = Rect::from_min_size(Pos2::new(origin.x, origin.y + cs.offsets[h.row]), Vec2::new(width, metrics.line_height));
-                let x = if geo.mode == DiffViewMode::Split && store.layout.as_ref().unwrap().rows[h.row].kind == RowKind::Pair {
+                let x = if geo.mode == DiffViewMode::Split {
                     (if h.side == DiffSide::Left { 0.0 } else { geo.half() }) + geo.num_width + 2.0
                 } else {
                     geo.num_width * 2.0 + 2.0
@@ -244,6 +254,7 @@ pub fn diff_canvas(ui: &mut Ui, store: &mut PRStore, cs: &mut CanvasState, metri
         }
         // Inline blocks: real widgets; report their heights.
         let mut changed = false;
+        let mut delta_above_viewport = 0.0;
         for (i, row, rect) in block_rows {
             let b = store.layout.as_ref().unwrap().blocks[row.a as usize].clone();
             let inner = Rect::from_min_size(rect.min, Vec2::new(width, 4000.0));
@@ -264,12 +275,14 @@ pub fn diff_canvas(ui: &mut Ui, store: &mut PRStore, cs: &mut CanvasState, metri
                 changed = true;
                 // Growth above the viewport would push the content down: keep it still.
                 if cs.offsets[i] < viewport.top() {
-                    let delta = h - (cs.offsets[i + 1] - cs.offsets[i]);
-                    cs.force_scroll = Some(viewport.top() + delta);
+                    delta_above_viewport += h - (cs.offsets[i + 1] - cs.offsets[i]);
                 }
             }
         }
         if changed {
+            if delta_above_viewport != 0.0 {
+                cs.force_scroll = Some(viewport.top() + delta_above_viewport);
+            }
             rebuild_offsets(store, cs, metrics);
             // The rows below were placed with the old height: lay the frame out again
             // before it's shown, so a new or resized block never flickers into place.
@@ -285,7 +298,7 @@ pub fn diff_canvas(ui: &mut Ui, store: &mut PRStore, cs: &mut CanvasState, metri
                 let next_start = cs.offsets[l.row_range_for_file(f).end];
                 let y = (viewport.top()).min(next_start - metrics.file_header_height);
                 let rect = Rect::from_min_size(Pos2::new(origin.x, origin.y + y), Vec2::new(width, metrics.file_header_height));
-                file_header(ui, store, &p, metrics, f, rect);
+                file_header(ui, store, &p, f, rect);
             }
         }
 
@@ -414,17 +427,9 @@ fn hit(store: &PRStore, cs: &CanvasState, geo: &Geo, p: Pos2) -> Option<Hit> {
 
 // MARK: - Text
 
-/// Display text for a line: tabs expanded to 4 spaces, very long lines clipped.
+/// Display text for a span: tabs expanded to 4 spaces.
 fn display(text: &str) -> String {
-    let mut s = String::with_capacity(text.len());
-    for (n, c) in text.chars().enumerate() {
-        if n >= 4000 {
-            s.push('…');
-            break;
-        }
-        if c == '\t' { s.push_str("    ") } else { s.push(c) }
-    }
-    s
+    text.replace('\t', "    ")
 }
 
 /// Display column (chars, tabs = 4) of byte offset `b` in `text`.
@@ -437,7 +442,7 @@ fn byte_of_col(text: &str, col: usize) -> usize {
     let mut c = 0;
     for (i, ch) in text.char_indices() {
         let w = if ch == '\t' { 4 } else { 1 };
-        if c + w / 2 >= col && c >= col.saturating_sub(w - 1) {
+        if col <= c + w / 2 {
             return i;
         }
         c += w;
@@ -509,6 +514,8 @@ fn line_job(lt: &LineText, font: &FontId, p: &Palette) -> LayoutJob {
     let mut job = LayoutJob::default();
     job.wrap.max_width = f32::INFINITY;
     let color = if lt.muted { p.muted_text } else { p.text };
+    let end = if lt.text.len() > 4000 { lt.text.char_indices().nth(4000).map(|(i, _)| i) } else { None };
+    let text = &lt.text[..end.unwrap_or(lt.text.len())];
     let mut pos = 0;
     let push = |job: &mut LayoutJob, s: &str, c: Color32| {
         if !s.is_empty() {
@@ -517,17 +524,24 @@ fn line_job(lt: &LineText, font: &FontId, p: &Palette) -> LayoutJob {
     };
     if let Some(toks) = &lt.tokens {
         for t in toks {
-            let (s, e) = (t.start as usize, (t.start + t.length) as usize);
-            if s < pos || e > lt.text.len() || !lt.text.is_char_boundary(s) || !lt.text.is_char_boundary(e) {
+            let (s, e) = (t.start as usize, ((t.start + t.length) as usize).min(text.len()));
+            if s < pos || s >= e || !text.is_char_boundary(s) || !text.is_char_boundary(e) {
                 continue;
             }
-            push(&mut job, &lt.text[pos..s], color);
-            push(&mut job, &lt.text[s..e], syntax_color(t.kind, p));
+            push(&mut job, &text[pos..s], color);
+            push(&mut job, &text[s..e], syntax_color(t.kind, p));
             pos = e;
         }
     }
-    push(&mut job, &lt.text[pos..], color);
+    push(&mut job, &text[pos..], color);
+    if end.is_some() {
+        push(&mut job, "…", color);
+    }
     job
+}
+
+fn line_galley(ui: &Ui, lt: &LineText, m: &DiffMetrics, p: &Palette) -> Arc<Galley> {
+    ui.fonts_mut(|f| f.layout_job(line_job(lt, m.font(), p)))
 }
 
 // MARK: - Drawing
@@ -573,27 +587,35 @@ fn draw_code_row(
         painter.text(Pos2::new(rect.left() + x + 7.0, rect.center().y), Align2::LEFT_CENTER, s, font.clone(), c);
     };
     let h_off = cs.h_offset;
-    let draw_text = |lt: &LineText, x: f32, clip_w: f32, emph: Option<Color32>, highlight: Option<std::ops::Range<usize>>| {
+    let draw_text = |lt: &LineText, x: f32, clip_w: f32, emph: Option<Color32>, highlight: Option<std::ops::Range<usize>>, widest: &mut f32| {
         let clip = Rect::from_min_size(Pos2::new(rect.left() + x, rect.top()), Vec2::new(clip_w.max(0.0), h)).intersect(painter.clip_rect());
         let pt = painter.with_clip_rect(clip);
         let ox = rect.left() + x + 8.0 - h_off;
-        let cw = m.char_width;
+        let galley = line_galley(ui, lt, m, p);
+        *widest = widest.max(galley.size().x);
+        let x_at = |byte: usize| galley.pos_from_cursor(CCursor::new(col_of_byte(&lt.text, byte))).left();
         if let Some(hl) = highlight {
             let len = lt.text.len();
-            let x0 = col_of_byte(&lt.text, hl.start.min(len)) as f32 * cw;
-            let mut x1 = col_of_byte(&lt.text, hl.end.min(len)) as f32 * cw;
+            let x0 = x_at(hl.start.min(len));
+            let mut x1 = x_at(hl.end.min(len));
             if hl.end > len {
-                x1 += cw / 2.0;
+                x1 += m.char_width / 2.0;
             }
             pt.rect_filled(Rect::from_min_size(Pos2::new(ox + x0, rect.top()), Vec2::new((x1 - x0).max(0.0), h)), 0.0, p.text_selection);
         }
         if let (Some(c), Some(e)) = (emph, &lt.emphasis) {
-            let x0 = col_of_byte(&lt.text, e.start) as f32 * cw;
-            let x1 = col_of_byte(&lt.text, e.end) as f32 * cw;
-            pt.rect_filled(Rect::from_min_size(Pos2::new(ox + x0, rect.top() + 1.0), Vec2::new(x1 - x0, h - 2.0)), 2.0, c);
+            let x0 = x_at(e.start);
+            let x1 = x_at(e.end);
+            pt.rect_filled(Rect::from_min_size(Pos2::new(ox + x0, rect.top() + 1.0), Vec2::new((x1 - x0).max(0.0), h - 2.0)), 2.0, c);
         }
-        let galley = ui.fonts_mut(|f| f.layout_job(line_job(lt, &font, p)));
-        pt.galley(Pos2::new(ox, rect.center().y - galley.size().y / 2.0), galley, p.text);
+        let y = if galley.mesh_bounds.height() > h {
+            rect.center().y - galley.mesh_bounds.center().y
+        } else {
+            (rect.center().y - galley.size().y / 2.0)
+                .max(rect.top() - galley.mesh_bounds.top())
+                .min(rect.bottom() - galley.mesh_bounds.bottom())
+        };
+        pt.galley(Pos2::new(ox, y), galley, p.text);
     };
 
     let (left, right, unified) = side_lines(store, row);
@@ -615,7 +637,7 @@ fn draw_code_row(
         let sel_line = if sel.as_ref().map(|s| s.side) == Some(DiffSide::Left) { dl.old_line as i64 } else { dl.new_line as i64 };
         if let Some(lt) = line_text(store, cs, file, &u) {
             let hl = if partial { sel.as_ref().and_then(|s| s.column_range(sel_line)) } else { None };
-            draw_text(&lt, geo.code_x(DiffSide::Right), geo.code_width(DiffSide::Right), word, hl);
+            draw_text(&lt, geo.code_x(DiffSide::Right), geo.code_width(DiffSide::Right), word, hl, &mut cs.max_painted_width);
         }
         return;
     }
@@ -648,7 +670,7 @@ fn draw_code_row(
         let Some(sl) = sl else { continue };
         if let Some(lt) = line_text(store, cs, file, &sl) {
             let hl = if partial { sel.as_ref().and_then(|s| s.column_range(n)) } else { None };
-            draw_text(&lt, geo.code_x(side), geo.code_width(side), word, hl);
+            draw_text(&lt, geo.code_x(side), geo.code_width(side), word, hl, &mut cs.max_painted_width);
         }
     }
     if geo.mode == DiffViewMode::Split {
@@ -668,7 +690,7 @@ fn arrow(painter: &egui::Painter, center: Pos2, up: bool, color: Color32) {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_hunk_header(ui: &Ui, painter: &egui::Painter, store: &mut PRStore, geo: &Geo, m: &DiffMetrics, p: &Palette, row: LayoutRow, rect: Rect) {
+fn draw_hunk_header(ui: &Ui, painter: &egui::Painter, store: &mut PRStore, geo: &Geo, p: &Palette, row: LayoutRow, rect: Rect) {
     let (file, hunk) = (row.file as usize, row.a as usize);
     painter.rect_filled(rect, 0.0, p.hunk_bg);
     let gw = geo.gutter_width();
@@ -688,7 +710,7 @@ fn draw_hunk_header(ui: &Ui, painter: &egui::Painter, store: &mut PRStore, geo: 
         resp.on_hover_text("Expand up");
     }
     let text = store.files()[file].hunks[hunk].header_text();
-    painter.text(Pos2::new(rect.left() + gw + geo.marker_width + 8.0, rect.center().y), Align2::LEFT_CENTER, text, m.font(), p.muted_text);
+    painter.text(Pos2::new(rect.left() + gw + geo.marker_width + 8.0, rect.center().y), Align2::LEFT_CENTER, text, FontId::monospace(12.0), p.muted_text);
 }
 
 fn draw_expand_footer(ui: &Ui, painter: &egui::Painter, store: &mut PRStore, geo: &Geo, p: &Palette, row: LayoutRow, rect: Rect) {
@@ -749,7 +771,7 @@ fn plus(painter: &egui::Painter, c: Pos2, p: &Palette) {
 }
 
 /// File header bar: chevron, status, path (copy), diffstat, open threads, Viewed toggle.
-pub fn file_header(ui: &mut Ui, store: &mut PRStore, p: &Palette, m: &DiffMetrics, file: usize, rect: Rect) {
+pub fn file_header(ui: &mut Ui, store: &mut PRStore, p: &Palette, file: usize, rect: Rect) {
     let Some(f) = store.files().get(file).cloned() else { return };
     let painter = ui.painter().clone();
     painter.rect_filled(rect, 0.0, p.subtle);
@@ -824,7 +846,7 @@ pub fn file_header(ui: &mut Ui, store: &mut PRStore, p: &Palette, m: &DiffMetric
         }
     }
     // Path: dimmed directory + file name, truncated from the head.
-    let mono = m.font();
+    let mono = FontId::monospace(12.0);
     let path = f.path();
     let (dir, name) = match path.rfind('/') {
         Some(i) => (&path[..=i], &path[i + 1..]),
@@ -836,7 +858,7 @@ pub fn file_header(ui: &mut Ui, store: &mut PRStore, p: &Palette, m: &DiffMetric
     }
     let stat_w = 140.0;
     let max_w = (right - x - stat_w - 30.0).max(60.0);
-    let max_chars = (max_w / m.char_width) as usize;
+    let max_chars = (max_w / ui.fonts_mut(|f| f.glyph_width(&mono, 'M')).max(1.0)) as usize;
     let full: String = format!("{prefix}{dir}{name}");
     let shown_chars = full.chars().count();
     let (muted_part, name_part) = if shown_chars > max_chars && max_chars > 4 {
@@ -905,10 +927,10 @@ fn handle_mouse(
             _ => 1,
         };
         cs.last_press = Some((now, pos, count));
-        mouse_down(store, cs, geo, m, pos, shift, count);
+        mouse_down(ui, store, cs, geo, m, pos, shift, count);
         store.wants_focus = true;
     } else if resp.dragged() && cs.drag.is_some() {
-        mouse_drag(store, cs, geo, m, pos);
+        mouse_drag(ui, store, cs, geo, m, pos);
         // Autoscroll near the edges.
         let clip = ui.clip_rect();
         let screen = ui.input(|i| i.pointer.interact_pos()).unwrap_or_default();
@@ -930,21 +952,22 @@ fn handle_mouse(
     }
 }
 
-fn column_at(store: &mut PRStore, cs: &mut CanvasState, geo: &Geo, m: &DiffMetrics, p: Pos2, row: usize, side: DiffSide) -> Option<usize> {
+fn column_at(ui: &Ui, store: &mut PRStore, cs: &mut CanvasState, geo: &Geo, m: &DiffMetrics, p: Pos2, row: usize, side: DiffSide) -> Option<usize> {
     let r = store.layout.as_ref()?.rows[row];
     let (left, right, unified) = side_lines(store, r);
     let sl = unified.or(if geo.mode == DiffViewMode::Unified { right } else if side == DiffSide::Left { left } else { right })?;
-    let text = line_text(store, cs, r.file as usize, &sl)?.text;
+    let lt = line_text(store, cs, r.file as usize, &sl)?;
     let code_side = if unified.is_some() || geo.mode == DiffViewMode::Unified { DiffSide::Right } else { side };
     let x = p.x - (geo.code_x(code_side) + 8.0 - cs.h_offset);
     if x <= 0.0 {
         return Some(0);
     }
-    let col = (x / m.char_width).round() as usize;
-    Some(byte_of_col(&text, col))
+    let galley = line_galley(ui, &lt, m, &Palette::current(ui.ctx()));
+    let col = galley.cursor_from_pos(Vec2::new(x, galley.size().y / 2.0)).index.0;
+    Some(byte_of_col(&lt.text, col))
 }
 
-fn mouse_down(store: &mut PRStore, cs: &mut CanvasState, geo: &Geo, m: &DiffMetrics, p: Pos2, extend: bool, clicks: u32) {
+fn mouse_down(ui: &Ui, store: &mut PRStore, cs: &mut CanvasState, geo: &Geo, m: &DiffMetrics, p: Pos2, extend: bool, clicks: u32) {
     let Some(h) = hit(store, cs, geo, p) else {
         if store.selection.is_some() {
             store.clear_selection();
@@ -954,7 +977,7 @@ fn mouse_down(store: &mut PRStore, cs: &mut CanvasState, geo: &Geo, m: &DiffMetr
     };
     // Gutter clicks select lines; clicks in the code start a text selection.
     // A triple click selects the line, like a text editor.
-    let column = if h.in_gutter || clicks >= 3 { None } else { column_at(store, cs, geo, m, p, h.row, h.side) };
+    let column = if h.in_gutter || clicks >= 3 { None } else { column_at(ui, store, cs, geo, m, p, h.row, h.side) };
     let path = store.files()[h.file].path().to_string();
     if clicks == 2 && !extend {
         if let (Some(col), Some(text)) = (column, store.lines_for(&CodeAnchor::new(path, h.side, h.line, h.line)).first().cloned()) {
@@ -972,7 +995,7 @@ fn mouse_down(store: &mut PRStore, cs: &mut CanvasState, geo: &Geo, m: &DiffMetr
     cs.bar_point = None;
 }
 
-fn mouse_drag(store: &mut PRStore, cs: &mut CanvasState, geo: &Geo, m: &DiffMetrics, p: Pos2) {
+fn mouse_drag(ui: &Ui, store: &mut PRStore, cs: &mut CanvasState, geo: &Geo, m: &DiffMetrics, p: Pos2) {
     let Some(a) = cs.drag else { return };
     let Some(h) = hit(store, cs, geo, p) else { return };
     if h.file != a.file {
@@ -989,7 +1012,7 @@ fn mouse_drag(store: &mut PRStore, cs: &mut CanvasState, geo: &Geo, m: &DiffMetr
             _ => return,
         }
     };
-    let column = if a.text { column_at(store, cs, geo, m, p, h.row, a.side) } else { None };
+    let column = if a.text { column_at(ui, store, cs, geo, m, p, h.row, a.side) } else { None };
     store.select(a.file, a.side, line, true, column);
 }
 

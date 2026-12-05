@@ -8,7 +8,7 @@ use review_buddy_core::highlight::language::LanguageRegistry;
 use review_buddy_core::highlight::lexer::{LexState, Lexer, TokenKind};
 use review_buddy_core::review::markdown::{MarkdownBlock, MarkdownList, MarkdownParser, MarkdownTable, TableAlignment};
 
-use super::common::{pal, suggestion_preview};
+use super::{code_font::CodeFont, common::{pal, suggestion_preview}};
 use crate::theme::Palette;
 
 pub struct MdStyle {
@@ -144,14 +144,14 @@ fn cell(ui: &mut Ui, text: &str, align: Option<TableAlignment>, size: f32, color
 fn code_block(ui: &mut Ui, text: &str, lang: Option<&str>, p: &Palette) {
     egui::Frame::new().fill(p.subtle).corner_radius(6).inner_margin(egui::Margin::same(10)).show(ui, |ui| {
         ui.set_width(ui.available_width());
-        let font = FontId::monospace(13.0);
+        let font = CodeFont::current(ui);
         let mut job = LayoutJob::default();
         let is_diff = matches!(lang, Some("diff") | Some("patch"));
         let spec = lang.map(|l| LanguageRegistry::language_for_path(&format!("x.{l}")));
         let mut state = LexState::default();
         for (i, line) in text.split('\n').enumerate() {
             if i > 0 {
-                job.append("\n", 0.0, TextFormat::simple(font.clone(), p.text));
+                job.append("\n", 0.0, font.format(p.text));
             }
             if is_diff {
                 let c = if line.starts_with('+') {
@@ -163,7 +163,7 @@ fn code_block(ui: &mut Ui, text: &str, lang: Option<&str>, p: &Palette) {
                 } else {
                     p.text
                 };
-                job.append(line, 0.0, TextFormat::simple(font.clone(), c));
+                job.append(line, 0.0, font.format(c));
                 continue;
             }
             match spec {
@@ -171,7 +171,7 @@ fn code_block(ui: &mut Ui, text: &str, lang: Option<&str>, p: &Palette) {
                     let toks = Lexer::new(spec).tokenize(line, &mut state);
                     append_tokens(&mut job, line, &toks, &font, p);
                 }
-                None => job.append(line, 0.0, TextFormat::simple(font.clone(), p.text)),
+                None => job.append(line, 0.0, font.format(p.text)),
             }
         }
         egui::ScrollArea::horizontal().scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible).id_salt(ui.next_auto_id()).scroll_source(egui::scroll_area::ScrollSource::SCROLL_BAR | egui::scroll_area::ScrollSource::MOUSE_WHEEL).show(ui, |ui| {
@@ -181,11 +181,11 @@ fn code_block(ui: &mut Ui, text: &str, lang: Option<&str>, p: &Palette) {
 }
 
 /// Appends `line` colored by syntax tokens (byte ranges) to `job`.
-pub fn append_tokens(
+fn append_tokens(
     job: &mut LayoutJob,
     line: &str,
     toks: &[review_buddy_core::highlight::lexer::SyntaxToken],
-    font: &FontId,
+    font: &CodeFont,
     p: &Palette,
 ) {
     let mut pos = 0;
@@ -195,13 +195,13 @@ pub fn append_tokens(
             continue;
         }
         if s > pos {
-            job.append(&line[pos..s], 0.0, TextFormat::simple(font.clone(), p.text));
+            job.append(&line[pos..s], 0.0, font.format(p.text));
         }
-        job.append(&line[s..e], 0.0, TextFormat::simple(font.clone(), syntax_color(t.kind, p)));
+        job.append(&line[s..e], 0.0, font.format(syntax_color(t.kind, p)));
         pos = e;
     }
     if pos < line.len() {
-        job.append(&line[pos..], 0.0, TextFormat::simple(font.clone(), p.text));
+        job.append(&line[pos..], 0.0, font.format(p.text));
     }
 }
 
@@ -237,6 +237,7 @@ pub fn inline(ui: &mut Ui, s: &str, size: f32, color: Color32, bold: bool) {
 /// `inline`, optionally without wrapping (table cells scroll instead).
 pub fn inline_wrap(ui: &mut Ui, s: &str, size: f32, color: Color32, bold: bool, wrap: bool) {
     let p = pal(ui);
+    let code = CodeFont::current(ui);
     let mut job = LayoutJob::default();
     job.wrap.max_width = if wrap { ui.available_width() } else { f32::INFINITY };
     let mut links: Vec<(Range<usize>, String)> = vec![];
@@ -246,7 +247,7 @@ pub fn inline_wrap(ui: &mut Ui, s: &str, size: f32, color: Color32, bold: bool, 
         if text.is_empty() {
             return;
         }
-        let font = if st.code { FontId::monospace(size * 0.92) } else { FontId::proportional(size) };
+        let font = if st.code { code.id.clone() } else { FontId::proportional(size) };
         let mut f = TextFormat::simple(font, if link.is_some() { p.accent } else { color });
         f.italics = st.italic;
         if st.bold && !st.code {

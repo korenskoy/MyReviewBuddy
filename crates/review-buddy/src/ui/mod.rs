@@ -3,6 +3,7 @@
 mod ai_profiles;
 pub mod avatars;
 pub mod blocks;
+mod code_font;
 pub mod common;
 pub mod diff_canvas;
 pub mod discuss_panel;
@@ -68,6 +69,7 @@ pub struct ReviewBuddyApp {
     pub view: ViewState,
     jobs: Receiver<Job>,
     metrics: Option<DiffMetrics>,
+    code_fonts: code_font::FontSelection,
     snapshot: Option<snapshot::Snapshot>,
     automation_error: Arc<Mutex<Option<String>>>,
     script: Option<script::ScriptRunner>,
@@ -77,9 +79,9 @@ pub struct ReviewBuddyApp {
 impl ReviewBuddyApp {
     pub fn new(cc: &eframe::CreationContext<'_>, args: Vec<String>, automation_error: Arc<Mutex<Option<String>>>) -> Self {
         let ctx = cc.egui_ctx.clone();
-        install_fonts(&ctx);
+        let fonts = ui_fonts(&ctx);
         install_style(&ctx);
-        let (spawner, jobs) = Spawner::new(Some(ctx));
+        let (spawner, jobs) = Spawner::new(Some(ctx.clone()));
         let arg = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
         let synthetic = args.iter().any(|a| a == "--synthetic");
         let services = if synthetic {
@@ -114,7 +116,8 @@ impl ReviewBuddyApp {
         if script.is_some() {
             cc.egui_ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(1600.0, 1000.0)));
         }
-        ReviewBuddyApp { state, view: ViewState::default(), jobs, metrics: None, snapshot, script, was_focused: true, automation_error }
+        let code_fonts = code_font::FontSelection::new(&ctx, fonts, &state.services.settings());
+        ReviewBuddyApp { state, view: ViewState::default(), jobs, metrics: None, code_fonts, snapshot, script, was_focused: true, automation_error }
     }
 
     fn drain_jobs(&mut self) {
@@ -156,7 +159,7 @@ fn install_style(ctx: &egui::Context) {
     });
 }
 
-fn install_fonts(ctx: &egui::Context) {
+fn ui_fonts(ctx: &egui::Context) -> egui::FontDefinitions {
     let mut fonts = egui::FontDefinitions::default();
     // The system UI font and SF Mono, so text matches other macOS apps. Fallbacks come next
     // (Apple's symbol and Unicode fonts) and egui's bundled fonts last, so a missing glyph
@@ -184,7 +187,6 @@ fn install_fonts(ctx: &egui::Context) {
         first.append(list);
         *list = first;
     }
-    ctx.set_fonts(fonts);
     ctx.all_styles_mut(|s| {
         use egui::{FontFamily::*, FontId, TextStyle};
         s.text_styles = [
@@ -196,6 +198,7 @@ fn install_fonts(ctx: &egui::Context) {
         ]
         .into();
     });
+    fonts
 }
 
 impl eframe::App for ReviewBuddyApp {
@@ -217,7 +220,7 @@ impl ReviewBuddyApp {
 
     #[cfg(test)]
     fn headless_with_demo(ctx: &egui::Context, demo: Arc<DemoGitHub>) -> Self {
-        install_fonts(ctx);
+        let fonts = ui_fonts(ctx);
         install_style(ctx);
         let (spawner, jobs) = Spawner::inline();
         let root = std::env::temp_dir().join(format!("rb-headless-{}", new_id()));
@@ -225,8 +228,9 @@ impl ReviewBuddyApp {
         let mut state = AppState::new(Arc::new(services), spawner);
         state.refresh_inbox();
         state.open(PRRef::new("demo", "synthetic", 1));
+        let code_fonts = code_font::FontSelection::new(ctx, fonts, &state.services.settings());
         ReviewBuddyApp {
-            state, view: ViewState::default(), jobs, metrics: None, snapshot: None, script: None, was_focused: true,
+            state, view: ViewState::default(), jobs, metrics: None, code_fonts, snapshot: None, script: None, was_focused: true,
             automation_error: Arc::new(Mutex::new(None)),
         }
     }
@@ -239,11 +243,15 @@ impl ReviewBuddyApp {
         self.state.tick();
         self.view.retain_prs(&self.state.prs);
         let ctx = ui.ctx().clone();
-        let font_size = self.state.services.settings().font_size as f32;
-        if self.metrics.map(|m| m.font_size != font_size).unwrap_or(true) {
-            self.metrics = Some(DiffMetrics::new(&ctx, font_size.clamp(9.0, 24.0)));
+        let settings = self.state.services.settings();
+        let font = self.code_fonts.font(&ctx, &settings);
+        let spacing = settings.code_spacing() as f32;
+        if self.metrics.as_ref().is_none_or(|m| !m.matches(&ctx, &font, spacing)) {
+            let metrics = DiffMetrics::new(&ctx, font, spacing);
+            code_font::CodeFont { id: metrics.font().clone(), line_height: metrics.line_height }.set_current(&ctx);
+            self.metrics = Some(metrics);
         }
-        let metrics = self.metrics.unwrap();
+        let metrics = self.metrics.as_ref().unwrap().clone();
         if ctx.input(|i| i.viewport().close_requested()) && !self.view.quit_without_saving {
             for s in self.state.prs.values() {
                 s.persist();
@@ -861,7 +869,7 @@ impl ReviewBuddyApp {
                                 Some(Some(Ok(diff))) if diff.is_empty() => { ui.label("No file changes."); }
                                 Some(Some(Ok(diff))) => {
                                     egui::ScrollArea::horizontal().id_salt(&c.sha).show(ui, |ui| {
-                                        ui.add(egui::Label::new(RichText::new(diff).monospace().size(12.0)).wrap_mode(egui::TextWrapMode::Extend));
+                                        ui.add(code_font::CodeFont::current(ui).label(diff, p.text).extend());
                                     });
                                 }
                                 Some(Some(Err(e))) => { ui.colored_label(p.del_marker, e); }

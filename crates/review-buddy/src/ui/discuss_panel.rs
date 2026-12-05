@@ -12,6 +12,7 @@ use crate::theme::Palette;
 use crate::ui::blocks::fix_badge;
 use crate::ui::common::{gh_button, pal, pill, relative, spinner, BtnKind};
 use crate::ui::markdown::markdown;
+use super::code_font::CodeFont;
 
 #[derive(Default)]
 pub struct DiscussPanelState {
@@ -261,10 +262,11 @@ fn anchor_header(ui: &mut Ui, store: &mut PRStore, t: &DiscussThread, intent: &m
             }
             egui::Frame::new().fill(p.subtle).corner_radius(CornerRadius::same(5)).inner_margin(Margin::same(6)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.spacing_mut().item_spacing.y = 1.0;
+                ui.spacing_mut().item_spacing.y = 0.0;
+                let font = CodeFont::current(ui);
                 // One truncated label per line (a multi-line label would truncate to a single row).
                 for l in shown {
-                    ui.add(egui::Label::new(RichText::new(l).font(FontId::monospace(12.0)).color(p.muted_text)).truncate().selectable(false));
+                    ui.add(font.label(l, p.muted_text).truncate().selectable(false));
                 }
             });
         }
@@ -387,7 +389,7 @@ fn bottom_area(ui: &mut Ui, store: &mut PRStore, state: &mut DiscussPanelState, 
         if let Some(preview) = &c.fix_preview {
             ui.collapsing("Review uncommitted Fix it changes", |ui| {
                 egui::ScrollArea::vertical().id_salt("fix-preview").max_height(140.0).show(ui, |ui| {
-                    ui.monospace(preview);
+                    ui.add(CodeFont::current(ui).label(preview, p.text));
                 });
             });
         }
