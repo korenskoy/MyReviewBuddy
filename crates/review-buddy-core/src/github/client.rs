@@ -264,6 +264,8 @@ pub trait GitHubAPI: Send + Sync {
     fn revision(&self, pr: &PRRef) -> GitHubResult<ReviewRevision>;
     /// Raw file contents at `git_ref` (for expanding diff context).
     fn file_contents(&self, owner: &str, repo: &str, path: &str, git_ref: &str) -> GitHubResult<Vec<u8>>;
+    /// Confirms Contents Read access to a specific commit, not just access to PR metadata.
+    fn confirm_contents_access(&self, owner: &str, repo: &str, commit_oid: &str) -> GitHubResult<()>;
     /// Starts a pending review; returns its node id.
     fn start_review(&self, pull_request_id: &str, head_oid: &str) -> GitHubResult<String>;
     fn add_thread(&self, pull_request_id: &str, review_id: &str, anchor: &CodeAnchor, body: &str)
@@ -677,6 +679,21 @@ impl GitHubAPI for GitHubClient {
             404 => Err(GitHubError::NotFound),
             code => Err(GitHubError::Http(code, String::new())),
         }
+    }
+
+    fn confirm_contents_access(&self, owner: &str, repo: &str, commit_oid: &str) -> GitHubResult<()> {
+        #[derive(Deserialize)]
+        struct GitCommit {
+            sha: String,
+        }
+
+        // The Git commit object requires Contents Read and omits the commit diff.
+        let body = self.rest("GET", &format!("repos/{owner}/{repo}/git/commits/{commit_oid}"), None, &[])?;
+        let commit: GitCommit = decode(&body)?;
+        if !commit.sha.eq_ignore_ascii_case(commit_oid) {
+            return Err(GitHubError::Decoding("GitHub returned a different commit while checking Contents Read access".into()));
+        }
+        Ok(())
     }
 
     fn start_review(&self, pull_request_id: &str, head_oid: &str) -> GitHubResult<String> {

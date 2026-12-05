@@ -195,6 +195,8 @@ fn repeated_wildcards_do_not_retry_exponentially() {
 
 type Reply = Result<HttpResponse, String>;
 
+const COMMIT_ENDPOINT: &str = "git/commits/aabb";
+
 struct FakeTransport(Mutex<VecDeque<(&'static str, Reply)>>);
 
 impl HttpTransport for FakeTransport {
@@ -206,14 +208,19 @@ impl HttpTransport for FakeTransport {
             .pop_front()
             .expect("unexpected REST call");
         assert_eq!(request.method, "GET");
+        let (endpoint, media_type) = if path == COMMIT_ENDPOINT {
+            (path.to_owned(), "application/vnd.github+json")
+        } else {
+            (
+                format!("contents/{path}?ref=aabb"),
+                "application/vnd.github.raw+json",
+            )
+        };
         assert_eq!(
             request.url,
-            format!("https://api.github.com/repos/upstream/project/contents/{path}?ref=aabb")
+            format!("https://api.github.com/repos/upstream/project/{endpoint}")
         );
-        assert_eq!(
-            request.header("Accept"),
-            Some("application/vnd.github.raw+json")
-        );
+        assert_eq!(request.header("Accept"), Some(media_type));
         reply
     }
 }
@@ -275,7 +282,57 @@ fn first_existing_location_wins_at_the_fork_pr_base_commit() {
         .unwrap()
         .unwrap();
     assert!(owners.owners_for("src/main.rs").is_empty());
-    assert!(fetch_with(LOCATIONS.map(absent)).unwrap().is_none());
+}
+
+fn fetch_after_three_404s(probe: Reply) -> GitHubResult<Option<CodeOwners>> {
+    fetch_with(
+        LOCATIONS
+            .map(absent)
+            .into_iter()
+            .chain([(COMMIT_ENDPOINT, probe)]),
+    )
+}
+
+#[test]
+fn only_a_readable_base_commit_confirms_missing_codeowners() {
+    assert!(fetch_after_three_404s(response(200, r#"{"sha":"aabb"}"#))
+        .unwrap()
+        .is_none());
+    assert!(matches!(
+        fetch_after_three_404s(response(404, "Not Found")),
+        Err(GitHubError::Http(404, message)) if message.contains("Contents Read")
+    ));
+    for body in ["", "{}", r#"{"sha":"ccdd"}"#] {
+        assert!(matches!(
+            fetch_after_three_404s(response(200, body)),
+            Err(GitHubError::Decoding(_))
+        ));
+    }
+}
+
+#[test]
+fn base_commit_probe_preserves_other_api_errors() {
+    for (reply, error) in [
+        (response(401, ""), GitHubError::NotAuthenticated),
+        (
+            response(403, "Denied"),
+            GitHubError::Http(403, "Denied".into()),
+        ),
+        (
+            response(429, "Rate limited"),
+            GitHubError::Http(429, "Rate limited".into()),
+        ),
+        (
+            response(502, "Unavailable"),
+            GitHubError::Http(502, "Unavailable".into()),
+        ),
+        (
+            Err("timeout".into()),
+            GitHubError::Transport("timeout".into()),
+        ),
+    ] {
+        assert_eq!(fetch_after_three_404s(reply).unwrap_err(), error);
+    }
 }
 
 #[test]

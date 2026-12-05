@@ -55,7 +55,7 @@ impl CodeOwners {
     }
 
     /// Fetches the first existing CODEOWNERS file at the PR's base commit.
-    /// Only absence at all three locations returns None.
+    /// Returns None only when all paths are absent and the base commit is readable.
     pub fn fetch(api: &dyn GitHubAPI, pr: &PRDetail) -> GitHubResult<Option<Self>> {
         if pr.base_oid.is_empty() {
             return Err(GitHubError::InvalidResponse);
@@ -77,6 +77,15 @@ impl CodeOwners {
             }
             return Ok(Some(Self::parse(source)));
         }
+        // GitHub can hide a Contents Read denial behind the same 404 as a missing file.
+        api.confirm_contents_access(&pr.pr_ref.owner, &pr.pr_ref.repo, &pr.base_oid)
+            .map_err(|err| match err {
+                GitHubError::NotFound => GitHubError::Http(
+                    404,
+                    "Could not read the PR base commit to confirm CODEOWNERS is absent. Check the GitHub token's Contents Read permission and retry.".into(),
+                ),
+                other => other,
+            })?;
         Ok(None)
     }
 }
