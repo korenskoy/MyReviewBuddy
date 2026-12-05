@@ -20,7 +20,7 @@ pub fn system_prompt(pr: &PRDetail) -> String {
          HEAD may additionally contain local fix commits made in this session.\n\
          Be concise and concrete: reference files and line numbers, quote the code you mean, and say \
          clearly when something is a real bug versus a style preference.\n\
-         Do not push to any remote. Only commit when explicitly asked to fix something.",
+         Do not commit or push to any remote. Review Buddy handles local commits and publication separately.",
         r = pr.pr_ref,
         title = pr.title,
         head = pr.head_ref_name,
@@ -100,8 +100,7 @@ pub fn discuss_context(
 }
 
 pub const FIX_INSTRUCTION: &str = "Implement the fix we discussed above in this worktree. Keep the change minimal and focused. \
-Run the relevant checks or tests if the project has them and they are quick. \
-Then commit to the current branch with a descriptive message. Do not push.";
+Do not commit or push. Report the changed files and checks the reviewer should run.";
 
 pub fn draft_comment(anchor: &CodeAnchor) -> String {
     let (p, a, b) = (&anchor.path, anchor.start_line, anchor.end_line);

@@ -174,12 +174,12 @@ fn summarize_falls_back_to_text_and_failures() {
     assert_eq!(h.s().summary.as_ref().unwrap().summary, "T");
     h.one_shot.set_error(Some("rate limited"));
     h.act(|s| s.start_summarize());
-    assert_eq!(h.s().summary_state, TaskState::Failed("rate limited".into()));
+    assert!(matches!(&h.s().summary_state, TaskState::AiFailed(err) if err.error.to_string() == "rate limited"));
     assert_eq!(h.s().summary.as_ref().unwrap().summary, "T"); // previous summary kept
     h.one_shot.set_error(None);
     h.one_shot.set_text(Some("not json"));
     h.act(|s| s.start_summarize());
-    assert!(matches!(h.s().summary_state, TaskState::Failed(_)), "expected decode failure");
+    assert!(matches!(h.s().summary_state, TaskState::AiFailed(_)), "expected decode failure");
 }
 
 #[test]
@@ -188,8 +188,8 @@ fn missing_claude_fails() {
     h.load();
     h.act(|s| s.start_summarize());
     h.act(|s| s.start_pre_review());
-    assert!(matches!(h.s().summary_state, TaskState::Failed(_)), "summary should fail");
-    assert!(matches!(h.s().pre_review_state, TaskState::Failed(_)), "pre-review should fail");
+    assert!(matches!(h.s().summary_state, TaskState::AiFailed(_)), "summary should fail");
+    assert!(matches!(h.s().pre_review_state, TaskState::AiFailed(_)), "pre-review should fail");
     assert!(h.one_shot.configs().is_empty());
 }
 
@@ -198,7 +198,7 @@ fn findings_json(h: &mut Harness) -> String {
     format!(
         r#"{{"findings":[
       {{"path":"{p0}","side":"RIGHT","startLine":13,"endLine":13,"severity":"low","title":"Low","body":"b"}},
-      {{"path":"{p1}","side":"RIGHT","startLine":14,"endLine":13,"severity":"high","title":"High","body":"b","suggestion":"fixed()"}},
+      {{"path":"{p1}","side":"RIGHT","startLine":13,"endLine":14,"severity":"high","title":"High","body":"b","suggestion":"fixed()"}},
       {{"path":"not/in/diff.swift","side":"RIGHT","startLine":1,"endLine":1,"severity":"high","title":"Ghost","body":"b"}},
       {{"path":"{p0}","side":"LEFT","startLine":14,"endLine":14,"severity":"nit","title":"Nit","body":"b","suggestion":""}}
     ]}}"#
@@ -265,7 +265,7 @@ fn pre_review_failure() {
     h.load();
     h.one_shot.set_error(Some("nope"));
     h.act(|s| s.start_pre_review());
-    assert_eq!(h.s().pre_review_state, TaskState::Failed("nope".into()));
+    assert!(matches!(&h.s().pre_review_state, TaskState::AiFailed(err) if err.error.to_string() == "nope"));
 }
 
 #[test]
@@ -373,7 +373,7 @@ fn discuss_never_falls_back_to_checkout_when_git_cannot_read_the_blob() {
     *h.worktrees.file_contents_error.lock().unwrap() = Some("missing blob".into());
     send(&mut h, &id, "Explain it.");
     assert_eq!(h.sessions.count(), 0);
-    assert_eq!(last_message(&mut h, &id), (Role::Error, "missing blob".into()));
+    assert_eq!(last_message(&mut h, &id), (Role::Error, "Claude Code · Discuss · missing blob".into()));
 }
 
 #[test]
@@ -407,7 +407,7 @@ fn process_exit_shows_error() {
     send(&mut h, &id, "q");
     h.sessions.get(0).emit(SessionOutput::Exited { status: 1, stderr: "auth expired".into() });
     h.drain();
-    assert_eq!(last_message(&mut h, &id), (Role::Error, "auth expired".into()));
+    assert_eq!(last_message(&mut h, &id), (Role::Error, "Claude Code · Discuss · auth expired Exit code 1.".into()));
     assert!(!h.controller(&id).is_running());
     // Next send starts a new session (resume with the old id when known).
     send(&mut h, &id, "again");
@@ -422,7 +422,7 @@ fn send_fails_when_worktree_fails() {
     let a = h.anchor(0, 13);
     let id = h.act(|s| s.start_discuss(Some(a), None)).unwrap();
     send(&mut h, &id, "q");
-    assert_eq!(last_message(&mut h, &id), (Role::Error, "no git".into()));
+    assert_eq!(last_message(&mut h, &id), (Role::Error, "Claude Code · Discuss · no git".into()));
     assert!(!h.controller(&id).is_running());
 }
 
@@ -435,7 +435,7 @@ fn send_fails_when_git_is_missing() {
     let a = h.anchor(0, 13);
     let id = h.act(|s| s.start_discuss(Some(a), None)).unwrap();
     send(&mut h, &id, "q");
-    assert_eq!(last_message(&mut h, &id), (Role::Error, "git was not found".into()));
+    assert_eq!(last_message(&mut h, &id), (Role::Error, "Claude Code · Discuss · git was not found".into()));
     assert!(!h.controller(&id).is_running());
 }
 
@@ -505,7 +505,7 @@ fn fix_it_without_commit_fails() {
     h.drain();
     let f = h.s().fix_status(&id).unwrap().clone();
     assert_eq!(f.status, FixStatus::Failed);
-    assert_eq!(f.error.as_deref(), Some("No commit was created."));
+    assert_eq!(f.error.as_deref(), Some("Claude Code · Fix it · No local changes were produced."));
 }
 
 #[test]
@@ -553,7 +553,7 @@ fn convert_to_comment_forks_session() {
     assert_eq!(h.controller(&id).draft_state, TaskState::Idle);
     let composer = h.s().composers.values().next().unwrap().clone();
     assert_eq!(composer.text, "Please add a test.");
-    assert_eq!(composer.origin.as_deref(), Some("Drafted from Discuss"));
+    assert!(composer.origin.as_deref().unwrap().starts_with("Drafted from Discuss · Claude Code"));
     assert_eq!(composer.anchor(), Some(&anchor));
 }
 
@@ -566,7 +566,7 @@ fn convert_without_session_includes_transcript_and_failure() {
     assert_eq!(h.one_shot.last_config().resume_session_id, None);
     h.one_shot.set_error(Some("fail"));
     h.ctl(&id, |c, s| c.convert_to_comment(s));
-    assert_eq!(h.controller(&id).draft_state, TaskState::Failed("fail".into()));
+    assert!(matches!(&h.controller(&id).draft_state, TaskState::AiFailed(err) if err.error.to_string() == "fail"));
 }
 
 #[test]
@@ -584,7 +584,7 @@ fn missing_claude_reports_not_installed() {
     let a = h.anchor(0, 13);
     let id = h.act(|s| s.start_discuss(Some(a), None)).unwrap();
     send(&mut h, &id, "q");
-    assert_eq!(last_message(&mut h, &id), (Role::Error, ClaudeError::NotInstalled.to_string()));
+    assert_eq!(h.controller(&id).failure.as_ref().unwrap().error, ClaudeError::NotInstalled);
 }
 
 #[test]

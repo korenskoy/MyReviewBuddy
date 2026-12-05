@@ -349,6 +349,7 @@ impl ReviewBuddyApp {
                 let f: Vec<String> = store.files().iter().map(|f| f.path().to_string()).collect();
                 if !f.is_empty() {
                     let s = AISummary {
+                        run: None,
                         summary: "Moves user fetching to `async`/`await` and adds a shared `DEFAULT_TIMEOUT`. `fetchUser` now returns `null` for missing users instead of throwing, and every call site is updated to handle it. Scoring moves into `Result` so it's computed once per item.".into(),
                         reading_order: vec![
                             ReadingItem { path: f[0].clone(), reason: "Defines the new `fetchUser` contract".into() },
@@ -369,6 +370,7 @@ impl ReviewBuddyApp {
                 let f: Vec<String> = store.files().iter().map(|f| f.path().to_string()).collect();
                 let n = parts.get(1).and_then(|s| s.parse().ok()).unwrap_or(4);
                 let s = AISummary {
+                    run: None,
                     summary: "This PR reworks the processing pipeline and changes how scores are computed. ".repeat(n),
                     reading_order: vec![
                         ReadingItem { path: f[f.len() - 1].clone(), reason: "Core change".into() },

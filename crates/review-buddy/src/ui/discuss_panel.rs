@@ -1,12 +1,13 @@
 //! Right-hand Discuss panel: the list of Discuss threads and the active conversation.
 
+use review_buddy_core::ai::Action as AiAction;
 use std::collections::HashSet;
 
 use egui::{Align, Color32, CornerRadius, FontId, Key, KeyboardShortcut, Layout, Margin, Modifiers, RichText, Sense, Stroke, Ui, Vec2};
 use review_buddy_core::claude::transcript::{DiscussMessage, Role};
 use review_buddy_core::*;
 
-use crate::pr_store::{PRStore, TaskState};
+use crate::pr_store::PRStore;
 use crate::theme::Palette;
 use crate::ui::blocks::fix_badge;
 use crate::ui::common::{gh_button, pal, pill, relative, spinner, BtnKind};
@@ -23,6 +24,8 @@ pub struct DiscussPanelState {
 
 /// What the conversation view asked for this frame; applied once the borrows end.
 enum Intent {
+    Transfer(Option<bool>),
+    StopDraft,
     Send(String),
     Stop,
     FixIt,
@@ -76,7 +79,7 @@ fn thread_list(ui: &mut Ui, store: &mut PRStore, p: &Palette) {
             super::icons::icon(ui, super::icons::Icon::Sparkle, 28.0, p.ai_accent.gamma_multiply(0.6));
             ui.label(RichText::new("Select lines in the diff and press Discuss (or D) to ask Claude about them.").size(13.0).color(p.muted_text));
             ui.label(
-                RichText::new("Claude works in a private checkout of this PR. It can read the whole repo, run commands, and fix what you discuss.")
+                RichText::new("AI reads the PR in a private checkout. Only Fix it can edit files there.")
                     .size(12.0)
                     .color(p.muted_text),
             );
@@ -178,7 +181,7 @@ fn conversation(ui: &mut Ui, store: &mut PRStore, state: &mut DiscussPanelState,
                 if c.messages().is_empty() {
                     ui.add_space(8.0);
                     ui.label(
-                        RichText::new("Ask Claude anything about the selected lines — why they're written this way, whether there's a bug, how to test them…")
+                        RichText::new("Ask about the selected lines — why they're written this way, whether there's a bug, how to test them…")
                             .size(13.0)
                             .color(p.muted_text),
                     );
@@ -217,6 +220,8 @@ fn conversation(ui: &mut Ui, store: &mut PRStore, state: &mut DiscussPanelState,
         Some(Intent::Convert) => {
             store.with_controller(id, |c, s| c.convert_to_comment(s));
         }
+        Some(Intent::Transfer(include)) => { store.with_controller(id, |c, s| c.confirm_transfer(s, include)); }
+        Some(Intent::StopDraft) => { store.with_controller(id, |c, _| c.cancel_draft()); }
         Some(Intent::Delete) => store.delete_discuss(id),
         None => {}
     }
@@ -238,8 +243,9 @@ fn anchor_header(ui: &mut Ui, store: &mut PRStore, t: &DiscussThread, intent: &m
                 fix_badge(ui, fix);
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let active = store.controllers.get(&t.id).is_some_and(|c| c.is_running());
                 let del = ui
-                    .add(egui::Button::new(RichText::new("Delete").size(12.0).color(p.muted_text)).frame(false))
+                    .add_enabled(!active, egui::Button::new(RichText::new("Delete").size(12.0).color(p.muted_text)).frame(false))
                     .on_hover_text("Delete this conversation");
                 if del.clicked() {
                     *intent = Some(Intent::Delete);
@@ -278,10 +284,13 @@ fn bottom_area(ui: &mut Ui, store: &mut PRStore, state: &mut DiscussPanelState, 
         .iter()
         .map(|sha| (sha.clone(), store.local_commits.iter().find(|c| &c.sha == sha).map(|c| c.subject.clone())))
         .collect();
+    let services = store.services.clone();
+    let settings = services.settings();
+    let cwd = store.worktree().map_or_else(std::env::temp_dir, |w| w.path);
     let c = store.controller(id);
     let has_answer = c.messages().iter().any(|m| m.role == Role::Assistant);
     let running = c.is_running();
-    let reducer_running = c.reducer.is_running();
+    let waiting_confirmation = c.transfer.is_some();
     let drafting = c.draft_state.is_running();
 
     egui::Frame::new().inner_margin(Margin { left: 10, right: 10, top: 8, bottom: 10 }).show(ui, |ui| {
@@ -318,29 +327,63 @@ fn bottom_area(ui: &mut Ui, store: &mut PRStore, state: &mut DiscussPanelState, 
             );
         }
 
-        // Actions.
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            let label = if drafting { "Drafting…" } else { "→ Comment" };
-            if super::common::gh_button_ex(ui, label, &["Drafting…", "→ Comment"], BtnKind::Default, has_answer && !running && !drafting)
-                .on_hover_text("Draft a review comment from this conversation")
-                .clicked()
+        if let Some(transfer) = &c.transfer {
+            ui.label(format!("Send this discussion transcript to {}?", transfer.run.profile.provider.label()));
+            egui::ScrollArea::vertical().id_salt("transfer").max_height(120.0).show(ui, |ui| {
+                ui.add(egui::Label::new(&transfer.transcript).wrap());
+            });
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Send transcript").clicked() { *intent = Some(Intent::Transfer(Some(true))); }
+                if transfer.run.action == AiAction::Discuss && ui.button("Start without transcript").clicked() {
+                    *intent = Some(Intent::Transfer(Some(false)));
+                }
+                if ui.button("Cancel").clicked() { *intent = Some(Intent::Transfer(None)); }
+            });
+        }
+        let mut menu = |ui: &mut Ui, action| {
+            let inherited = settings.profile(action, None);
+            let mut profile = c.profiles.get(&action).cloned();
+            super::ai_profiles::menu(ui, &services, &cwd, action, &inherited, &mut profile);
+            let why = super::ai_profiles::unavailable(&services, &cwd, action, profile.as_ref().unwrap_or(&inherited));
+            match profile {
+                Some(profile) => { c.profiles.insert(action, profile); }
+                None => { c.profiles.remove(&action); }
+            }
+            why
+        };
+
+        ui.horizontal_wrapped(|ui| {
+            let why = menu(ui, AiAction::DraftComment);
+            if drafting {
+                if ui.button("Stop draft").clicked() { *intent = Some(Intent::StopDraft); }
+            } else if gh_button(ui, "Draft comment", BtnKind::Default, has_answer && !running && !waiting_confirmation && why.is_none())
+                .on_disabled_hover_text(why.unwrap_or_default()).clicked()
             {
                 *intent = Some(Intent::Convert);
             }
-            let fix_label = if c.is_fixing() { "Fixing…" } else { "Fix it" };
-            if super::common::gh_button_ex(ui, fix_label, &["Fixing…", "Fix it"], BtnKind::Ai, has_answer && !running)
-                .on_hover_text("Ask Claude to implement the fix and commit it to the PR branch (not pushed)")
+            let why = menu(ui, AiAction::Fix);
+            if gh_button(ui, "Fix it", BtnKind::Ai, has_answer && !running && !drafting && !waiting_confirmation && why.is_none())
+                .on_disabled_hover_text(why.unwrap_or_default())
+                .on_hover_text("Edit in the PR checkout. Review Buddy commits the changes locally and never pushes them automatically.")
                 .clicked()
             {
                 *intent = Some(Intent::FixIt);
             }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if let TaskState::Failed(e) = &c.draft_state {
-                    ui.label(RichText::new("⚠").color(p.del_marker)).on_hover_text(e);
-                }
-            });
         });
+        let mut why = None;
+        ui.horizontal(|ui| {
+            ui.label("Discuss profile");
+            why = menu(ui, AiAction::Discuss);
+        });
+        if let Some(error) = &c.failure { super::ai_profiles::failure(ui, error); }
+        super::ai_profiles::task_notice(ui, &c.draft_state);
+        if let Some(preview) = &c.fix_preview {
+            ui.collapsing("Review uncommitted Fix it changes", |ui| {
+                egui::ScrollArea::vertical().id_salt("fix-preview").max_height(140.0).show(ui, |ui| {
+                    ui.monospace(preview);
+                });
+            });
+        }
 
         // Input box.
         let mut focused = false;
@@ -355,7 +398,7 @@ fn bottom_area(ui: &mut Ui, store: &mut PRStore, state: &mut DiscussPanelState, 
         frame.show(ui, |ui| {
             ui.set_width(ui.available_width());
             egui::ScrollArea::vertical().scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible).max_height(160.0).auto_shrink([false, true]).show(ui, |ui| {
-                let hint = if c.messages().is_empty() { "Ask about these lines…" } else { "Reply to Claude…" };
+                let hint = if c.messages().is_empty() { "Ask about these lines…" } else { "Reply…" };
                 let resp = ui.add(
                     egui::TextEdit::multiline(&mut c.input)
                         .id(edit_id)
@@ -375,18 +418,18 @@ fn bottom_area(ui: &mut Ui, store: &mut PRStore, state: &mut DiscussPanelState, 
                 focused = resp.has_focus();
             });
         });
-        let can_send = !c.input.trim().is_empty() && !running;
+        let can_send = !c.input.trim().is_empty() && !running && !drafting && !waiting_confirmation && why.is_none();
         let enter = focused && ui.input(|i| i.key_pressed(Key::Enter) && !i.modifiers.shift);
 
         ui.horizontal(|ui| {
             ui.label(RichText::new("↩ send · ⇧↩ newline").size(11.5).color(p.muted_text));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
-                let send = gh_button(ui, "↑ Send", BtnKind::Ai, can_send).clicked();
+                let send = gh_button(ui, "↑ Send", BtnKind::Ai, can_send).on_disabled_hover_text(why.unwrap_or_default()).clicked();
                 if (send || enter) && can_send {
                     *intent = Some(Intent::Send(std::mem::take(&mut c.input)));
                 }
-                if reducer_running {
+                if running {
                     let stop = gh_button(ui, "■ Stop", BtnKind::Danger, true).on_hover_text("Stop (⌘.)").clicked();
                     if stop || ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Period)) {
                         *intent = Some(Intent::Stop);
@@ -425,6 +468,7 @@ fn message(ui: &mut Ui, m: &DiscussMessage, expanded: &mut HashSet<String>, p: &
                     if m.is_streaming {
                         ui.multiply_opacity(0.92);
                     }
+                    if let Some(run) = &m.run { ui.small(run.label()); }
                     markdown(ui, &m.text, &[]);
                 });
             });

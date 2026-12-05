@@ -330,6 +330,7 @@ fn discuss_marker(ui: &mut Ui, store: &mut PRStore, id: &str) -> Option<BlockAct
 pub fn fix_badge(ui: &mut Ui, fix: &FixRequest) {
     let p = pal(ui);
     match fix.status {
+        FixStatus::Cancelled => pill(ui, "Fix cancelled", p.muted_text, false),
         FixStatus::Queued => pill(ui, "Fix queued", p.muted_text, false),
         FixStatus::Running => pill(ui, "Fixing…", p.ai_accent, false),
         FixStatus::Committed => {

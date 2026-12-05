@@ -2,6 +2,7 @@
 //! on macOS). File names, JSON keys and date format match the Swift app so existing files
 //! keep loading. PR state writes are atomic, debounced and coalesced on a background thread.
 
+use crate::ai::{Action, Profile};
 use crate::diff::layout::DiffViewMode;
 use crate::models::{AISummary, DiscussThread, FixRequest, PRRef, PreReviewResult};
 use serde::de::DeserializeOwned;
@@ -27,6 +28,10 @@ pub struct AppSettings {
     /// Run the AI pre-review automatically when a PR has at most this many changed lines (0 = never).
     pub auto_pre_review_max_lines: i64,
     pub claude_model: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ai_profile: Option<Profile>,
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    pub ai_actions: HashMap<Action, Profile>,
     pub notify_on_review_requests: bool,
     pub large_file_threshold: i64,
     pub font_size: f64,
@@ -42,6 +47,8 @@ impl Default for AppSettings {
             auto_summarize: false,
             auto_pre_review_max_lines: 0,
             claude_model: String::new(),
+            ai_profile: None,
+            ai_actions: HashMap::new(),
             notify_on_review_requests: true,
             large_file_threshold: 2000,
             font_size: 12.0,
@@ -51,6 +58,17 @@ impl Default for AppSettings {
 }
 
 impl AppSettings {
+    pub fn global_ai_profile(&self) -> Profile {
+        self.ai_profile.clone().unwrap_or_else(|| {
+            let legacy_model = self.claude_model.trim();
+            Profile { model: (!legacy_model.is_empty()).then(|| legacy_model.to_string()), ..Profile::default() }
+        })
+    }
+
+    pub fn profile(&self, action: Action, invocation: Option<&Profile>) -> Profile {
+        invocation.or_else(|| self.ai_actions.get(&action)).cloned().unwrap_or_else(|| self.global_ai_profile())
+    }
+
     pub fn local_clone(&self, name_with_owner: &str) -> Option<PathBuf> {
         self.repo_clones.get(name_with_owner).map(PathBuf::from)
     }
@@ -70,6 +88,8 @@ impl AppSettings {
             auto_summarize: field(obj, "autoSummarize", d.auto_summarize),
             auto_pre_review_max_lines: field(obj, "autoPreReviewMaxLines", d.auto_pre_review_max_lines),
             claude_model: field(obj, "claudeModel", d.claude_model),
+            ai_profile: field(obj, "aiProfile", d.ai_profile),
+            ai_actions: field(obj, "aiActions", d.ai_actions),
             notify_on_review_requests: field(obj, "notifyOnReviewRequests", d.notify_on_review_requests),
             large_file_threshold: field(obj, "largeFileThreshold", d.large_file_threshold),
             font_size: field(obj, "fontSize", d.font_size),
@@ -95,11 +115,29 @@ pub struct PRLocalState {
     pub summary: Option<AISummary>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pre_review: Option<PreReviewResult>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub ai_cache: Vec<CachedAiResult>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_seen_head: Option<String>,
     /// Files the user chose to review first, in order; `None` follows the AI reading order.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub review_order: Option<Vec<String>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CachedAiResult {
+    Summary(AISummary),
+    PreReview(PreReviewResult),
+}
+
+impl CachedAiResult {
+    pub fn run(&self) -> Option<&crate::ai::RunStamp> {
+        match self {
+            Self::Summary(r) => r.run.as_ref(),
+            Self::PreReview(r) => r.run.as_ref(),
+        }
+    }
 }
 
 #[derive(Default)]

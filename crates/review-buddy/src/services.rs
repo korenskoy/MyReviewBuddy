@@ -1,12 +1,11 @@
 //! Dependency container shared by all stores, and the traits that let tests swap
 //! git and claude for fakes.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
-use review_buddy_core::claude::session::{
-    ClaudeConfig, ClaudeOneShot, ClaudeOneShotRunning, ClaudeSession, ClaudeSessionApi, SessionOutput,
-};
+use review_buddy_core::ai::{self, Action, Effort, Model, Profile, Provider, ProviderAdapter, ProviderError};
 use review_buddy_core::git::process::ToolLocator;
 use review_buddy_core::git::worktree::{CommitInfo, Worktree, WorktreeManager};
 use review_buddy_core::github::client::{GitHubAPI, GitHubClient};
@@ -27,6 +26,8 @@ pub trait WorktreeProviding: Send + Sync {
     fn diff_path(&self, repo_dir: &Path, from: &str, to: &str, path: &str) -> GitResult<Vec<u8>>;
     fn merge_base(&self, repo_dir: &Path, base: &str, head: &str) -> GitResult<String>;
     fn file_contents(&self, repo_dir: &Path, sha: &str, path: &str) -> GitResult<Vec<u8>>;
+    fn pending_fix_changes(&self, wt: &Worktree) -> GitResult<String>;
+    fn commit_fix(&self, wt: &Worktree, before: &str) -> GitResult<Option<String>>;
     fn head_sha(&self, wt: &Worktree) -> GitResult<String>;
     #[allow(dead_code)] // the push sheet lists commits; diffs per commit are not shown yet
     fn commit_diff(&self, wt: &Worktree, sha: &str) -> GitResult<Vec<u8>>;
@@ -70,6 +71,12 @@ impl WorktreeProviding for WorktreeManager {
     fn file_contents(&self, repo_dir: &Path, sha: &str, path: &str) -> GitResult<Vec<u8>> {
         s(WorktreeManager::file_contents(self, repo_dir, sha, path))
     }
+    fn pending_fix_changes(&self, wt: &Worktree) -> GitResult<String> {
+        s(WorktreeManager::pending_fix_changes(self, wt))
+    }
+    fn commit_fix(&self, wt: &Worktree, before: &str) -> GitResult<Option<String>> {
+        s(WorktreeManager::commit_fix(self, wt, before))
+    }
     fn head_sha(&self, wt: &Worktree) -> GitResult<String> {
         s(WorktreeManager::head_sha(self, wt))
     }
@@ -84,21 +91,21 @@ impl WorktreeProviding for WorktreeManager {
     }
 }
 
-pub type OutputSink = Box<dyn Fn(SessionOutput) + Send + Sync>;
-pub type SessionFactory = Arc<dyn Fn(ClaudeConfig, OutputSink) -> Box<dyn ClaudeSessionApi> + Send + Sync>;
+#[derive(Clone)]
+pub enum Catalog {
+    Loading,
+    Loaded(Vec<Model>),
+    Failed(ProviderError),
+}
 
 pub struct Services {
     pub github: Arc<dyn GitHubAPI>,
     pub store: Arc<LocalStore>,
-    settings: RwLock<AppSettings>,
+    settings: Arc<RwLock<AppSettings>>,
+    settings_write: Arc<std::sync::Mutex<()>>,
     pub worktrees: Option<Arc<dyn WorktreeProviding>>,
-    pub claude_path: Option<String>,
-    pub make_session: SessionFactory,
-    pub one_shot: Arc<dyn ClaudeOneShotRunning>,
-}
-
-pub fn live_session_factory() -> SessionFactory {
-    Arc::new(|cfg, sink| Box::new(ClaudeSession::new(cfg, sink)) as Box<dyn ClaudeSessionApi>)
+    pub adapters: HashMap<Provider, Arc<dyn ProviderAdapter>>,
+    catalogs: Arc<RwLock<HashMap<(Provider, PathBuf), Catalog>>>,
 }
 
 impl Services {
@@ -112,11 +119,13 @@ impl Services {
         Services {
             github,
             store,
-            settings: RwLock::new(settings),
+            settings: Arc::new(RwLock::new(settings)),
+            settings_write: Arc::default(),
             worktrees,
-            claude_path,
-            make_session: live_session_factory(),
-            one_shot: Arc::new(ClaudeOneShot::default()),
+            adapters: claude_path.into_iter().map(|path| {
+                (Provider::Claude, Arc::new(ai::claude::Adapter::new(path)) as Arc<dyn ProviderAdapter>)
+            }).collect(),
+            catalogs: Arc::default(),
         }
     }
 
@@ -126,7 +135,11 @@ impl Services {
         let worktrees = WorktreeManager::new(store.root().to_path_buf())
             .ok()
             .map(|w| Arc::new(w) as Arc<dyn WorktreeProviding>);
-        Services::new(Arc::new(GitHubClient::new()), store, settings, worktrees, ToolLocator::find("claude"))
+        let mut services = Services::new(Arc::new(GitHubClient::new()), store, settings, worktrees, ToolLocator::find("claude"));
+        if let Some(path) = ToolLocator::find("codex") {
+            services.adapters.insert(Provider::Codex, Arc::new(ai::codex::Adapter::new(path)));
+        }
+        services
     }
 
     pub fn settings(&self) -> AppSettings {
@@ -141,8 +154,11 @@ impl Services {
 
     pub fn save_settings(&self) {
         let store = self.store.clone();
-        let s = self.settings();
+        let settings = self.settings.clone();
+        let write = self.settings_write.clone();
         std::thread::spawn(move || {
+            let _write = write.lock().unwrap();
+            let s = settings.read().unwrap().clone();
             let _ = store.save_settings(&s);
         });
     }
@@ -151,8 +167,55 @@ impl Services {
         self.settings.read().unwrap().local_clone(name_with_owner)
     }
 
-    pub fn claude_model(&self) -> Option<String> {
-        let m = self.settings.read().unwrap().claude_model.trim().to_string();
-        if m.is_empty() { None } else { Some(m) }
+    pub fn catalog(&self, provider: Provider, cwd: &Path) -> Option<Catalog> {
+        self.catalogs.read().unwrap().get(&(provider, cwd.to_path_buf())).cloned()
+    }
+
+    pub fn refresh_catalog(&self, ctx: &egui::Context, provider: Provider, cwd: &Path) {
+        let key = (provider, cwd.to_path_buf());
+        let Some(adapter) = self.adapters.get(&provider).cloned() else { return };
+        {
+            let mut catalogs = self.catalogs.write().unwrap();
+            if matches!(catalogs.get(&key), Some(Catalog::Loading)) {
+                return;
+            }
+            catalogs.insert(key.clone(), Catalog::Loading);
+        }
+        let catalogs = self.catalogs.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let state = match adapter.catalog(&key.1) {
+                Ok(models) => Catalog::Loaded(models),
+                Err(e) => Catalog::Failed(e),
+            };
+            catalogs.write().unwrap().insert(key, state);
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn adapter(&self, action: Action, profile: &Profile) -> Result<Arc<dyn ProviderAdapter>, ProviderError> {
+        let adapter = self.adapters.get(&profile.provider).ok_or(ProviderError::NotInstalled)?;
+        adapter.supports(action)?;
+        Ok(adapter.clone())
+    }
+
+    pub fn validate_selection(&self, profile: &Profile, cwd: &Path) -> Result<(), ProviderError> {
+        if profile.model.is_none() && profile.effort.is_none() {
+            return Ok(());
+        }
+        let Catalog::Loaded(models) = self.catalog(profile.provider, cwd)
+            .or_else(|| self.catalog(profile.provider, &std::env::temp_dir())).unwrap_or(Catalog::Loading) else {
+            // An existing CLI configuration can still be resolved by the provider itself.
+            return Ok(());
+        };
+        let id = profile.model.as_deref().unwrap_or("default");
+        let model = models.iter().find(|m| m.id == id).ok_or_else(||
+            ProviderError::Unsupported("The selected model is no longer available. Choose another model or the provider default.".into()))?;
+        if let Some(level) = &profile.effort {
+            if !matches!(&model.effort, Effort::Levels(levels) if levels.contains(level)) {
+                return Err(ProviderError::Unsupported("The selected effort is no longer supported. Choose another effort or the provider default.".into()));
+            }
+        }
+        Ok(())
     }
 }

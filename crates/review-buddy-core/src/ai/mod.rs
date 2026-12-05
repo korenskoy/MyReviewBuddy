@@ -1,6 +1,9 @@
 //! The UI and stores deal in AI actions, not executable flags or wire messages.
 
 mod events;
+pub mod claude;
+pub mod codex;
+pub mod transport;
 
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -80,6 +83,60 @@ impl Profile {
     }
 }
 
+pub const PROMPT_FORMAT: u32 = 1;
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunKey {
+    pub base_oid: String,
+    pub head_oid: String,
+    pub action: Action,
+    pub profile: Profile,
+    pub prompt_format: u32,
+}
+
+impl RunKey {
+    pub fn new(detail: &crate::PRDetail, action: Action, profile: Profile) -> Self {
+        Self { base_oid: detail.base_oid.clone(), head_oid: detail.head_oid.clone(), action, profile, prompt_format: PROMPT_FORMAT }
+    }
+
+    pub fn matches_revision(&self, detail: &crate::PRDetail) -> bool {
+        self.base_oid == detail.base_oid && self.head_oid == detail.head_oid
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunStamp {
+    pub key: RunKey,
+    pub effective_model: Option<String>,
+    pub effective_effort: Option<String>,
+}
+
+impl RunStamp {
+    pub fn requested(key: RunKey) -> Self {
+        Self { key, effective_model: None, effective_effort: None }
+    }
+
+    pub fn confirm(&mut self, result: &RunResult) {
+        if let Some(model) = &result.effective_model {
+            self.effective_model = Some(model.clone());
+        }
+        if let Some(effort) = &result.effective_effort {
+            self.effective_effort = Some(effort.clone());
+        }
+    }
+
+    pub fn label(&self) -> String {
+        if self.effective_model.is_none() && self.effective_effort.is_none() {
+            return format!("{} (requested)", self.key.profile.label());
+        }
+        format!("{} (requested) → {} · {} (reported)", self.key.profile.label(),
+            self.effective_model.as_deref().unwrap_or("Model unconfirmed"),
+            self.effective_effort.as_deref().unwrap_or("Effort unconfirmed"))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Model {
     pub id: String,
@@ -125,6 +182,62 @@ impl fmt::Display for ProviderError {
 }
 
 impl std::error::Error for ProviderError {}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Failure {
+    pub action: Action,
+    pub profile: Profile,
+    pub stage: &'static str,
+    pub error: ProviderError,
+}
+
+impl Failure {
+    pub fn new(action: Action, profile: Profile, stage: &'static str, error: ProviderError) -> Self {
+        Self { action, profile, stage, error }
+    }
+
+    pub fn message(&self) -> String {
+        format!("{} · {} · {}", self.profile.provider.label(), self.action.label(), self.error)
+    }
+
+    pub fn diagnostic(&self) -> String {
+        // Never copy raw provider errors: they can contain transcript, paths, or credentials.
+        fn identifier(value: Option<&str>) -> &str {
+            match value {
+                None => "provider default",
+                Some(s) if (1..=90).contains(&s.len()) &&
+                    !s.starts_with(['/', '.']) && !s.contains("//") &&
+                    s.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.:/#".contains(&b)) => s,
+                _ => "(omitted)",
+            }
+        }
+        let (reason, code) = match &self.error {
+            ProviderError::NotInstalled => ("CLI not installed", None),
+            ProviderError::Unsupported(_) => ("Action or selection not supported", None),
+            ProviderError::BadOutput => ("Invalid provider output", None),
+            ProviderError::Cancelled => ("Cancelled", None),
+            ProviderError::Failed(s) => {
+                let lower = s.to_ascii_lowercase();
+                let reason = if lower.contains("sign in") || lower.contains("not logged in") || lower.contains("authentication") {
+                    "Authentication required"
+                } else if lower.contains("rate limit") {
+                    "Rate limit"
+                } else if lower.contains("timeout") || lower.contains("timed out") {
+                    "Timeout"
+                } else {
+                    "Provider operation failed"
+                };
+                let code = lower.split_once("exit code ").and_then(|(_, tail)|
+                    tail.split(|c: char| !c.is_ascii_digit() && c != '-').next()?.parse::<i32>().ok());
+                (reason, code)
+            }
+        };
+        let code = code.map(|code| format!("\nExit code: {code}")).unwrap_or_default();
+        format!("Provider: {}\nAction: {}\nModel: {}\nEffort: {}\nStage: {}\nCause: {}{}",
+            self.profile.provider.label(), self.action.label(), identifier(self.profile.model.as_deref()),
+            identifier(self.profile.effort.as_deref()), self.stage, reason, code)
+    }
+}
 
 #[derive(Clone, Default)]
 pub struct Cancellation(Arc<AtomicBool>);

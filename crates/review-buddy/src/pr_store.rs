@@ -10,8 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use chrono::Utc;
-use review_buddy_core::claude::session::{ClaudeOneShotRunning, SessionOutput};
+use review_buddy_core::ai::{self, Cancellation, Failure, Profile, RunStamp, SessionOutput};
 use review_buddy_core::diff::layout::{
     DiffLayout, DiffLayoutOptions, DiffViewMode, InlineBlockKind, InlineBlockRef, RowKind,
 };
@@ -20,7 +19,7 @@ use review_buddy_core::diff::split::{SplitAligner, SplitPair};
 use review_buddy_core::git::worktree::{CommitInfo, Worktree};
 use review_buddy_core::github::client::{GitHubAPI, GitHubError, MergeResult};
 use review_buddy_core::highlight::lexer::{DiffHighlighter, SyntaxToken};
-use review_buddy_core::persistence::PRLocalState;
+use review_buddy_core::persistence::{CachedAiResult, PRLocalState};
 use review_buddy_core::review::keybindings::ReviewAction;
 use review_buddy_core::support::perf::Perf;
 use review_buddy_core::*;
@@ -129,6 +128,8 @@ pub enum TaskState {
     Idle,
     Running(String),
     Failed(String),
+    AiFailed(Failure),
+    Cancelled,
 }
 
 impl TaskState {
@@ -226,7 +227,6 @@ pub struct Env {
     pub wt: Arc<WorktreeCell>,
     pub spawner: Spawner,
     pub local_clone: Option<PathBuf>,
-    pub one_shot: Arc<dyn ClaudeOneShotRunning>,
     pub generation: Arc<AtomicU64>,
 }
 
@@ -328,14 +328,17 @@ pub struct PRStore {
     pub findings: HashMap<String, AIFinding>,
     /// PR head the current findings were produced for.
     pub findings_head_sha: Option<String>,
+    pub findings_run: Option<RunStamp>,
+    pub findings_created_at: Option<Date>,
+    pub ai_cache: Vec<CachedAiResult>,
+    pub ai_overrides: HashMap<ai::Action, Profile>,
+    pub auto_ai_attempted: HashSet<(ai::Action, String, String)>,
+    pub ai_cancellations: HashMap<ai::Action, Cancellation>,
     /// The review thread last reached with ]/[ — target of `r` (reply).
     pub focused_thread_id: Option<String>,
     pub summary: Option<AISummary>,
     pub summary_state: TaskState,
     pub pre_review_state: TaskState,
-    /// Bumped to cancel a running summary / pre-review (its late result is dropped).
-    pub summary_token: u64,
-    pub pre_review_token: u64,
     pub fix_requests: Vec<FixRequest>,
 
     // Git
@@ -403,12 +406,16 @@ impl PRStore {
             active_discuss_id: None,
             findings: HashMap::new(),
             findings_head_sha: None,
+            findings_run: None,
+            findings_created_at: None,
+            ai_cache: vec![],
+            ai_overrides: HashMap::new(),
+            auto_ai_attempted: HashSet::new(),
+            ai_cancellations: HashMap::new(),
             focused_thread_id: None,
             summary: None,
             summary_state: TaskState::Idle,
             pre_review_state: TaskState::Idle,
-            summary_token: 0,
-            pre_review_token: 0,
             fix_requests: vec![],
             wt: Arc::new(WorktreeCell::default()),
             local_commits: vec![],
@@ -434,7 +441,6 @@ impl PRStore {
             wt: self.wt.clone(),
             spawner: self.spawner.clone(),
             local_clone: self.services.local_clone(&self.pr_ref.name_with_owner()),
-            one_shot: self.services.one_shot.clone(),
             generation: self.generation.clone(),
         }
     }
@@ -614,6 +620,9 @@ impl PRStore {
     pub fn apply_local(&mut self, local: PRLocalState) {
         self.discuss_threads = local.discuss_threads.into_iter().map(|t| (t.id.clone(), t)).collect();
         self.summary = local.summary;
+        self.ai_cache = local.ai_cache;
+        self.findings_run = local.pre_review.as_ref().and_then(|p| p.run.clone());
+        self.findings_created_at = local.pre_review.as_ref().and_then(|p| p.created_at);
         self.findings_head_sha = local.pre_review.as_ref().and_then(|p| p.head_sha.clone());
         self.findings = local.pre_review.map(|p| p.findings).unwrap_or_default().into_iter().map(|f| (f.id.clone(), f)).collect();
         self.fix_requests = local
@@ -1840,11 +1849,13 @@ impl PRStore {
             discuss_threads: ds,
             fix_requests: self.fix_requests.clone(),
             summary: self.summary.clone(),
-            pre_review: Some(PreReviewResult {
+            pre_review: (self.findings_head_sha.is_some() || !findings.is_empty()).then(|| PreReviewResult {
                 findings,
-                head_sha: self.findings_head_sha.clone().or_else(|| self.detail.as_ref().map(|d| d.head_oid.clone())),
-                created_at: Some(Utc::now()),
+                head_sha: self.findings_head_sha.clone(),
+                run: self.findings_run.clone(),
+                created_at: self.findings_created_at,
             }),
+            ai_cache: self.ai_cache.clone(),
             last_seen_head: self.detail.as_ref().map(|d| d.head_oid.clone()),
             review_order: self.custom_review_order.clone(),
         };
@@ -1857,10 +1868,10 @@ impl PRStore {
     }
 
     pub fn findings_are_outdated(&self) -> bool {
-        match (&self.findings_head_sha, &self.detail) {
-            (Some(h), Some(d)) => *h != d.head_oid,
-            _ => false,
-        }
+        self.detail.as_ref().is_some_and(|d| match &self.findings_run {
+            Some(run) => !run.key.matches_revision(d),
+            None => self.findings_head_sha.as_ref().is_some_and(|h| *h != d.head_oid) || !self.findings.is_empty(),
+        })
     }
 
     /// Routes a Claude session's output to its Discuss controller.

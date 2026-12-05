@@ -1,10 +1,9 @@
 //! Discuss threads, the fix queue, the AI summary and the AI pre-review.
 
-use std::collections::HashMap;
-
 use chrono::Utc;
 use review_buddy_core::claude::prompts;
-use review_buddy_core::claude::session::{ClaudeConfig, ClaudeError};
+use review_buddy_core::ai::{Action, Cancellation, Failure, Profile, ProviderError, RunKey, RunRequest, RunStamp};
+use review_buddy_core::persistence::CachedAiResult;
 use review_buddy_core::diff::line_mapper::LineMapper;
 use review_buddy_core::diff::parser::UnifiedDiffParser;
 use review_buddy_core::*;
@@ -69,6 +68,10 @@ impl PRStore {
     }
 
     pub fn delete_discuss(&mut self, id: &str) {
+        if self.fix_status(id).is_some_and(|f| f.status == FixStatus::Running) {
+            return;
+        }
+        self.fix_requests.retain(|f| f.thread_id != id || f.status != FixStatus::Queued);
         if let Some(c) = self.controllers.remove(id) {
             c.shutdown();
         }
@@ -148,8 +151,10 @@ impl PRStore {
         self.fix_requests.iter().any(|f| f.status == FixStatus::Running && f.thread_id != except)
     }
 
-    pub fn enqueue_fix(&mut self, thread_id: &str, anchor: CodeAnchor, start: bool) -> String {
+    pub fn enqueue_fix(&mut self, thread_id: &str, anchor: CodeAnchor, run: RunKey, transcript: String, start: bool) -> String {
         let mut r = FixRequest::new(thread_id, anchor, prompts::FIX_INSTRUCTION);
+        r.run = Some(RunStamp::requested(run));
+        r.transcript = Some(transcript);
         if start {
             r.status = FixStatus::Running;
         }
@@ -187,17 +192,38 @@ impl PRStore {
 
     // MARK: Summary & pre-review
 
+    pub fn ai_profile(&self, action: Action) -> Profile {
+        self.services.settings().profile(action, self.ai_overrides.get(&action))
+    }
+
     pub fn auto_run_ai(&mut self) {
         let settings = self.services.settings();
-        let head = self.detail.as_ref().map(|d| d.head_oid.clone());
-        if settings.auto_summarize && (self.summary.is_none() || self.summary.as_ref().and_then(|s| s.head_sha.clone()) != head) {
-            self.start_summarize();
-        }
-        let max = settings.auto_pre_review_max_lines;
-        if max > 0 {
-            if let Some(d) = &self.detail {
-                if d.additions + d.deletions <= max && self.findings.is_empty() {
-                    self.start_pre_review();
+        let Some(detail) = self.detail.as_ref() else { return };
+        let within_limit = settings.auto_pre_review_max_lines > 0
+            && detail.additions.saturating_add(detail.deletions) <= settings.auto_pre_review_max_lines;
+        for (action, enabled) in [(Action::Summary, settings.auto_summarize), (Action::PreReview, within_limit)] {
+            if !enabled || self.ai_cancellations.contains_key(&action) {
+                continue;
+            }
+            let Some(detail) = self.detail.as_ref() else { return };
+            let current = match action {
+                Action::Summary => self.summary.as_ref().and_then(|r| r.run.as_ref()),
+                _ => self.findings_run.as_ref(),
+            };
+            // Changing settings is not a request to pay for a second result on the same revision.
+            if current.is_some_and(|r| r.key.matches_revision(detail)) {
+                continue;
+            }
+            let run = RunKey::new(detail, action, settings.profile(action, None));
+            let exact = self.ai_cache.iter().find(|r| r.run().is_some_and(|r| r.key == run));
+            let previous = self.ai_cache.iter().rev().find(|r| r.run().is_some_and(|r|
+                r.key.action == action && r.key.matches_revision(detail)));
+            if let Some(result) = exact.or(previous).cloned() {
+                self.show_ai_result(result);
+            } else {
+                let attempt = (action, run.base_oid, run.head_oid);
+                if self.auto_ai_attempted.insert(attempt) {
+                    self.start_ai(action, run.profile);
                 }
             }
         }
@@ -214,140 +240,195 @@ impl PRStore {
         }
     }
 
-    fn one_shot_config(&self, cwd: std::path::PathBuf, detail: &PRDetail, schema: Option<&str>) -> Option<ClaudeConfig> {
-        let mut cfg = ClaudeConfig::new(self.services.claude_path.clone()?, cwd);
-        cfg.append_system_prompt = Some(prompts::system_prompt(detail));
-        cfg.model = self.services.claude_model();
-        cfg.permission_mode = "plan".into();
-        cfg.json_schema = schema.map(str::to_string);
-        Some(cfg)
+    pub fn start_summarize(&mut self) {
+        self.start_ai(Action::Summary, self.ai_profile(Action::Summary));
     }
 
-    /// Starts a summary in the background unless one is already running.
-    pub fn start_summarize(&mut self) {
-        if self.summary_state.is_running() {
+    pub fn start_pre_review(&mut self) {
+        self.start_ai(Action::PreReview, self.ai_profile(Action::PreReview));
+    }
+
+    fn set_ai_state(&mut self, action: Action, state: TaskState) {
+        match action {
+            Action::Summary => self.summary_state = state,
+            Action::PreReview => self.pre_review_state = state,
+            _ => unreachable!(),
+        }
+    }
+
+    fn start_ai(&mut self, action: Action, profile: Profile) {
+        if self.ai_cancellations.contains_key(&action) {
             return;
         }
         let Some(detail) = self.detail.clone() else { return };
-        if self.services.claude_path.is_none() {
-            let s = self.summary.clone();
-            self.set_summary(s, TaskState::Failed(ClaudeError::NotInstalled.to_string()));
-            return;
-        }
-        self.summary_token += 1;
-        let token = self.summary_token;
-        let s = self.summary.clone();
-        self.set_summary(s, TaskState::Running("Preparing checkout…".into()));
-        self.ensure_worktree_then(move |s, wt| {
-            if s.summary_token != token {
+        let run = RunKey::new(&detail, action, profile.clone());
+        self.auto_ai_attempted.insert((action, run.base_oid.clone(), run.head_oid.clone()));
+        let fail = move |stage, error| TaskState::AiFailed(Failure::new(action, profile.clone(), stage, error));
+        let adapter = match self.services.adapter(action, &run.profile) {
+            Ok(adapter) => adapter,
+            Err(e) => {
+                self.set_ai_state(action, fail("prepare", e));
                 return;
             }
+        };
+        let cancel = Cancellation::default();
+        self.ai_cancellations.insert(action, cancel.clone());
+        self.set_ai_state(action, TaskState::Running("Preparing checkout…".into()));
+        self.ensure_worktree_then(move |s, wt| {
             let wt = match wt {
-                Ok(w) => w,
-                Err(e) => {
-                    let cur = s.summary.clone();
-                    s.set_summary(cur, TaskState::Failed(e));
+                Ok(w) if !cancel.is_cancelled() => w,
+                result => {
+                    s.ai_cancellations.remove(&action);
+                    let state = if cancel.is_cancelled() { TaskState::Cancelled }
+                        else { fail("checkout", ProviderError::Failed(result.unwrap_err())) };
+                    s.set_ai_state(action, state);
                     return;
                 }
             };
-            let cur = s.summary.clone();
-            s.set_summary(cur, TaskState::Running("Claude is reading the diff…".into()));
-            let Some(cfg) = s.one_shot_config(wt.path.clone(), &detail, Some(prompts::SUMMARY_SCHEMA)) else { return };
+            s.set_ai_state(action, TaskState::Running(format!("{} is reading the diff…", run.profile.provider.label())));
             let env = s.env();
+            let services = s.services.clone();
             s.spawner.spawn(move || {
-                let r = env
-                    .one_shot
-                    .run(&cfg, &prompts::summary(&detail))
-                    .and_then(|res| res.decode_output::<AISummary>());
+                let result = (|| {
+                    services.validate_selection(&run.profile, &wt.path).map_err(|e| fail("selection", e))?;
+                    let git = env.worktrees.as_ref().unwrap();
+                    // A reused worktree might predate this PR revision. Fetch only if the pinned objects are missing.
+                    let diff = git.diff(&wt.repo_dir, &run.base_oid, &run.head_oid)
+                        .or_else(|_| {
+                            git.fetch_pr(&wt.repo_dir, &detail)?;
+                            git.diff(&wt.repo_dir, &run.base_oid, &run.head_oid)
+                        }).map_err(|_| fail("pinned diff", ProviderError::Failed(
+                            "Could not read the pinned PR revision.".into())))?;
+                    if diff.len() > 256 * 1024 {
+                        return Err(fail("pinned diff", ProviderError::Unsupported(
+                            "The pinned PR diff exceeds the 256 KiB AI input limit.".into())));
+                    }
+                    if cancel.is_cancelled() {
+                        return Err(TaskState::Cancelled);
+                    }
+                    let (schema, mut prompt) = match action {
+                        Action::Summary => (prompts::SUMMARY_SCHEMA, prompts::summary(&detail)),
+                        _ => (prompts::PRE_REVIEW_SCHEMA, prompts::pre_review(&detail)),
+                    };
+                    prompt.push_str(&format!("\n\nThe exact published diff at {}...{} follows. Use this diff for all paths and line numbers.\n<pr_diff>\n", run.base_oid, run.head_oid));
+                    prompt.push_str(&String::from_utf8_lossy(&diff));
+                    prompt.push_str("\n</pr_diff>");
+                    let request = RunRequest {
+                        action, profile: run.profile.clone(), cwd: wt.path, resume_session_id: None, fork_session: false,
+                        system_prompt: Some(prompts::system_prompt(&detail)), json_schema: Some(schema.into()),
+                    };
+                    let result = adapter.run(request, &prompt, &cancel).map_err(|e| if e == ProviderError::Cancelled {
+                        TaskState::Cancelled
+                    } else { fail("provider", e) })?;
+                    let parsed = UnifiedDiffParser::parse_bytes(diff);
+                    let mut stamp = RunStamp::requested(run.clone());
+                    stamp.confirm(&result);
+                    let bad_output = |e| fail("validate response", e);
+                    let value = result.decode_output::<serde_json::Value>().map_err(bad_output)?;
+                    let now = Some(Utc::now());
+                    match action {
+                        Action::Summary => {
+                            if !value["summary"].is_string() || !value["readingOrder"].is_array() || !value["risks"].is_array() {
+                                return Err(bad_output(ProviderError::BadOutput));
+                            }
+                            let mut result: AISummary = serde_json::from_value(value).map_err(|_| bad_output(ProviderError::BadOutput))?;
+                            if result.summary.trim().is_empty() {
+                                return Err(bad_output(ProviderError::BadOutput));
+                            }
+                            result.reading_order.retain(|i| parsed.file_index(&i.path).is_some());
+                            result.risks.retain(|i| i.path.as_ref().is_none_or(|p| parsed.file_index(p).is_some()));
+                            result.head_sha = Some(run.head_oid.clone());
+                            result.created_at = now;
+                            result.run = Some(stamp);
+                            Ok(CachedAiResult::Summary(result))
+                        }
+                        _ => {
+                            let raw = value["findings"].as_array().ok_or_else(|| bad_output(ProviderError::BadOutput))?;
+                            let mut findings: Vec<AIFinding> = vec![];
+                            for v in raw {
+                                let (Some(start), Some(end)) = (v["startLine"].as_i64(), v["endLine"].as_i64()) else {
+                                    return Err(bad_output(ProviderError::BadOutput));
+                                };
+                                let mut f: AIFinding = serde_json::from_value(v.clone()).map_err(|_| bad_output(ProviderError::BadOutput))?;
+                                if start >= 1 && end >= start && valid_finding(&parsed, &f) {
+                                    f.id = new_id();
+                                    f.state = FindingState::Open;
+                                    findings.push(f);
+                                }
+                            }
+                            Ok(CachedAiResult::PreReview(PreReviewResult {
+                                findings, head_sha: Some(run.head_oid.clone()), run: Some(stamp), created_at: now,
+                            }))
+                        }
+                    }
+                })();
                 with_pr(&env.pr_ref, move |s| {
-                    // Cancelled by the user: `cancel_summarize` already reset the state.
-                    if s.summary_token != token {
+                    s.ai_cancellations.remove(&action);
+                    if cancel.is_cancelled() {
+                        s.set_ai_state(action, TaskState::Cancelled);
                         return;
                     }
-                    match r {
-                        Ok(mut sum) => {
-                            sum.head_sha = Some(detail.head_oid.clone());
-                            sum.created_at = Some(Utc::now());
-                            s.set_summary(Some(sum), TaskState::Idle);
-                            s.persist();
+                    if !s.detail.as_ref().is_some_and(|d| run.matches_revision(d)) {
+                        s.set_ai_state(action, TaskState::Idle);
+                        s.auto_run_ai();
+                        return;
+                    }
+                    match result {
+                        Ok(result) => {
+                            s.ai_cache.retain(|r| !r.run().is_some_and(|r| r.key == run));
+                            s.ai_cache.push(result.clone());
+                            s.show_ai_result(result);
                         }
-                        Err(e) => {
-                            let cur = s.summary.clone();
-                            s.set_summary(cur, TaskState::Failed(e.to_string()));
-                        }
+                        Err(state) => s.set_ai_state(action, state),
                     }
                 })
             });
         });
+    }
+
+    fn show_ai_result(&mut self, result: CachedAiResult) {
+        match result {
+            CachedAiResult::Summary(summary) => self.set_summary(Some(summary), TaskState::Idle),
+            CachedAiResult::PreReview(mut pre_review) => {
+                if self.findings_run.as_ref().zip(pre_review.run.as_ref()).is_some_and(|(a, b)|
+                    a.key.head_oid == b.key.head_oid && a.key.base_oid == b.key.base_oid)
+                {
+                    pre_review.findings.extend(self.findings.values().filter(|f| f.state != FindingState::Open).cloned());
+                }
+                self.findings = pre_review.findings.into_iter().map(|f| (f.id.clone(), f)).collect();
+                self.findings_head_sha = pre_review.head_sha;
+                self.findings_run = pre_review.run;
+                self.findings_created_at = pre_review.created_at;
+                self.pre_review_state = TaskState::Idle;
+                self.rebuild_layout(true);
+            }
+        }
+        self.persist();
+    }
+
+    #[cfg(test)]
+    pub fn apply_pre_review(&mut self, findings: Vec<AIFinding>) {
+        let detail = self.detail.as_ref().unwrap();
+        self.show_ai_result(CachedAiResult::PreReview(PreReviewResult {
+            findings, head_sha: Some(detail.head_oid.clone()),
+            run: Some(RunStamp::requested(RunKey::new(detail, Action::PreReview, Profile::default()))),
+            created_at: Some(Utc::now()),
+        }));
     }
 
     pub fn cancel_summarize(&mut self) {
-        self.summary_token += 1;
-        let s = self.summary.clone();
-        self.set_summary(s, TaskState::Idle);
-    }
-
-    /// Starts a pre-review in the background unless one is already running.
-    pub fn start_pre_review(&mut self) {
-        if self.pre_review_state.is_running() {
-            return;
-        }
-        let Some(detail) = self.detail.clone() else { return };
-        if self.services.claude_path.is_none() {
-            self.pre_review_state = TaskState::Failed(ClaudeError::NotInstalled.to_string());
-            return;
-        }
-        self.pre_review_token += 1;
-        let token = self.pre_review_token;
-        self.pre_review_state = TaskState::Running("Preparing checkout…".into());
-        self.ensure_worktree_then(move |s, wt| {
-            if s.pre_review_token != token {
-                return;
-            }
-            let wt = match wt {
-                Ok(w) => w,
-                Err(e) => {
-                    s.pre_review_state = TaskState::Failed(e);
-                    return;
-                }
-            };
-            s.pre_review_state = TaskState::Running("Claude is reviewing…".into());
-            let Some(cfg) = s.one_shot_config(wt.path.clone(), &detail, Some(prompts::PRE_REVIEW_SCHEMA)) else { return };
-            let env = s.env();
-            s.spawner.spawn(move || {
-                let r = env
-                    .one_shot
-                    .run(&cfg, &prompts::pre_review(&detail))
-                    .and_then(|res| res.decode_output::<PreReviewResult>());
-                with_pr(&env.pr_ref, move |s| {
-                    if s.pre_review_token != token {
-                        return;
-                    }
-                    match r {
-                        Ok(result) => s.apply_pre_review(result.findings),
-                        Err(e) => s.pre_review_state = TaskState::Failed(e.to_string()),
-                    }
-                })
-            });
-        });
-    }
-
-    /// Keeps only findings that land on files in this diff; triaged ones survive a re-run.
-    pub fn apply_pre_review(&mut self, new: Vec<AIFinding>) {
-        let mut valid: Vec<AIFinding> =
-            new.into_iter().filter(|f| self.diff.as_ref().map(|d| d.file_index(&f.path).is_some()).unwrap_or(false)).collect();
-        valid.sort_by_key(|f| f.severity);
-        let kept: Vec<AIFinding> = self.findings.values().filter(|f| f.state != FindingState::Open).cloned().collect();
-        self.findings = kept.into_iter().chain(valid).map(|f| (f.id.clone(), f)).collect::<HashMap<_, _>>();
-        self.findings_head_sha = self.detail.as_ref().map(|d| d.head_oid.clone());
-        self.pre_review_state = TaskState::Idle;
-        self.persist();
-        self.rebuild_layout(true);
+        self.cancel_ai(Action::Summary);
     }
 
     pub fn cancel_pre_review(&mut self) {
-        self.pre_review_token += 1;
-        self.pre_review_state = TaskState::Idle;
+        self.cancel_ai(Action::PreReview);
+    }
+
+    fn cancel_ai(&mut self, action: Action) {
+        if let Some(cancel) = self.ai_cancellations.get(&action) {
+            cancel.cancel();
+            self.set_ai_state(action, TaskState::Running("Cancelling…".into()));
+        }
     }
 
     pub fn open_findings(&self) -> Vec<AIFinding> {
@@ -365,6 +446,7 @@ impl PRStore {
     }
 
     pub fn accept_finding(&mut self, id: &str) {
+        if self.findings_are_outdated() { return; }
         if let Some(f) = self.set_finding_state(id, FindingState::Accepted) {
             self.start_comment(Some(f.anchor()), &f.comment_body(), Some("From AI pre-review"));
             self.rebuild_layout(true);
@@ -378,6 +460,7 @@ impl PRStore {
     }
 
     pub fn discuss_finding(&mut self, id: &str) {
+        if self.findings_are_outdated() { return; }
         if let Some(f) = self.set_finding_state(id, FindingState::Discussed) {
             let seed = format!("The AI pre-review flagged this: **{}** — {}\n\nIs this a real problem? ", f.title, f.body);
             self.start_discuss(Some(f.anchor()), Some(seed));
@@ -385,3 +468,16 @@ impl PRStore {
     }
 }
 
+
+fn valid_finding(diff: &DiffSet, finding: &AIFinding) -> bool {
+    let Some(file) = diff.file_index(&finding.path).map(|i| &diff.files[i]) else { return false };
+    let (a, b) = (finding.start_line, finding.end_line);
+    file.hunks.iter().any(|hunk| {
+        let (start, count) = match finding.side {
+            DiffSide::Left => (hunk.old_start, hunk.old_count),
+            DiffSide::Right => (hunk.new_start, hunk.new_count),
+        };
+        let (start, count) = (i64::from(start), i64::from(count));
+        a >= start && b < start + count
+    })
+}

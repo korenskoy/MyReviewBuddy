@@ -832,6 +832,8 @@ pub struct DiscussThread {
     pub anchor_text_hash: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_run: Option<crate::ai::RunStamp>,
     #[serde(default)]
     pub messages: Vec<crate::claude::transcript::DiscussMessage>,
     pub created_at: Date,
@@ -853,6 +855,7 @@ impl DiscussThread {
             old_path: None,
             anchor_text_hash,
             session_id: None,
+            session_run: None,
             messages: vec![],
             created_at: Utc::now(),
             status: DiscussStatus::Active,
@@ -882,6 +885,7 @@ pub enum FixStatus {
     Running,
     Committed,
     Failed,
+    Cancelled,
 }
 
 /// A queued request for the Discuss agent to change code.
@@ -893,6 +897,11 @@ pub struct FixRequest {
     pub anchor: CodeAnchor,
     pub instructions: String,
     pub status: FixStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<crate::ai::RunStamp>,
+    /// Local snapshot of the context the user approved at queue time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcript: Option<String>,
     #[serde(default)]
     pub commits: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -908,6 +917,8 @@ impl FixRequest {
             anchor,
             instructions: instructions.into(),
             status: FixStatus::Queued,
+            run: None,
+            transcript: None,
             commits: vec![],
             error: None,
             created_at: Utc::now(),
@@ -939,6 +950,8 @@ pub struct AISummary {
     pub risks: Vec<Risk>,
     #[serde(rename = "headSHA", default, skip_serializing_if = "Option::is_none")]
     pub head_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<crate::ai::RunStamp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_at: Option<Date>,
 }
@@ -1060,6 +1073,8 @@ pub struct PreReviewResult {
     pub findings: Vec<AIFinding>,
     #[serde(rename = "headSHA", default, skip_serializing_if = "Option::is_none")]
     pub head_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<crate::ai::RunStamp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_at: Option<Date>,
 }

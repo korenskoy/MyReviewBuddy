@@ -282,20 +282,12 @@ fn discuss_cli_enforces_permissions_before_any_prompt() {
 
     let args = ClaudeConfig::discuss("claude".into(), "/repo".into(), true).streaming_args();
     assert!(has_pair(&args, "--permission-mode", "dontAsk"));
-    assert!(has_pair(&args, "--tools", "Read,Glob,Grep,Bash"));
+    assert!(has_pair(&args, "--tools", "Read,Glob,Grep,Edit,Write"));
+    assert!(has_pair(&args, "--allowedTools", "Edit,Write"));
     assert!(has_pair(&args, "--disallowedTools", "mcp__*"));
     let idx = args.iter().position(|a| a == "--settings").unwrap() + 1;
     let settings: serde_json::Value = serde_json::from_str(&args[idx]).unwrap();
-    let sandbox = &settings["sandbox"];
     assert_eq!(settings["disableAllHooks"], true);
-    assert_eq!(sandbox["enabled"], true);
-    assert_eq!(sandbox["failIfUnavailable"], true);
-    assert_eq!(sandbox["allowUnsandboxedCommands"], false);
-    assert_eq!(sandbox["excludedCommands"], serde_json::json!([]));
-    let network = &sandbox["network"];
-    assert_eq!(network["strictAllowlist"], true);
-    assert_eq!(network["allowedDomains"], serde_json::json!([]));
-    assert_eq!(network["allowAllUnixSockets"], false);
 }
 
 #[test]

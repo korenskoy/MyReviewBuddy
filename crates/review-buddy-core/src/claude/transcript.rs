@@ -1,6 +1,6 @@
 //! Discuss conversation messages and the reducer that folds Claude events into them.
 
-use super::stream_events::{ClaudeEvent, ClaudeResult, ContentBlock};
+use crate::ai::{ContentBlock, Event as ClaudeEvent, RunResult as ClaudeResult, RunStamp};
 use crate::models::{new_id, Date};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -36,6 +36,8 @@ pub struct DiscussMessage {
     /// True while text is still streaming.
     #[serde(default)]
     pub is_streaming: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<RunStamp>,
 }
 
 impl DiscussMessage {
@@ -50,6 +52,7 @@ impl DiscussMessage {
             tool_failed: false,
             created_at: Utc::now(),
             is_streaming: false,
+            run: None,
         }
     }
 
@@ -130,6 +133,12 @@ impl TranscriptReducer {
     pub fn clear_session_id(&mut self) {
         self.session_id = None;
     }
+
+    pub fn stamp_turn(&mut self, start: usize, run: &RunStamp) {
+        for message in &mut self.messages[start..] {
+            message.run = Some(run.clone());
+        }
+    }
     pub fn is_running(&self) -> bool {
         self.is_running
     }
@@ -195,7 +204,7 @@ impl TranscriptReducer {
                     self.session_id = Some(sid.clone());
                 }
                 if res.is_error {
-                    let text = res.text.clone().unwrap_or_else(|| format!("Claude stopped ({}).", res.subtype));
+                    let text = res.text.clone().unwrap_or_else(|| format!("Provider stopped ({}).", res.subtype));
                     self.messages.push(DiscussMessage::new(Role::Error, text));
                 }
             }
@@ -208,7 +217,7 @@ impl TranscriptReducer {
         if self.is_running {
             self.is_running = false;
             let msg = stderr.trim();
-            let text = if msg.is_empty() { format!("Claude exited ({status}).") } else { msg.to_string() };
+            let text = if msg.is_empty() { format!("Provider exited ({status}).") } else { msg.to_string() };
             self.messages.push(DiscussMessage::new(Role::Error, text));
         }
     }

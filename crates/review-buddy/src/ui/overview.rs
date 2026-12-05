@@ -1,6 +1,7 @@
 //! The PR's Conversation and Commits (as on GitHub), plus the AI pre-review. Shown in
 //! place of the diff when `store.show_overview` is set (the "Conversation" row).
 
+use review_buddy_core::ai::Action as AiAction;
 use std::sync::{Arc, Mutex};
 
 use egui::{Color32, CornerRadius, FontId, Margin, RichText, Sense, Stroke, Ui, Vec2};
@@ -266,7 +267,7 @@ fn outdated_bar(ui: &mut Ui, store: &PRStore, p: &Palette, actions: &mut Vec<Act
 
 // MARK: - AI pre-review
 
-fn pre_review_card(ui: &mut Ui, store: &PRStore, p: &Palette, actions: &mut Vec<Action>) {
+fn pre_review_card(ui: &mut Ui, store: &mut PRStore, p: &Palette, actions: &mut Vec<Action>) {
     let open = store.open_findings();
     let running = store.pre_review_state.is_running();
     egui::Frame::new()
@@ -291,15 +292,20 @@ fn pre_review_card(ui: &mut Ui, store: &PRStore, p: &Palette, actions: &mut Vec<
                     }
                     _ => {}
                 }
+                super::ai_profiles::invocation(ui, store, AiAction::PreReview);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if running {
                         if gh_button(ui, "◼ Stop", BtnKind::Default, true).clicked() {
                             actions.push(Action::CancelPreReview);
                         }
                     } else {
-                        let title = if store.findings.is_empty() { "✨ Run pre-review" } else { "✨ Run again" };
-                        if gh_button(ui, title, BtnKind::Ai, true)
-                            .on_hover_text("Ask Claude to review the whole PR and leave private suggested comments")
+                        let title = if !matches!(store.pre_review_state, TaskState::Idle) { "Retry pre-review" }
+                            else if store.findings_run.is_none() { "✨ Run pre-review" } else { "✨ Run again" };
+                        let cwd = store.worktree().map_or_else(std::env::temp_dir, |w| w.path);
+                        let why = super::ai_profiles::unavailable(&store.services, &cwd, AiAction::PreReview, &store.ai_profile(AiAction::PreReview));
+                        if gh_button(ui, title, BtnKind::Ai, why.is_none())
+                            .on_disabled_hover_text(why.unwrap_or_default())
+                            .on_hover_text("Review the whole PR and leave private suggested comments")
                             .clicked()
                         {
                             actions.push(Action::StartPreReview);
@@ -307,8 +313,14 @@ fn pre_review_card(ui: &mut Ui, store: &PRStore, p: &Palette, actions: &mut Vec<
                     }
                 });
             });
-            if let TaskState::Failed(e) = &store.pre_review_state {
-                ui.label(RichText::new(e).size(13.0).color(p.del_marker));
+            super::ai_profiles::task_notice(ui, &store.pre_review_state);
+            if let Some(run) = &store.findings_run {
+                ui.small(run.label());
+                if store.findings_are_outdated() {
+                    ui.label("Outdated · run pre-review on the current revision.");
+                } else if open.is_empty() {
+                    ui.label("No open findings.");
+                }
             }
             if !open.is_empty() {
                 ui.spacing_mut().item_spacing.y = 4.0;

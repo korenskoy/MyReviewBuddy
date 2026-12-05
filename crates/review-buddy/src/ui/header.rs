@@ -1,6 +1,7 @@
 //! PR header above the diff: state, branches, description, AI summary card, and the
 //! status bars (new commits on GitHub, local fix commits, checkout errors, messages).
 
+use review_buddy_core::ai::Action as AiAction;
 use std::time::{Duration, Instant};
 
 use egui::{Color32, Id, RichText, Stroke, Ui};
@@ -48,10 +49,14 @@ pub fn pr_header(ui: &mut Ui, store: &mut PRStore) -> bool {
             ui.end_row();
         }
         ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 24.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            super::ai_profiles::invocation(ui, store, AiAction::Summary);
+            let cwd = store.worktree().map_or_else(std::env::temp_dir, |w| w.path);
+            let unavailable = super::ai_profiles::unavailable(&store.services, &cwd, AiAction::Summary, &store.ai_profile(AiAction::Summary));
             // Always here: shows/hides the summary, or generates one if there is none.
             let has_summary = store.summary.is_some() || store.summary_state.is_running();
             let shown = has_summary && !mem.summary_collapsed;
-            let r = super::common::gh_button_ex(ui, if shown { "▴ Hide summary" } else { "✦ AI summary" }, &["▴ Hide summary", "✦ AI summary"], BtnKind::Invisible, true)
+            let r = super::common::gh_button_ex(ui, if shown { "▴ Hide summary" } else { "✦ AI summary" }, &["▴ Hide summary", "✦ AI summary"], BtnKind::Invisible, has_summary || unavailable.is_none())
+                .on_disabled_hover_text(unavailable.unwrap_or_default())
                 .on_hover_text(if has_summary { "Show or hide the AI summary" } else { "Generate an AI summary and reading order" });
             if r.clicked() {
                 if has_summary {
@@ -144,23 +149,22 @@ fn summary_card(ui: &mut Ui, store: &mut PRStore, mem: &mut HeaderMem, p: &Palet
                     }
                 }
                 if let Some(s) = &store.summary {
-                    if s.head_sha.as_deref() != Some(store.detail.as_ref().map(|d| d.head_oid.as_str()).unwrap_or("")) {
+                    if store.detail.as_ref().is_some_and(|d| s.run.as_ref().map_or(true, |r| !r.key.matches_revision(d))) {
                         pill(ui, "Outdated", p.attention, false);
                     }
                 }
-                if store.summary.is_some() {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let r = super::icons::icon_button(ui, super::icons::Icon::Refresh, 13.0, p.muted_text, !store.summary_state.is_running()).on_hover_text("Regenerate");
-                        if r.clicked() {
-                            store.start_summarize();
-                        }
-                    });
+                if !store.summary_state.is_running() && (store.summary.is_some() || !matches!(store.summary_state, TaskState::Idle)) {
+                    let cwd = store.worktree().map_or_else(std::env::temp_dir, |w| w.path);
+                    let why = super::ai_profiles::unavailable(&store.services, &cwd, AiAction::Summary, &store.ai_profile(AiAction::Summary));
+                    let title = if matches!(store.summary_state, TaskState::Idle) { "Regenerate" } else { "Retry summary" };
+                    if ui.add_enabled(why.is_none(), egui::Button::new(title)).on_disabled_hover_text(why.unwrap_or_default()).clicked() {
+                        store.start_summarize();
+                    }
                 }
             });
-            if let TaskState::Failed(e) = &store.summary_state {
-                ui.label(RichText::new(e).size(13.0).color(p.del_marker));
-            }
+            super::ai_profiles::task_notice(ui, &store.summary_state);
             let Some(s) = store.summary.clone() else { return };
+            ui.small(s.run.as_ref().map_or_else(|| "Legacy result · profile unknown".into(), |run| run.label()));
             let text = if mem.summary_expanded || s.summary.chars().count() <= 240 {
                 s.summary.clone()
             } else {

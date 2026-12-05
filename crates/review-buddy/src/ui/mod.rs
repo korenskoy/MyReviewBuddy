@@ -1,5 +1,6 @@
 //! egui views: window layout, toolbar, keyboard, sheets.
 
+mod ai_profiles;
 pub mod avatars;
 pub mod blocks;
 pub mod common;

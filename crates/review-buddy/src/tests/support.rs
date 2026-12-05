@@ -11,6 +11,7 @@ use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use review_buddy_core::ai::{self, Cancellation, Model, OutputSink, Provider, ProviderAdapter, RunRequest};
 use review_buddy_core::claude::session::{ClaudeConfig, ClaudeError, ClaudeOneShotRunning, ClaudeSessionApi, SessionOutput};
 use review_buddy_core::claude::stream_events::{ClaudeEvent, ClaudeResult, ContentBlock};
 use review_buddy_core::git::worktree::{CommitInfo, Worktree};
@@ -24,7 +25,7 @@ use crate::app::AppState;
 use crate::demo::DemoGitHub;
 use crate::pr_store::PRStore;
 use crate::rt::{Job, Spawner};
-use crate::services::{GitResult, OutputSink, Services, WorktreeProviding};
+use crate::services::{GitResult, Services, WorktreeProviding};
 
 pub fn temp_dir(prefix: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("{prefix}-{}", new_id()));
@@ -39,6 +40,8 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 // MARK: - Fake git
 
 pub struct FakeWorktrees {
+    pub diff_data: Mutex<Vec<u8>>,
+    pub dirty: Mutex<String>,
     pub dir: PathBuf,
     pub calls: Mutex<Vec<String>>,
     pub local_commits: Mutex<Vec<CommitInfo>>,
@@ -60,7 +63,8 @@ pub struct FakeWorktrees {
 impl FakeWorktrees {
     pub fn new() -> Self {
         FakeWorktrees {
-            dir: temp_dir("rb-wt"),
+            diff_data: Mutex::default(),
+            dirty: Mutex::default(),            dir: temp_dir("rb-wt"),
             calls: Mutex::new(vec![]),
             local_commits: Mutex::new(vec![]),
             head: Mutex::new("base-head".into()),
@@ -143,7 +147,7 @@ impl WorktreeProviding for FakeWorktrees {
         if lock(&self.unknown_heads).contains(head) {
             return Err("bad revision".into());
         }
-        Ok(vec![])
+        Ok(lock(&self.diff_data).clone())
     }
     fn diff_path(&self, _repo_dir: &Path, _from: &str, _to: &str, path: &str) -> GitResult<Vec<u8>> {
         self.record(format!("diffPath:{path}"));
@@ -163,6 +167,14 @@ impl WorktreeProviding for FakeWorktrees {
             return Err(e);
         }
         Ok(lock(&self.file_contents_text).clone().into_bytes())
+    }
+    fn pending_fix_changes(&self, _wt: &Worktree) -> GitResult<String> {
+        Ok(lock(&self.dirty).clone())
+    }
+    fn commit_fix(&self, _wt: &Worktree, before: &str) -> GitResult<Option<String>> {
+        self.record("commitFix");
+        let head = lock(&self.head).clone();
+        Ok((head != before).then_some(head))
     }
     fn head_sha(&self, _wt: &Worktree) -> GitResult<String> {
         self.record("headSHA");
@@ -308,6 +320,29 @@ impl ClaudeOneShotRunning for FakeOneShot {
             structured_output: lock(&self.structured).clone(),
             ..Default::default()
         })
+    }
+}
+
+struct FakeAdapter {
+    sessions: Arc<Sessions>,
+    one_shot: Arc<FakeOneShot>,
+}
+
+impl ProviderAdapter for FakeAdapter {
+    fn catalog(&self, _cwd: &Path) -> Result<Vec<Model>, ClaudeError> { Ok(vec![]) }
+    fn supports(&self, _action: ai::Action) -> Result<(), ClaudeError> { Ok(()) }
+    fn session(&self, request: RunRequest, sink: OutputSink) -> Result<Box<dyn ClaudeSessionApi>, ClaudeError> {
+        let config = ai::claude::Adapter::new("/usr/bin/true".into()).config(request);
+        let inner = Arc::new(FakeSessionInner {
+            config, sink, sent: Mutex::default(), interrupts: AtomicUsize::new(0),
+            terminated: AtomicBool::new(false), turn_active: AtomicBool::new(false),
+        });
+        lock(&self.sessions.list).push(inner.clone());
+        Ok(Box::new(FakeSession(inner)))
+    }
+    fn run(&self, request: RunRequest, prompt: &str, cancel: &Cancellation) -> Result<ClaudeResult, ClaudeError> {
+        if cancel.is_cancelled() { return Err(ClaudeError::Cancelled); }
+        self.one_shot.run(&ai::claude::Adapter::new("/usr/bin/true".into()).config(request), prompt)
     }
 }
 
@@ -506,6 +541,7 @@ impl Harness {
         };
         let root = o.root.unwrap_or_else(|| temp_dir("rb-ui"));
         let worktrees = Arc::new(FakeWorktrees::new());
+        *lock(&worktrees.diff_data) = DemoGitHub::synthetic(TEST_SHAPE, o.threads_every).diff(&pr_ref()).unwrap();
         let one_shot = Arc::new(FakeOneShot::default());
         let sessions = Arc::new(Sessions::default());
         let mut services = Services::new(
@@ -515,20 +551,14 @@ impl Harness {
             o.worktrees.then(|| worktrees.clone() as Arc<dyn WorktreeProviding>),
             o.claude_path,
         );
-        let list = sessions.clone();
-        services.make_session = Arc::new(move |config, sink| {
-            let inner = Arc::new(FakeSessionInner {
-                config,
-                sink,
-                sent: Mutex::new(vec![]),
-                interrupts: AtomicUsize::new(0),
-                terminated: AtomicBool::new(false),
-                turn_active: AtomicBool::new(false),
-            });
-            lock(&list.list).push(inner.clone());
-            Box::new(FakeSession(inner)) as Box<dyn ClaudeSessionApi>
-        });
-        services.one_shot = one_shot.clone();
+        if services.adapters.contains_key(&Provider::Claude) {
+            services.adapters.insert(Provider::Claude, Arc::new(FakeAdapter {
+                sessions: sessions.clone(), one_shot: one_shot.clone(),
+            }));
+        }
+        services.adapters.insert(Provider::Codex, Arc::new(FakeAdapter {
+            sessions: sessions.clone(), one_shot: one_shot.clone(),
+        }));
         let services = Arc::new(services);
         let (spawner, rx) = Spawner::inline();
         let mut app = AppState::new(services.clone(), spawner.clone());

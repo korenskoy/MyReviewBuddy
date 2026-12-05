@@ -219,6 +219,7 @@ fn reading_order_moves_files_to_top_and_can_be_edited() {
     let a = original[original.len() - 1].clone();
     let b = original[original.len() / 2].clone();
     let sum = AISummary {
+        run: None,
         summary: "x".into(),
         reading_order: vec![
             ReadingItem { path: a.clone(), reason: "core".into() },

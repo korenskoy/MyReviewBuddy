@@ -17,6 +17,7 @@ const PAT_ACCOUNT: &str = "github-pat";
 enum Tab {
     #[default]
     Accounts,
+    Ai,
     Repositories,
     Review,
 }
@@ -32,15 +33,13 @@ pub struct SettingsState {
     pat_loaded: Arc<Mutex<Option<String>>>,
     pat: String,
     pat_saved: Option<bool>,
-    model: String,
     new_repo: String,
     /// Repo whose local clone path is being edited, and the edit buffer.
     editing_clone: Option<(String, String)>,
 }
 
 impl SettingsState {
-    fn on_open(&mut self, ctx: &egui::Context, settings: &AppSettings) {
-        self.model = settings.claude_model.clone();
+    fn on_open(&mut self, ctx: &egui::Context) {
         self.pat.clear();
         self.pat_saved = None;
         self.new_repo.clear();
@@ -87,7 +86,7 @@ fn gh_auth_status() -> String {
 pub fn settings_window(ctx: &egui::Context, state: &mut AppState, s: &mut SettingsState) {
     let pass = ctx.cumulative_pass_nr();
     if s.last_pass.map(|p| pass > p + 1).unwrap_or(true) {
-        s.on_open(ctx, &state.services.settings());
+        s.on_open(ctx);
     }
     s.last_pass = Some(pass);
     if let Some(pat) = s.pat_loaded.lock().unwrap().take() {
@@ -114,7 +113,8 @@ pub fn settings_window(ctx: &egui::Context, state: &mut AppState, s: &mut Settin
             tab_bar(ui, &mut s.tab);
             ui.add_space(8.0);
             egui::ScrollArea::vertical().scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible).max_height(520.0).auto_shrink([false, true]).show(ui, |ui| match s.tab {
-                Tab::Accounts => accounts_tab(ui, state, s, &mut edited),
+                Tab::Accounts => accounts_tab(ui, s),
+                Tab::Ai => ai_tab(ui, state, &mut edited),
                 Tab::Repositories => pinned_changed = repos_tab(ui, s, &mut edited),
                 Tab::Review => review_tab(ui, &mut edited),
             });
@@ -148,7 +148,7 @@ fn tab_bar(ui: &mut Ui, tab: &mut Tab) {
     ui.horizontal(|ui| {
         let w = 3.0 * 120.0;
         ui.add_space(((ui.available_width() - w) / 2.0).max(0.0));
-        for (t, name) in [(Tab::Accounts, "Accounts"), (Tab::Repositories, "Repositories"), (Tab::Review, "Review")] {
+        for (t, name) in [(Tab::Accounts, "Accounts"), (Tab::Ai, "AI"), (Tab::Repositories, "Repositories"), (Tab::Review, "Review")] {
             let selected = *tab == t;
             let text = RichText::new(name).size(14.0).color(if selected { p.text } else { p.muted_text });
             let btn = egui::Button::new(if selected { text.strong() } else { text })
@@ -228,7 +228,7 @@ fn stepper(ui: &mut Ui, label: &str, value: &mut i64, min: i64, max: i64, step: 
 
 // MARK: Accounts
 
-fn accounts_tab(ui: &mut Ui, state: &AppState, s: &mut SettingsState, edited: &mut AppSettings) {
+fn accounts_tab(ui: &mut Ui, s: &mut SettingsState) {
     let p = pal(ui);
     section(ui, "GitHub", None, |ui| {
         let status = s.gh_status.lock().unwrap().clone();
@@ -275,22 +275,39 @@ fn accounts_tab(ui: &mut Ui, state: &AppState, s: &mut SettingsState, edited: &m
         }
     });
 
-    section(ui, "Claude", None, |ui| {
-        row(ui, "claude CLI", |ui| {
-            let text = match &state.services.claude_path {
-                Some(path) => RichText::new(path).font(FontId::monospace(12.0)).color(p.muted_text),
-                None => RichText::new("Not found — install Claude Code").size(13.0).color(p.attention),
-            };
-            ui.add(egui::Label::new(text).truncate());
-        });
-        divider(ui);
-        row(ui, "Model", |ui| {
-            let r = ui.add(egui::TextEdit::singleline(&mut s.model).desired_width(220.0).hint_text("Blank = CLI default"));
-            if r.changed() {
-                edited.claude_model = s.model.clone();
-            }
-        });
-        caption(ui, "Discuss runs with full permissions inside a separate worktree for each PR. It never pushes on its own.");
+}
+
+fn ai_tab(ui: &mut Ui, state: &AppState, edited: &mut AppSettings) {
+    use review_buddy_core::ai::Action;
+    let cwd = std::env::temp_dir();
+    let mut global = edited.global_ai_profile();
+    let original = global.clone();
+    section(ui, "Default AI profile", None, |ui| {
+        ui.push_id("global", |ui| super::ai_profiles::editor(ui, &state.services, &cwd, &mut global));
+        caption(ui, "The default applies to new actions. Changing a profile does not start a request.");
+    });
+    if global != original {
+        edited.ai_profile = Some(global.clone());
+    }
+    section(ui, "Profiles by action", None, |ui| {
+        for action in Action::ALL {
+            ui.push_id(action, |ui| {
+                let mut enabled = edited.ai_actions.contains_key(&action);
+                if ui.checkbox(&mut enabled, action.label()).changed() {
+                    if enabled {
+                        edited.ai_actions.insert(action, global.clone());
+                    } else {
+                        edited.ai_actions.remove(&action);
+                    }
+                }
+                if let Some(profile) = edited.ai_actions.get_mut(&action) {
+                    super::ai_profiles::editor(ui, &state.services, &cwd, profile);
+                    if let Some(reason) = super::ai_profiles::unavailable(&state.services, &cwd, action, profile) {
+                        ui.label(reason);
+                    }
+                }
+            });
+        }
     });
 }
 

@@ -1,0 +1,144 @@
+//! Claude Code transport for the shared provider contract.
+
+use super::*;
+use crate::claude::session::{ClaudeConfig, ClaudeSession};
+use crate::claude::stream_events::StreamJson;
+use crate::git::process::base_command;
+use serde_json::Value;
+use std::time::Duration;
+
+pub struct Adapter {
+    executable: String,
+}
+
+impl Adapter {
+    pub fn new(executable: String) -> Self {
+        Self { executable }
+    }
+
+    pub fn config(&self, request: RunRequest) -> ClaudeConfig {
+        let mut cfg = ClaudeConfig::discuss(self.executable.clone(), request.cwd, request.action == Action::Fix);
+        cfg.model = request.profile.model;
+        cfg.effort = request.profile.effort;
+        cfg.resume_session_id = request.resume_session_id;
+        cfg.fork_session = request.fork_session;
+        cfg.append_system_prompt = request.system_prompt;
+        cfg.json_schema = request.json_schema;
+        cfg
+    }
+}
+
+impl ProviderAdapter for Adapter {
+    fn catalog(&self, _cwd: &Path) -> Result<Vec<Model>, ProviderError> {
+        // Initialize the control channel only. Do not send a user message or run in a PR checkout.
+        let mut cfg = ClaudeConfig::discuss(self.executable.clone(), std::env::temp_dir(), false);
+        cfg.extra_args.push("--no-session-persistence".into());
+        let cmd = base_command(&cfg.executable, &cfg.streaming_args(), Some(&cfg.cwd), None);
+        let result = transport::capture(cmd, br#"{"type":"control_request","request_id":"catalog","request":{"subtype":"initialize"}}
+"#.to_vec(), &Cancellation::default(), Some(Duration::from_secs(12)))?;
+        if result.status != 0 {
+            return Err(process_error(result.status, &result.stderr_string()));
+        }
+        parse_catalog(&result.stdout)
+    }
+
+    fn supports(&self, _action: Action) -> Result<(), ProviderError> {
+        Ok(())
+    }
+
+    fn session(&self, request: RunRequest, sink: OutputSink) -> Result<Box<dyn Session>, ProviderError> {
+        self.supports(request.action)?;
+        Ok(Box::new(ClaudeSession::new(self.config(request), sink)))
+    }
+
+    fn run(&self, request: RunRequest, prompt: &str, cancel: &Cancellation) -> Result<RunResult, ProviderError> {
+        self.supports(request.action)?;
+        let cfg = self.config(request);
+        let mut args = cfg.streaming_args();
+        if let Some(schema) = cfg.json_schema {
+            args.extend(["--json-schema".into(), schema]);
+        }
+        let cmd = base_command(&cfg.executable, &args, Some(&cfg.cwd), None);
+        let result = transport::capture(cmd, StreamJson::user_message(prompt), cancel, None)?;
+        let mut effective_model = None;
+        let mut final_result = None;
+        for event in result.stdout.split(|&b| b == b'\n').filter_map(StreamJson::decode_line) {
+            match event {
+                Event::Initialized { model, .. } => effective_model = model,
+                Event::Result(result) => final_result = Some(result),
+                _ => {}
+            }
+        }
+        if result.status != 0 {
+            return Err(process_error(result.status, &result.stderr_string()));
+        }
+        let mut result = final_result.ok_or(ProviderError::BadOutput)?;
+        if result.is_error {
+            let reason = result.text.as_deref().unwrap_or_default();
+            return Err(process_error(0, reason));
+        }
+        result.effective_model = result.effective_model.or(effective_model);
+        Ok(result)
+    }
+}
+
+fn process_error(status: i32, text: &str) -> ProviderError {
+    let text = text.to_ascii_lowercase();
+    let reason = if text.contains("login") || text.contains("sign in") || text.contains("authentication") || text.contains("unauthorized") {
+        "Sign in with the Claude Code CLI and try again."
+    } else if text.contains("rate limit") {
+        "Claude Code rate limited the request."
+    } else if text.contains("sandbox") {
+        "Claude Code could not enable the required isolation."
+    } else if text.contains("model") || text.contains("effort") {
+        "Claude Code rejected the model or effort."
+    } else if text.contains("unknown option") {
+        "This Claude Code installation does not support a required option."
+    } else {
+        "Claude Code stopped before completing the request."
+    };
+    ProviderError::Failed(if status == 0 { reason.into() } else { format!("{reason} Exit code {status}.") })
+}
+
+fn parse_catalog(data: &[u8]) -> Result<Vec<Model>, ProviderError> {
+    let value = data.split(|&ch| ch == b'\n')
+        .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
+        .find(|v| v["type"] == "control_response" && v["response"]["request_id"] == "catalog")
+        .ok_or(ProviderError::BadOutput)?;
+    let response = &value["response"];
+    if response["subtype"] != "success" {
+        return Err(process_error(0, response["error"].as_str().unwrap_or_default()));
+    }
+    let mut models = vec![];
+    for model in response["response"]["models"].as_array().ok_or(ProviderError::BadOutput)? {
+        let id = model["value"].as_str().ok_or(ProviderError::BadOutput)?;
+        let label = model["displayName"].as_str().unwrap_or(id).to_string();
+        let effort = match (model["supportsEffort"].as_bool(), model["supportedEffortLevels"].as_array()) {
+            (Some(false), _) => Effort::Fixed,
+            (_, Some(levels)) if !levels.is_empty() => Effort::Levels(
+                levels.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()
+            ),
+            (_, _) => Effort::Unknown,
+        };
+        models.push(Model { id: id.into(), label: label.clone(), effort: effort.clone() });
+        if let Some(resolved) = model["resolvedModel"].as_str() {
+            if resolved != id && !models.iter().any(|m| m.id == resolved) {
+                models.push(Model { id: resolved.into(), label: resolved.into(), effort });
+            }
+        }
+    }
+    Ok(models)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn catalog_uses_cli_capabilities_and_keeps_aliases() {
+        let models = parse_catalog(br#"{"type":"control_response","response":{"request_id":"catalog","subtype":"success","response":{"models":[{"value":"default","resolvedModel":"claude-new","supportsEffort":true,"supportedEffortLevels":["low","max"]},{"value":"fast","supportsEffort":false}]}}}"#).unwrap();
+        assert_eq!(models[0].effort, Effort::Levels(vec!["low".into(), "max".into()]));
+        assert_eq!(models[1].id, "claude-new");
+        assert_eq!(models[2].effort, Effort::Fixed);
+    }
+}

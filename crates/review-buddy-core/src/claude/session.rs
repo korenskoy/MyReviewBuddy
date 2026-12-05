@@ -6,13 +6,14 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
-use std::process::{ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::process::{ChildStdin, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use super::stream_events::{ClaudeEvent, ClaudeResult, StreamJson};
+use crate::ai::transport;
 use crate::git::process::{base_command, CommandRunning, ProcessRunner, ToolLocator};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -23,6 +24,7 @@ pub struct ClaudeConfig {
     pub fork_session: bool,
     pub append_system_prompt: Option<String>,
     pub model: Option<String>,
+    pub effort: Option<String>,
     pub permission_mode: String,
     pub json_schema: Option<String>,
     pub extra_args: Vec<String>,
@@ -37,6 +39,7 @@ impl ClaudeConfig {
             fork_session: false,
             append_system_prompt: None,
             model: None,
+            effort: None,
             permission_mode: "plan".into(),
             json_schema: None,
             extra_args: vec![],
@@ -51,22 +54,15 @@ impl ClaudeConfig {
             "--no-chrome",
             "--disable-slash-commands",
             "--tools",
-            if fix { "Read,Glob,Grep,Bash" } else { "Read,Glob,Grep" },
+            if fix { "Read,Glob,Grep,Edit,Write" } else { "Read,Glob,Grep" },
             "--disallowedTools",
             "mcp__*",
             "--settings",
-            if fix {
-                r#"{"disableAllHooks":true,"sandbox":{
-                    "enabled":true,"failIfUnavailable":true,"allowUnsandboxedCommands":false,
-                    "excludedCommands":[],"autoAllowBashIfSandboxed":true,
-                    "network":{"strictAllowlist":true,"allowedDomains":[],"allowAllUnixSockets":false,"allowLocalBinding":false}
-                }}"#
-            } else {
-                r#"{"disableAllHooks":true}"#
-            },
+            r#"{"disableAllHooks":true}"#,
         ].into_iter().map(str::to_string).collect();
         if fix {
             cfg.permission_mode = "dontAsk".into();
+            cfg.extra_args.extend(["--allowedTools".into(), "Edit,Write".into()]);
         }
         cfg
     }
@@ -122,6 +118,10 @@ impl ClaudeConfig {
             a.push("--model".into());
             a.push(m.clone());
         }
+        if let Some(effort) = self.effort.as_ref().filter(|e| !e.is_empty()) {
+            a.push("--effort".into());
+            a.push(effort.clone());
+        }
         a.extend(self.extra_args.iter().cloned());
         a
     }
@@ -148,6 +148,7 @@ struct Shared {
     proc: Mutex<Option<Proc>>,
     session_id: Mutex<Option<String>>,
     turn_active: AtomicBool,
+    turn_generation: AtomicU64,
     finished: AtomicBool,
     on_output: OutputCallback,
 }
@@ -168,14 +169,6 @@ pub struct ClaudeSession {
     shared: Arc<Shared>,
 }
 
-fn signal(pid: u32, sig: &str) {
-    let _ = Command::new("/bin/kill")
-        .args([sig, &pid.to_string()])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-}
-
 impl ClaudeSession {
     /// `on_output` is called from a background thread, in order, for every event and exit.
     pub fn new(config: ClaudeConfig, on_output: impl Fn(SessionOutput) + Send + Sync + 'static) -> Self {
@@ -186,6 +179,7 @@ impl ClaudeSession {
                 proc: Mutex::new(None),
                 session_id: Mutex::new(session_id),
                 turn_active: AtomicBool::new(false),
+                turn_generation: AtomicU64::new(0),
                 finished: AtomicBool::new(false),
                 on_output: Arc::new(on_output),
             }),
@@ -226,9 +220,10 @@ impl ClaudeSession {
             .map_err(|e| ClaudeError::Failed(format!("Couldn't write to claude: {e}")))
     }
 
-    /// Asks Claude to stop the current turn; falls back to SIGINT after 2 s if the
+    /// Asks Claude to stop the current turn; kills the process group after 2 s if the
     /// turn is still active.
     pub fn interrupt(&self) {
+        let generation = self.shared.turn_generation.load(Ordering::SeqCst);
         let (pid, alive) = {
             let mut guard = self.shared.proc.lock().unwrap();
             let Some(p) = guard.as_mut().filter(|p| p.alive.load(Ordering::SeqCst)) else { return };
@@ -243,14 +238,19 @@ impl ClaudeSession {
             let Some(shared) = shared.upgrade() else { return };
             let guard = shared.proc.lock().unwrap();
             let still_current = guard.as_ref().is_some_and(|p| p.pid == pid);
-            if still_current && alive.load(Ordering::SeqCst) && shared.turn_active.load(Ordering::SeqCst) {
-                signal(pid, "-INT");
+            if still_current && alive.load(Ordering::SeqCst) && shared.turn_active.load(Ordering::SeqCst)
+                && shared.turn_generation.load(Ordering::SeqCst) == generation
+            {
+                transport::kill_group(pid);
             }
         });
     }
 
     /// Set by the owner from the transcript; decides whether the SIGINT fallback is needed.
     pub fn set_turn_active(&self, active: bool) {
+        if active {
+            self.shared.turn_generation.fetch_add(1, Ordering::SeqCst);
+        }
         self.shared.turn_active.store(active, Ordering::SeqCst);
     }
 
@@ -258,12 +258,12 @@ impl ClaudeSession {
         self.shared.turn_active.load(Ordering::SeqCst)
     }
 
-    /// Closes stdin and sends SIGTERM. The process's `Exited` output is still delivered.
+    /// Closes stdin and kills the process group. `Exited` is delivered after reaping.
     pub fn terminate(&self) {
         if let Some(mut p) = self.shared.proc.lock().unwrap().take() {
             drop(p.stdin.take());
             if p.alive.load(Ordering::SeqCst) {
-                signal(p.pid, "-TERM");
+                transport::kill_group(p.pid);
             }
         }
     }
@@ -283,6 +283,7 @@ impl ClaudeSession {
             cfg.resume_session_id = Some(sid);
         }
         let mut cmd = base_command(&cfg.executable, &cfg.streaming_args(), Some(&cfg.cwd), None);
+        transport::isolate(&mut cmd);
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         let mut child = cmd.spawn().map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {

@@ -274,8 +274,38 @@ impl WorktreeManager {
     }
 
     pub fn is_dirty(&self, wt: &Worktree) -> Result<bool> {
-        let r = self.check(args!["-C", path_str(&wt.path), "status", "--porcelain"])?;
+        let r = self.check(args!["-C", path_str(&wt.path), "status", "--porcelain", "--untracked-files=all"])?;
         Ok(!r.stdout.is_empty())
+    }
+
+    pub fn pending_fix_changes(&self, wt: &Worktree) -> Result<String> {
+        let dir = path_str(&wt.path);
+        let status = self.check(args!["-C", &dir, "status", "--porcelain", "--untracked-files=all"])?;
+        if status.stdout.is_empty() {
+            return Ok(String::new());
+        }
+        let diff = self.check(args!["-C", &dir, "diff", "--no-ext-diff", "--no-textconv", "--no-color", "HEAD", "--"])?;
+        let output = format!("{}\n{}", status.stdout_string(), diff.stdout_string());
+        Ok(if output.len() <= 24_000 { output } else {
+            let end = output.floor_char_boundary(24_000);
+            format!("{}\n… Open the worktree to see all changes.", &output[..end])
+        })
+    }
+
+    /// Only the app commits. No hooks, signing, or publication can run here.
+    pub fn commit_fix(&self, wt: &Worktree, before: &str) -> Result<Option<String>> {
+        let dir = path_str(&wt.path);
+        let branch = self.check(args!["-C", &dir, "symbolic-ref", "--short", "HEAD"])?;
+        if trimmed(&branch) != wt.branch || self.head_sha(wt)? != before {
+            return Err(WorktreeError::Command("The worktree changed during Fix it. Review its changes before retrying.".into()));
+        }
+        if !self.is_dirty(wt)? {
+            return Ok(None);
+        }
+        let git = || args!["-C", &dir, "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false"];
+        self.check(concat(&git(), args!["add", "-A", "--", "."]))?;
+        self.check(concat(&git(), args!["commit", "-m", "Apply local Review Buddy fix"]))?;
+        self.head_sha(wt).map(Some)
     }
 
     /// Commits on the worktree branch that are not in the PR head on GitHub.
