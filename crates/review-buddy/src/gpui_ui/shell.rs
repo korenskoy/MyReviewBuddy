@@ -30,6 +30,8 @@ pub(crate) struct ReviewBuddyWindow {
     pub(crate) review: super::review::ViewState,
     pub(crate) discuss: super::discuss::ViewState,
     pub(crate) ai: super::ai::ViewState,
+    pub(crate) overview: super::overview::ViewState,
+    pub(crate) push: super::push::ViewState,
     jobs: Receiver<Job>,
     focus: FocusHandle,
     open_input: Entity<TextInput>,
@@ -121,6 +123,8 @@ impl ReviewBuddyWindow {
             review: Default::default(),
             discuss: Default::default(),
             ai: Default::default(),
+            overview: Default::default(),
+            push: Default::default(),
             jobs,
             focus,
             open_input,
@@ -237,6 +241,12 @@ impl ReviewBuddyWindow {
     }
 
     fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if super::push::dismiss(&mut self.push, &mut self.state, window)
+            || super::overview::dismiss(&mut self.overview)
+        {
+            cx.notify();
+            return;
+        }
         self.state.ui.show_settings = false;
         self.state.ui.show_open_url = false;
         self.state.ui.show_submit_review = false;
@@ -535,6 +545,7 @@ impl ReviewBuddyWindow {
         let ai = self.ai.selected();
         let overview = pr.show_overview;
         let discussing = self.state.ui.show_discuss_panel && pr.detail.is_some();
+        let show_push = !pr.local_commits.is_empty();
         let compact_discuss = window.viewport_size().width < px(1000.);
         let loaded = if overview {
             pr.detail.is_some()
@@ -638,10 +649,15 @@ impl ReviewBuddyWindow {
                             }))
                             .child(button("discuss-toggle", "Discuss", if discussing { ButtonKind::Selected } else { ButtonKind::Normal }, palette)
                                 .on_click(cx.listener(|view, _, window, cx| view.toggle_discuss(window, cx))))
+                            .when(show_push, |row| row.child(button("push-tab", "Review push…", ButtonKind::Normal, palette)
+                                .on_click(cx.listener(|view, _, _, cx| {
+                                    view.state.ui.show_push_sheet = true;
+                                    cx.notify();
+                                }))))
                         }),
                     ),
             )
-            .when(pr.is_outdated(), |node| {
+            .when(pr.is_outdated() && (!overview || reviewing || ai.is_some()), |node| {
                 node.child(div().flex().flex_wrap().gap_2().items_center().p_3()
                     .child("This pull request changed on GitHub.")
                     .child(button("refresh-pr", "Refresh", ButtonKind::Normal, palette)
@@ -667,11 +683,11 @@ impl ReviewBuddyWindow {
                 let mut row = div().flex().flex_1().min_w_0().min_h_0().overflow_hidden();
                 if !discussing || !compact_discuss {
                     let primary = if overview {
-                        self.overview(palette)
+                        super::overview::render(&mut self.overview, &mut self.state, window, cx)
                     } else {
                         super::files_changed::render(&mut self.files, &mut self.state, window, cx)
                     };
-                    row = row.child(div().flex_1().min_w_0().min_h_0().child(primary));
+                    row = row.child(div().flex().flex_col().flex_1().min_w_0().min_h_0().child(primary));
                 }
                 if discussing {
                     row = row.child(
@@ -681,39 +697,6 @@ impl ReviewBuddyWindow {
                     );
                 }
                 node.child(row)
-            })
-            .into_any_element()
-    }
-
-    fn overview(&self, palette: Palette) -> AnyElement {
-        let detail = self.state.current_pr().and_then(|pr| pr.detail.as_ref());
-        div()
-            .id("overview-baseline")
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .p_3()
-            .gap_3()
-            .when_some(detail, |node, detail| {
-                node.child(div().text_color(palette.muted).child(format!(
-                    "@{}  ·  {} → {}",
-                    detail.author, detail.head_ref_name, detail.base_ref_name
-                )))
-                .child(if detail.body.trim().is_empty() {
-                    "No description".to_owned()
-                } else {
-                    detail.body.clone()
-                })
-            })
-            .when(detail.is_none(), |node| {
-                node.child(
-                    div()
-                        .text_color(palette.muted)
-                        .child("No pull request details")
-                        .into_any_element(),
-                )
             })
             .into_any_element()
     }
@@ -855,5 +838,6 @@ impl Render for ReviewBuddyWindow {
                     .overflow_hidden()
                     .child(content),
             )
+            .child(super::push::render(&mut self.push, &mut self.state, window, cx))
     }
 }
