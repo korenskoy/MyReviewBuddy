@@ -1,6 +1,6 @@
 # Review Buddy — Spec
 
-A native desktop app (macOS first) for reviewing GitHub pull requests. It looks and behaves like GitHub's "Files changed" review UI, with one addition: when you select lines you can either **Comment** (a normal GitHub review comment) or **Discuss** (a private conversation with a Claude agent that can see the code and fix it).
+A native desktop app for reviewing GitHub pull requests on macOS. Select lines in the diff to **Comment** on GitHub or **Discuss** them with your chosen AI provider. **Fix it** starts a separate local editing operation.
 
 ## 1. Decisions
 
@@ -10,11 +10,11 @@ A native desktop app (macOS first) for reviewing GitHub pull requests. It looks 
 | Diff rendering | A custom virtualized egui canvas (prefix-sum row index, only visible rows painted), styled like GitHub. Inline threads/composers are egui widgets placed only near the viewport. See PERF.md |
 | GitHub API | GraphQL for reviews, threads, viewed state and search; REST `.diff` for the PR diff, falling back to `git diff` in the local checkout when GitHub refuses (too large) |
 | Auth | Token from `gh auth token`; a PAT stored in the login Keychain (via `security`) as fallback |
-| AI engine | `claude` CLI started as a subprocess, with streaming JSON in and out (the same engine as the Agent SDK) |
-| AI permissions | Full access (`bypassPermissions`), always run inside a worktree for the PR |
+| AI providers | Claude Code, Codex, OpenCode and Google Antigravity through their local command-line clients. Each AI action has a provider, model and reasoning effort. |
+| AI permissions | Discuss, Draft comment, Summary and AI pre-review have read access. Fix it may edit the PR checkout. Review Buddy controls publication. |
 | Code on disk | Per repo: your mapped local clone if there is one, otherwise a managed clone. Always a separate worktree per PR |
 | Comment mode | Pending review, like GitHub: comments build a draft review that you submit as Approve, Request changes or Comment |
-| Fixes | The Discuss agent edits files and **commits to the PR branch** in its worktree. **Pushing needs explicit confirmation from the user** |
+| Fixes | A requested fix produces a local change for review. The user confirms the commit and destination before pushing. |
 | Persistence | JSON files under Application Support (one per PR + settings), written atomically and debounced. Discuss conversations are anchored to code and marked outdated when it changes |
 | Syntax highlighting | Built-in single-pass lexer (≈20 languages), not tree-sitter: no dependencies, ~0.1 ms per file |
 | Distribution | Not sandboxed (it needs to start `git`, `gh` and `claude`), signed with a Developer ID |
@@ -88,24 +88,18 @@ For each repo, the user chooses in Settings → Repositories:
 Each PR gets one worktree:
 ```
 git fetch <url> +refs/pull/<N>/head:refs/review-buddy/head-<N> +refs/heads/<base>:refs/review-buddy/base-<N>
-git worktree add -B review-buddy/pr-<N> <worktreePath> refs/review-buddy/head-<N>
+git worktree add -b review-buddy/pr-<N> <worktreePath> refs/review-buddy/head-<N>
 ```
-- The local branch `review-buddy/pr-<N>` is where fixes get committed.
+- The first checkout creates the local branch `review-buddy/pr-<N>`. Reopening it reuses that branch and preserves local commits.
 - If the PR's head commit on GitHub moves on and there are no local commits that haven't been pushed, the worktree is fast-forwarded. If there are unpushed local commits, the app shows a banner ("Remote updated · N local commits") and offers to rebase.
-- When the PR is merged or closed, the worktree is removed. Pinned and in-progress PRs are kept.
+- When a PR closes, the app removes its checkout only after Git verifies that local work is safe. Uncommitted files, unpublished commits and failed checks preserve the checkout.
 
 ### 5.2 Running the agent
-One `ClaudeSession` per Discuss thread, using a `claude` subprocess:
-```
-claude -p --input-format stream-json --output-format stream-json --verbose --include-partial-messages \
-       --permission-mode bypassPermissions \
-       --append-system-prompt "<review-buddy system prompt>" \
-       [--resume <session_id>]
-```
-- The working directory is the PR worktree. The `session_id` from the first `system/init` event is saved so the conversation can be resumed after a restart.
-- Streamed events are shown in the panel: assistant text (streamed Markdown), tool calls (folded rows like "Read src/a.ts", "Bash: npm test" that can be expanded), and errors.
-- The panel has a Stop button (sends an interrupt, or SIGINT as a fallback) and a model picker (defaults to the CLI's default model).
-- Auth: whatever the local `claude` CLI is logged in with (a subscription or `ANTHROPIC_API_KEY`).
+The selected adapter runs the local provider client under the user's account. Each adapter supplies its model catalog, effort options, conversation events and cancellation.
+
+- A manual action uses the profile selected for that invocation. Automated actions use their action profile, falling back to the global profile.
+- Each conversation stores its provider and session identifier. Switching providers starts a separate session. The user can choose what context to share.
+- The panel shows streamed text, tool activity and errors. Stop interrupts active work. A failed operation exposes details that the user can copy for support.
 
 ### 5.3 Context given automatically
 The first user message is wrapped in a context block:
@@ -113,15 +107,13 @@ The first user message is wrapped in a context block:
 - The anchor: file path, side, line range, the selected lines, plus ±20 lines of surrounding context
 - The existing review threads on this file (author, body, resolved state); threads from other files appear as a one-line summary each
 
-The full PR diff is **not** included. The agent can run `git diff <base>...HEAD` itself in the worktree.
+Discuss uses the selected lines from the anchored Git objects. Summary and AI pre-review receive changes for the base and head under review.
 
 ### 5.4 Actions in the Discuss panel
 - **→ Comment:** asks the agent (in a short side request, so the main conversation isn't polluted) to draft a review comment from the conversation. The draft opens in the inline composer at the same anchor; you edit it and add it to the pending review. If the agent proposes a code change for the selected lines, the draft uses a `suggestion` block.
-- **Fix it:** sends a message to the same session: "Implement the fix discussed above, run the relevant checks if there are any, and commit to the current branch with a descriptive message. Don't push." Then:
-  - The panel shows the commits that were produced (`git log origin-head..HEAD`) with their diffs.
-  - A toolbar badge shows "N local commits", and a **Push** button opens a confirmation sheet listing the commits, then runs `git push <headRepoRemote> HEAD:<headRefName>`.
-  - Fork PRs: push only works if `maintainerCanModify` is true; otherwise the button is disabled and explains why.
-- **Fix requests** are their own model type (thread id, anchor, instructions, status). That way a batched "fix queue" can be added later without reworking things.
+- **Fix it** queues an editing operation for the PR checkout. The queue retains the chosen profile. One fix at a time may edit a checkout.
+- The reviewer can inspect each local commit and its changes. **Push** asks for confirmation of the exact commit, repository and destination branch.
+- The application checks write access to the destination, including for fork PRs. A changed commit or destination requires fresh confirmation.
 
 ### 5.5 Persistence and anchoring
 - Stored as JSON under `~/Library/Application Support/ReviewBuddy/prs/<owner>__<repo>__<n>.json`.
@@ -169,7 +161,8 @@ crates/review-buddy-core (library, no GUI)
 ├── highlight/   Built-in lexer + language table
 ├── github/      GraphQL + REST client (blocking, behind an HTTP transport trait), auth via gh / Keychain
 ├── git/         ProcessRunner, worktree manager, push
-├── claude/      ClaudeSession (stream-json subprocess), transcript reducer, prompts, one-shot runs
+├── ai/          Provider interface, models, effort options, normalized events and adapters
+├── claude/      Claude stream-json client, transcript reducer and review prompts
 ├── review/      Markdown parser, key bindings, fuzzy matching
 └── persistence  JSON LocalStore (AppSettings, PRLocalState), atomic debounced writes
 

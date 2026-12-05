@@ -524,7 +524,10 @@ fn second_fix_is_queued_until_first_finishes() {
     assert_eq!(h.s().fix_status(&id1).unwrap().status, FixStatus::Running);
     assert_eq!(h.s().fix_status(&id2).unwrap().status, FixStatus::Queued);
     assert_eq!(h.sessions.count(), 3); // two readers, first writer
+    let checkouts = h.worktrees.count("ensureWorktree");
+    h.demo.simulate_push(&"c".repeat(40), None);
     h.act(|s| s.refresh());
+    assert_eq!(h.worktrees.count("ensureWorktree"), checkouts);
     assert_eq!(h.s().fix_status(&id1).unwrap().status, FixStatus::Running);
     assert_eq!(h.s().fix_status(&id2).unwrap().status, FixStatus::Queued);
     h.worktrees.set_head("x1");

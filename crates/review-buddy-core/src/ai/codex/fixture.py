@@ -128,7 +128,16 @@ for line in sys.stdin:
         notify("item/completed", threadId=thread_id, turnId="stale-turn", item=item("stale", "stale text", "final_answer"))
         notify("item/completed", threadId=thread_id, turnId=turn_id, item=item("commentary", "working", "commentary"))
         notify("item/agentMessage/delta", threadId=thread_id, turnId=turn_id, itemId="answer", delta="Final")
-        text = '{"answer":"final"}' if params["outputSchema"] else "Final answer."
+        properties = (params["outputSchema"] or {}).get("properties", {})
+        if "summary" in properties:
+            text = json.dumps({"summary": "Final", "readingOrder": [], "risks": [{"path": None, "description": "Risk"}]})
+        elif "findings" in properties:
+            text = json.dumps({"findings": [{
+                "path": "example.txt", "side": "RIGHT", "startLine": 1, "endLine": 1,
+                "severity": "low", "title": "Finding", "body": "Synthetic", "suggestion": None,
+            }]})
+        else:
+            text = "Final answer."
         if mode == "invalid-result":
             text = "not valid JSON"
         phase = None if mode == "legacy-phase" else "final_answer"

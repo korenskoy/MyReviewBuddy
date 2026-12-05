@@ -13,7 +13,7 @@ use super::queries::{self as q, GraphQLErrorDTO};
 use crate::git::process::{CommandRunning, ProcessRunner, ToolLocator};
 use crate::models::{
     CodeAnchor, ConversationComment, MergeMethod, PRDetail, PRFileMeta, PRRef, PRSummary, ReviewComment, ReviewEvent,
-    ReviewThread,
+    ReviewRevision, ReviewThread,
 };
 use crate::support::keychain::Keychain;
 
@@ -174,6 +174,7 @@ pub enum GitHubError {
     Http(u16, String),
     GraphQL(Vec<String>),
     DiffTooLarge,
+    StaleRevision,
     NotFound,
     /// The request never completed (network, TLS, timeout).
     Transport(String),
@@ -193,6 +194,7 @@ impl std::fmt::Display for GitHubError {
             GitHubError::DiffTooLarge => {
                 write!(f, "This diff is too large for the GitHub API; using the local checkout instead.")
             }
+            GitHubError::StaleRevision => write!(f, "The pull request revision changed. Refresh and review the new diff."),
             GitHubError::NotFound => write!(f, "Not found."),
             GitHubError::Transport(msg) => write!(f, "Couldn't reach GitHub: {msg}"),
             GitHubError::Decoding(msg) => write!(f, "Couldn't read GitHub's response: {msg}"),
@@ -254,14 +256,13 @@ pub type GitHubResult<T> = Result<T, GitHubError>;
 pub trait GitHubAPI: Send + Sync {
     fn search(&self, query: &str) -> GitHubResult<Vec<PRSummary>>;
     fn pull_request(&self, pr: &PRRef) -> GitHubResult<PRDetail>;
-    /// The PR's unified diff (`application/vnd.github.diff`); `DiffTooLarge` when GitHub refuses.
-    fn diff(&self, pr: &PRRef) -> GitHubResult<Vec<u8>>;
-    /// The PR head commit on GitHub right now.
-    fn head_oid(&self, pr: &PRRef) -> GitHubResult<String>;
+    /// Unified diff for the exact base and head in `detail`.
+    fn diff(&self, detail: &PRDetail) -> GitHubResult<Vec<u8>>;
+    fn revision(&self, pr: &PRRef) -> GitHubResult<ReviewRevision>;
     /// Raw file contents at `git_ref` (for expanding diff context).
     fn file_contents(&self, owner: &str, repo: &str, path: &str, git_ref: &str) -> GitHubResult<Vec<u8>>;
     /// Starts a pending review; returns its node id.
-    fn start_review(&self, pull_request_id: &str) -> GitHubResult<String>;
+    fn start_review(&self, pull_request_id: &str, head_oid: &str) -> GitHubResult<String>;
     fn add_thread(&self, pull_request_id: &str, review_id: &str, anchor: &CodeAnchor, body: &str)
         -> GitHubResult<ReviewThread>;
     fn reply(&self, thread_id: &str, review_id: Option<&str>, body: &str) -> GitHubResult<ReviewComment>;
@@ -546,6 +547,7 @@ impl GitHubAPI for GitHubClient {
         let first: q::PRData = self.graphql(q::PULL_REQUEST, &vars)?;
         let repo = &first.repository;
         let pr = repo.pull_request.as_ref().ok_or(GitHubError::NotFound)?;
+        let same_revision = |base: &str, head: &str| base == pr.base_ref_oid && head == pr.head_ref_oid;
         let mut files: Vec<PRFileMeta> = Vec::new();
         let push_files = |files: &mut Vec<PRFileMeta>, conn: &Option<q::Connection<q::FileDTO>>| {
             files.extend(conn.iter().flat_map(|c| c.nodes.iter()).map(|f| PRFileMeta {
@@ -565,8 +567,12 @@ impl GitHubAPI for GitHubClient {
             let mut v = vars.clone();
             v.push(("after", s(&after)));
             let next: q::PRFilesData = self.graphql(q::FILES_PAGE, &v)?;
-            push_files(&mut files, &next.repository.pull_request.files);
-            files_page = next.repository.pull_request.files.as_ref().map(|f| f.page_info.clone());
+            let page = next.repository.pull_request;
+            if !same_revision(&page.base_ref_oid, &page.head_ref_oid) {
+                return Err(GitHubError::StaleRevision);
+            }
+            push_files(&mut files, &page.files);
+            files_page = page.files.as_ref().map(|f| f.page_info.clone());
         }
         let mut threads_page = pr.review_threads.page_info.clone();
         while threads_page.has_next_page {
@@ -574,11 +580,15 @@ impl GitHubAPI for GitHubClient {
             let mut v = vars.clone();
             v.push(("after", s(&after)));
             let next: q::PRThreadsData = self.graphql(q::THREADS_PAGE, &v)?;
-            let conn = next.repository.pull_request.review_threads;
+            let page = next.repository.pull_request;
+            if !same_revision(&page.base_ref_oid, &page.head_ref_oid) {
+                return Err(GitHubError::StaleRevision);
+            }
+            let conn = page.review_threads;
             threads.extend(conn.nodes.iter().map(q::ThreadDTO::to_thread));
             threads_page = conn.page_info;
         }
-        let can_push = matches!(repo.viewer_permission.as_deref(), Some("ADMIN" | "MAINTAIN" | "WRITE"));
+        let can_push = |permission: Option<&str>| matches!(permission, Some("ADMIN" | "MAINTAIN" | "WRITE"));
         Ok(PRDetail {
             pr_ref: pr_ref.clone(),
             node_id: pr.id.clone(),
@@ -597,7 +607,8 @@ impl GitHubAPI for GitHubClient {
             head_repo_url: pr.head_repository.as_ref().and_then(|h| h.url.clone()),
             maintainer_can_modify: pr.maintainer_can_modify,
             viewer_login: first.viewer.login.clone(),
-            viewer_can_push: can_push,
+            viewer_can_push: can_push(repo.viewer_permission.as_deref()),
+            viewer_can_push_head: can_push(pr.head_repository.as_ref().and_then(|h| h.viewer_permission.as_deref())),
             files,
             threads,
             pending_review_id: pr.reviews.nodes.iter().find(|r| r.viewer_did_author).map(|r| r.id.clone()),
@@ -609,20 +620,25 @@ impl GitHubAPI for GitHubClient {
         })
     }
 
-    fn diff(&self, pr: &PRRef) -> GitHubResult<Vec<u8>> {
-        let url = self.url(&format!("repos/{}/{}/pulls/{}", pr.owner, pr.repo, pr.number));
+    fn diff(&self, detail: &PRDetail) -> GitHubResult<Vec<u8>> {
+        let pr = &detail.pr_ref;
+        if [&detail.base_oid, &detail.head_oid].iter().any(|oid| oid.len() != 40 || !oid.bytes().all(|b| b.is_ascii_hexdigit())) {
+            return Err(GitHubError::InvalidResponse);
+        }
+        let url = self.url(&format!("repos/{}/{}/compare/{}...{}", pr.owner, pr.repo, detail.base_oid, detail.head_oid));
         let resp = self.send(self.request("GET", url, "application/vnd.github.diff")?)?;
         match resp.status {
             200 => Ok(resp.body),
-            406 | 422 => Err(GitHubError::DiffTooLarge),
-            404 => Err(GitHubError::NotFound),
+            // The base repository comparison may not see a fork's head commit.
+            404 | 406 | 422 => Err(GitHubError::DiffTooLarge),
             code => Err(GitHubError::Http(code, lossy_prefix(&resp.body, 300))),
         }
     }
 
-    fn head_oid(&self, pr: &PRRef) -> GitHubResult<String> {
-        let r: q::HeadOidData = self.graphql(q::HEAD_OID, &Self::pr_vars(pr))?;
-        r.repository.pull_request.map(|p| p.head_ref_oid).ok_or(GitHubError::NotFound)
+    fn revision(&self, pr: &PRRef) -> GitHubResult<ReviewRevision> {
+        let r: q::HeadOidData = self.graphql(q::REVISION, &Self::pr_vars(pr))?;
+        let p = r.repository.pull_request.ok_or(GitHubError::NotFound)?;
+        Ok(ReviewRevision { base_oid: p.base_ref_oid, head_oid: p.head_ref_oid })
     }
 
     fn file_contents(&self, owner: &str, repo: &str, path: &str, git_ref: &str) -> GitHubResult<Vec<u8>> {
@@ -639,8 +655,8 @@ impl GitHubAPI for GitHubClient {
         }
     }
 
-    fn start_review(&self, pull_request_id: &str) -> GitHubResult<String> {
-        let r: q::AddReviewData = self.graphql(q::ADD_REVIEW, &[("pr", s(pull_request_id))])?;
+    fn start_review(&self, pull_request_id: &str, head_oid: &str) -> GitHubResult<String> {
+        let r: q::AddReviewData = self.graphql(q::ADD_REVIEW, &[("pr", s(pull_request_id)), ("head", s(head_oid))])?;
         Ok(r.add_pull_request_review.pull_request_review.id)
     }
 
@@ -907,14 +923,14 @@ mod tests {
                 let after = vars.get("after").and_then(Value::as_str).unwrap_or("");
                 let next = after == "F1";
                 return ok(&format!(
-                    r#"{{"data":{{"repository":{{"pullRequest":{{"files":{{"pageInfo":{{"hasNextPage":{next},"endCursor":"F2"}},
+                    r#"{{"data":{{"repository":{{"pullRequest":{{"baseRefOid":"aaa","headRefOid":"bbb","files":{{"pageInfo":{{"hasNextPage":{next},"endCursor":"F2"}},
                     "nodes":[{{"path":"f-{after}","additions":1,"deletions":0,"viewerViewedState":"UNVIEWED"}}]}}}}}}}}}}"#
                 ));
             }
             if q.contains("reviewThreads(first: 100, after") {
                 let t2 = THREAD_JSON.replace("\"T1\"", "\"T2\"");
                 return ok(&format!(
-                    r#"{{"data":{{"repository":{{"pullRequest":{{"reviewThreads":{{"pageInfo":{{"hasNextPage":false,"endCursor":null}},"nodes":[{t2}]}}}}}}}}}}"#
+                    r#"{{"data":{{"repository":{{"pullRequest":{{"baseRefOid":"aaa","headRefOid":"bbb","reviewThreads":{{"pageInfo":{{"hasNextPage":false,"endCursor":null}},"nodes":[{t2}]}}}}}}}}}}"#
                 ));
             }
             (500, "unexpected".into())
@@ -1217,12 +1233,12 @@ mod tests {
     #[test]
     fn diff_statuses() {
         let (c, t) = make_client(|_, _, _| ok("diff --git a/x b/x\n"));
-        let pr = PRRef::new("o", "r", 3);
+        let pr = PRDetail::new(PRRef::new("o", "r", 3), "PR", "title", "main", "feat", &"a".repeat(40), &"b".repeat(40));
         let d = c.diff(&pr).unwrap();
         assert!(String::from_utf8(d).unwrap().starts_with("diff --git"));
         {
             let sent = t.sent();
-            assert_eq!(sent[0].path(), "/repos/o/r/pulls/3");
+            assert_eq!(sent[0].path(), format!("/repos/o/r/compare/{}...{}", pr.base_oid, pr.head_oid));
             assert_eq!(sent[0].request.method, "GET");
             assert_eq!(sent[0].request.header("Accept"), Some("application/vnd.github.diff"));
             assert_eq!(sent[0].request.body, None);
@@ -1230,7 +1246,7 @@ mod tests {
         for (code, err) in [
             (406, GitHubError::DiffTooLarge),
             (422, GitHubError::DiffTooLarge),
-            (404, GitHubError::NotFound),
+            (404, GitHubError::DiffTooLarge),
             (500, GitHubError::Http(500, "x".into())),
         ] {
             let (c2, _) = make_client(move |_, _, _| (code, "x".into()));
@@ -1255,20 +1271,21 @@ mod tests {
     }
 
     #[test]
-    fn head_oid() {
-        let (c, t) = make_client(|_, _, _| ok(r#"{"data":{"repository":{"pullRequest":{"headRefOid":"cafe"}}}}"#));
-        assert_eq!(c.head_oid(&pr7()), Ok("cafe".into()));
+    fn revision() {
+        let (c, t) = make_client(|_, _, _| ok(r#"{"data":{"repository":{"pullRequest":{"baseRefOid":"beef","headRefOid":"cafe"}}}}"#));
+        assert_eq!(c.revision(&pr7()), Ok(ReviewRevision { base_oid: "beef".into(), head_oid: "cafe".into() }));
         assert_eq!(t.sent()[0].var_int("number"), Some(7));
         let (c2, _) = make_client(|_, _, _| ok(r#"{"data":{"repository":{"pullRequest":null}}}"#));
-        assert_eq!(c2.head_oid(&pr7()), Err(GitHubError::NotFound));
+        assert_eq!(c2.revision(&pr7()), Err(GitHubError::NotFound));
     }
 
     #[test]
     fn start_review() {
         let (c, t) = make_client(|_, _, _| ok(r#"{"data":{"addPullRequestReview":{"pullRequestReview":{"id":"R1"}}}}"#));
-        assert_eq!(c.start_review("PR_1"), Ok("R1".into()));
+        assert_eq!(c.start_review("PR_1", "cafe"), Ok("R1".into()));
         assert!(t.sent()[0].query.contains("addPullRequestReview("));
         assert_eq!(t.sent()[0].var_str("pr"), Some("PR_1"));
+        assert_eq!(t.sent()[0].var_str("head"), Some("cafe"));
     }
 
     #[test]

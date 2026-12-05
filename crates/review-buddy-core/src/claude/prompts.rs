@@ -137,9 +137,9 @@ pub fn summary(pr: &PRDetail) -> String {
 
 pub const SUMMARY_SCHEMA: &str = r#"{"type":"object","properties":{
   "summary":{"type":"string"},
-  "readingOrder":{"type":"array","items":{"type":"object","properties":{"path":{"type":"string"},"reason":{"type":"string"}},"required":["path","reason"]}},
-  "risks":{"type":"array","items":{"type":"object","properties":{"path":{"type":"string"},"description":{"type":"string"}},"required":["description"]}}
-},"required":["summary","readingOrder","risks"]}"#;
+  "readingOrder":{"type":"array","items":{"type":"object","properties":{"path":{"type":"string"},"reason":{"type":"string"}},"required":["path","reason"],"additionalProperties":false}},
+  "risks":{"type":"array","items":{"type":"object","properties":{"path":{"type":["string","null"]},"description":{"type":"string"}},"required":["path","description"],"additionalProperties":false}}
+},"required":["summary","readingOrder","risks"],"additionalProperties":false}"#;
 
 pub fn pre_review(pr: &PRDetail) -> String {
     format!(
@@ -170,5 +170,5 @@ pub const PRE_REVIEW_SCHEMA: &str = r#"{"type":"object","properties":{"findings"
   "severity":{"type":"string","enum":["high","medium","low","nit"]},
   "title":{"type":"string"},
   "body":{"type":"string"},
-  "suggestion":{"type":"string"}
-},"required":["path","side","startLine","endLine","severity","title","body"]}}},"required":["findings"]}"#;
+  "suggestion":{"type":["string","null"]}
+},"required":["path","side","startLine","endLine","severity","title","body","suggestion"],"additionalProperties":false}}},"required":["findings"],"additionalProperties":false}"#;

@@ -648,6 +648,8 @@ pub struct PRDetail {
     #[serde(default)]
     pub viewer_can_push: bool,
     #[serde(default)]
+    pub viewer_can_push_head: bool,
+    #[serde(default)]
     pub files: Vec<PRFileMeta>,
     #[serde(default)]
     pub threads: Vec<ReviewThread>,
@@ -668,7 +670,19 @@ pub struct PRDetail {
     pub status: Option<PRMergeStatus>,
 }
 
+/// The immutable pair of commits that defines the PR diff and its line coordinates.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewRevision {
+    pub base_oid: String,
+    pub head_oid: String,
+}
+
 impl PRDetail {
+    pub fn revision(&self) -> ReviewRevision {
+        ReviewRevision { base_oid: self.base_oid.clone(), head_oid: self.head_oid.clone() }
+    }
+
     /// A detail with only the required fields set; the rest default.
     pub fn new(pr_ref: PRRef, node_id: &str, title: &str, base_ref: &str, head_ref: &str, base_oid: &str, head_oid: &str) -> Self {
         PRDetail {
@@ -690,6 +704,7 @@ impl PRDetail {
             maintainer_can_modify: false,
             viewer_login: String::new(),
             viewer_can_push: false,
+            viewer_can_push_head: false,
             files: vec![],
             threads: vec![],
             pending_review_id: None,
@@ -710,10 +725,20 @@ impl PRDetail {
 
     /// Whether the app may push fixes to the PR head branch.
     pub fn can_push_fixes(&self) -> bool {
-        if self.is_from_fork() {
-            return self.maintainer_can_modify || self.viewer_login == self.author;
+        let Some(repo) = self.head_repo_name_with_owner.as_deref() else { return false };
+        let Some((owner, name)) = repo.split_once('/') else { return false };
+        let valid = |s: &str| !s.is_empty() && s != "." && s != ".."
+            && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+        if self.state != "OPEN" || self.viewer_login.is_empty() || self.head_ref_name.is_empty()
+            || !valid(owner) || !valid(name)
+        {
+            return false;
         }
-        self.viewer_can_push || self.viewer_login == self.author
+        if self.is_from_fork() {
+            self.viewer_can_push_head || (self.viewer_can_push && self.maintainer_can_modify)
+        } else {
+            self.viewer_can_push
+        }
     }
 }
 

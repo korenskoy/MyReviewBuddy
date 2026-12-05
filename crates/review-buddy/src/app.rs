@@ -134,9 +134,14 @@ impl AppState {
         self.cache_order.push(r.clone());
         // Keep a handful of PRs warm; drop the oldest.
         if self.cache_order.len() > 6 {
-            let old = self.cache_order.remove(0);
-            if Some(&old) != self.current.as_ref() && old != r {
-                if let Some(s) = self.prs.remove(&old) {
+            let disposable = self.cache_order.iter().position(|old| {
+                Some(old) != self.current.as_ref() && old != &r && self.prs.get(old).is_none_or(|s| {
+                    !s.checkout_updating && !s.is_fix_running("") && !s.push_state.is_running()
+                        && !s.review_mutation_running()
+                })
+            });
+            if let Some(i) = disposable {
+                if let Some(s) = self.prs.remove(&self.cache_order.remove(i)) {
                     for c in s.controllers.values() {
                         c.shutdown();
                     }

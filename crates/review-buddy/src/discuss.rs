@@ -161,7 +161,7 @@ impl DiscussController {
         self.failure = None;
         match run.action {
             Action::Fix => {
-                let start = !pr.is_fix_running(&self.thread_id);
+                let start = !pr.is_fix_running(&self.thread_id) && !pr.checkout_updating && !pr.push_state.is_running();
                 let id = pr.enqueue_fix(&self.thread_id, thread.anchor, run, transcript, start);
                 if start {
                     self.run_fix(pr, &id);
@@ -278,6 +278,10 @@ impl DiscussController {
 
     fn draft(&mut self, pr: &mut PRStore, thread: DiscussThread, detail: PRDetail, run: RunKey, question: String, transcript: String) {
         let resume_session_id = resume_id(&thread, &run);
+        let revision = match thread.anchor.side {
+            DiffSide::Left => thread.commit_sha == detail.base_oid && thread.left_head_sha.as_ref() == Some(&detail.head_oid),
+            DiffSide::Right => thread.commit_sha == detail.head_oid && thread.status == DiscussStatus::Active,
+        }.then(|| detail.revision());
         let cancel = Cancellation::default();
         self.draft_cancel = Some(cancel.clone());
         self.draft_state = TaskState::Running("Drafting comment…".into());
@@ -310,19 +314,17 @@ impl DiscussController {
                             c.draft_state = TaskState::Cancelled;
                             return;
                         }
-                        let result = result.and_then(|value| {
-                            if !s.detail.as_ref().is_some_and(|d| run.matches_revision(d)) {
-                                return Err(revision_changed());
-                            }
-                            Ok(value)
-                        });
                         match result {
                             Ok((body, stamp)) => {
                                 let label = stamp.label();
                                 c.draft_run = Some(stamp);
                                 c.draft_state = TaskState::Idle;
-                                s.start_comment(Some(thread.anchor.clone()), &body, Some(&format!("Drafted from Discuss · {label}")));
-                                s.scroll_to_anchor(&thread.anchor);
+                                if revision.is_some() && revision == s.detail.as_ref().map(PRDetail::revision) {
+                                    s.scroll_to_anchor(&thread.anchor);
+                                } else {
+                                    s.banner = Some("The draft belongs to an older or unknown PR revision. Its text is available in Review.".into());
+                                }
+                                s.start_comment_at(Some(thread.anchor.clone()), &body, Some(&format!("Drafted from Discuss · {label}")), revision);
                             }
                             Err(e) => c.draft_state = TaskState::AiFailed(Failure::new(run.action, run.profile, "draft", e)),
                         }

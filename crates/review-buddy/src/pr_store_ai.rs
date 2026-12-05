@@ -68,7 +68,8 @@ impl PRStore {
     }
 
     pub fn delete_discuss(&mut self, id: &str) {
-        if self.fix_status(id).is_some_and(|f| f.status == FixStatus::Running) {
+        if self.fix_requests.iter().any(|f| f.thread_id == id && f.status == FixStatus::Running) {
+            self.banner = Some("Wait for the running fix before deleting its discussion.".into());
             return;
         }
         self.fix_requests.retain(|f| f.thread_id != id || f.status != FixStatus::Queued);
@@ -175,7 +176,8 @@ impl PRStore {
     }
 
     pub fn run_next_queued_fix(&mut self) {
-        if self.fix_requests.iter().any(|f| f.status == FixStatus::Running) {
+        if self.checkout_updating || self.push_state.is_running()
+            || self.fix_requests.iter().any(|f| f.status == FixStatus::Running) {
             return;
         }
         let Some(next) = self.fix_requests.iter().find(|f| f.status == FixStatus::Queued).cloned() else { return };
@@ -448,7 +450,10 @@ impl PRStore {
     pub fn accept_finding(&mut self, id: &str) {
         if self.findings_are_outdated() { return; }
         if let Some(f) = self.set_finding_state(id, FindingState::Accepted) {
-            self.start_comment(Some(f.anchor()), &f.comment_body(), Some("From AI pre-review"));
+            let revision = self.findings_run.as_ref().map(|run| ReviewRevision {
+                base_oid: run.key.base_oid.clone(), head_oid: run.key.head_oid.clone(),
+            });
+            self.start_comment_at(Some(f.anchor()), &f.comment_body(), Some("From AI pre-review"), revision);
             self.rebuild_layout(true);
         }
     }

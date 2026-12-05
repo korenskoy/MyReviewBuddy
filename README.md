@@ -5,7 +5,7 @@
 <h1 align="center">Review Buddy</h1>
 
 <p align="center">
-  A fast desktop app for reviewing GitHub pull requests, with Claude as your review partner.<br>
+  A desktop app for reviewing GitHub pull requests with your choice of AI provider.<br>
   <a href="https://github.com/dvlkv/review-buddy/releases/latest"><b>Download the latest release</b></a>
 </p>
 
@@ -13,10 +13,9 @@
   <img src="docs/screenshots/discuss.png" alt="Review Buddy: diff, AI summary and a Discuss conversation with Claude">
 </p>
 
-Review Buddy looks and works like GitHub's "Files changed" tab, but it's a fast native app
-(written in Rust, drawn with egui on the GPU), and it has Claude built in. Select some code and either **Comment** (a normal GitHub review
-comment) or **Discuss** it privately with a Claude agent that has the PR checked out. The agent
-can read the rest of the codebase, answer questions, and fix the code for you.
+Review Buddy brings GitHub's “Files changed” view to a native Rust app. Select code and choose
+**Comment** to draft a GitHub review comment, or **Discuss** to ask an AI provider about the
+selected lines. Use **Fix it** when you want a local change to inspect.
 
 ## Features
 
@@ -46,15 +45,14 @@ can read the rest of the codebase, answer questions, and fix the code for you.
 
 ![Selecting code shows Comment and Discuss buttons](docs/screenshots/select.png)
 
-### Discuss with Claude
+### Discuss code and review local fixes
 
 - A private conversation about the selected code, shown in a side panel and marked inline in
   the diff. Nothing is posted to GitHub.
-- Discuss lets Claude search and read the local PR checkout without shell or write tools.
-  Review Buddy reads the selected lines and surrounding context from the anchored Git commit.
-- **Fix it** starts a separate session that can edit and commit locally through a sandboxed
-  shell with no network access. If the sandbox is unavailable, Fix it cannot run.
-  You review the commits before confirming **Push** in the app.
+- Discuss uses read-only access. Review Buddy reads the selected lines and surrounding context
+  from the Git commit shown in the diff.
+- **Fix it** starts a separate operation with permission to edit the local checkout. Inspect
+  the changes and destination before confirming **Push** in the app.
 - **Comment** turns the conclusion into a draft GitHub comment that you can edit before posting.
 
 ### AI summary and reading order
@@ -102,20 +100,19 @@ The **Summary** row above the file tree opens the PR's overview, like GitHub's C
 - macOS on Apple silicon (Keychain, notifications and tool lookup are macOS-specific).
 - [GitHub CLI](https://cli.github.com), signed in with `gh auth login`. Alternatively, enter a
   personal access token in Settings.
-- [Claude Code](https://claude.com/claude-code) (`claude`) for Discuss, the AI summary and the
-  pre-review. Discuss and Fix it use the restricted mode and strict sandbox settings available
-  in Claude Code 2.1.337. Update Claude Code if it rejects these options.
-  The rest of the app works without it.
+- For AI features, install and sign in to a local client for Claude Code (`claude`), Codex
+  (`codex`), OpenCode (`opencode`) or Google Antigravity (`agy`).
 
-Claude Code runs locally under your own account. Review Buddy has no server, and talks only to
-GitHub and to the `claude` process on your Mac.
+Choose a provider, model and reasoning effort in Settings. You can override that choice for
+Discuss, Fix it, Summary, AI pre-review or Draft comment. Effort options come from the selected
+model. If a provider fails, the app shows the affected action and lets you copy details for support.
 
 ## Keyboard
 
 | Key | Action | Key | Action |
 |---|---|---|---|
 | `j` / `k` | next / previous file | `c` | comment on selection |
-| `n` / `p` | next / previous hunk | `d` | discuss selection with Claude |
+| `n` / `p` | next / previous hunk | `d` | discuss selection |
 | `]` / `[` | next / previous thread | `v` | toggle viewed |
 | `s` | split / unified | `x` | collapse file |
 | `⌘R` | refresh the PR | `⌘L` | open PR by URL |
@@ -158,13 +155,13 @@ cargo run -- --synthetic small --snap-dir /tmp/rb \
   --ui-script "selectfirst;comment;typecomment:Hello;snap:comment;split;snap:split;quit"
 ```
 
-The app icon is drawn by `Scripts/make-icon.swift`, which writes `Resources/AppIcon.icns`
-(a one-off asset tool; the `.icns` is committed, so building the app doesn't need Swift).
+`Resources/AppIcon.png` contains the full-square app artwork. After changing it, run
+`swift Scripts/make-icon.swift` to rebuild the bundled macOS icon at all supported sizes.
 
 ## Project layout
 
 - `crates/review-buddy-core`: diff parsing and layout, syntax highlighting, the GitHub client,
-  git worktrees, the Claude stream-json session, Markdown parsing, and persistence. No GUI code.
+  git worktrees, AI provider adapters, Markdown parsing, and persistence. No GUI code.
 - `crates/review-buddy`: the app. `pr_store.rs` / `pr_store_ai.rs` (state and actions for one
-  PR), `discuss.rs` (a Claude conversation), `app.rs` (inbox and open PRs), and `ui/` (the egui
+  PR), `discuss.rs` (AI conversations), `app.rs` (inbox and open PRs), and `ui/` (the egui
   views, including the virtualized diff canvas in `ui/diff_canvas.rs`).
