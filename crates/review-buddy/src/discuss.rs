@@ -5,7 +5,7 @@ use review_buddy_core::ai::{
     SessionOutput,
 };
 use review_buddy_core::claude::prompts;
-use review_buddy_core::claude::transcript::{DiscussMessage, Role, TranscriptReducer};
+use review_buddy_core::ai::transcript::{DiscussMessage, Role, TranscriptReducer};
 use review_buddy_core::git::worktree::Worktree;
 use review_buddy_core::*;
 

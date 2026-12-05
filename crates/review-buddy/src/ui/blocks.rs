@@ -331,7 +331,8 @@ pub fn fix_badge(ui: &mut Ui, fix: &FixRequest) {
     let p = pal(ui);
     match fix.status {
         FixStatus::Cancelled => pill(ui, "Fix cancelled", p.muted_text, false),
-        FixStatus::Queued => pill(ui, "Fix queued", p.muted_text, false),
+        FixStatus::Queued => pill(ui, "Fix queued", p.muted_text, false)
+            .on_hover_text(fix.run.as_ref().map_or_else(String::new, |run| run.label())),
         FixStatus::Running => pill(ui, "Fixing…", p.ai_accent, false),
         FixStatus::Committed => {
             let sha: String = fix.commits.first().map(|s| s.chars().take(7).collect()).unwrap_or_default();

@@ -1,9 +1,11 @@
 //! The UI and stores deal in AI actions, not executable flags or wire messages.
 
+pub mod antigravity;
 pub mod claude;
 pub mod codex;
 mod events;
 pub mod opencode;
+pub mod transcript;
 pub mod transport;
 
 use serde::{Deserialize, Serialize};

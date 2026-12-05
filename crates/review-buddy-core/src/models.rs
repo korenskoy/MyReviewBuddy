@@ -866,7 +866,7 @@ pub struct DiscussThread {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_run: Option<crate::ai::RunStamp>,
     #[serde(default)]
-    pub messages: Vec<crate::claude::transcript::DiscussMessage>,
+    pub messages: Vec<crate::ai::transcript::DiscussMessage>,
     pub created_at: Date,
     #[serde(default)]
     pub status: DiscussStatus,
@@ -895,7 +895,7 @@ impl DiscussThread {
     }
 
     pub fn title(&self) -> String {
-        use crate::claude::transcript::Role;
+        use crate::ai::transcript::Role;
         self.messages
             .iter()
             .find(|m| m.role == Role::User)

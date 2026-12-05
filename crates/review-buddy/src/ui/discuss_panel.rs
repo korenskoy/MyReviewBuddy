@@ -4,7 +4,7 @@ use review_buddy_core::ai::Action as AiAction;
 use std::collections::HashSet;
 
 use egui::{Align, Color32, CornerRadius, FontId, Key, KeyboardShortcut, Layout, Margin, Modifiers, RichText, Sense, Stroke, Ui, Vec2};
-use review_buddy_core::claude::transcript::{DiscussMessage, Role};
+use review_buddy_core::ai::transcript::{DiscussMessage, Role};
 use review_buddy_core::*;
 
 use crate::pr_store::PRStore;

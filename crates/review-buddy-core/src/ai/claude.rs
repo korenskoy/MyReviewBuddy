@@ -5,15 +5,17 @@ use crate::claude::session::{ClaudeConfig, ClaudeSession};
 use crate::claude::stream_events::StreamJson;
 use crate::git::process::base_command;
 use serde_json::Value;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 pub struct Adapter {
     executable: String,
+    rights_supported: OnceLock<()>,
 }
 
 impl Adapter {
     pub fn new(executable: String) -> Self {
-        Self { executable }
+        Self { executable, rights_supported: OnceLock::new() }
     }
 
     pub fn config(&self, request: RunRequest) -> ClaudeConfig {
@@ -49,6 +51,19 @@ impl ProviderAdapter for Adapter {
     }
 
     fn supports(&self, _action: Action) -> Result<(), ProviderError> {
+        if self.rights_supported.get().is_none() {
+            let args = ["--help".to_string()];
+            let cmd = base_command(&self.executable, &args, Some(&std::env::temp_dir()), None);
+            let help = transport::capture(cmd, vec![], &Cancellation::default(), Some(Duration::from_secs(5)))?;
+            let required = ["--restricted", "--strict-mcp-config", "--no-chrome", "--disable-slash-commands", "--tools"];
+            let help_text = help.stdout_string();
+            if help.status != 0 || !required.iter().all(|capability| help_text.contains(capability)) {
+                return Err(ProviderError::Unsupported(
+                    "Claude Code does not advertise the options required for a restricted session.".into(),
+                ));
+            }
+            let _ = self.rights_supported.set(());
+        }
         Ok(())
     }
 
@@ -160,6 +175,10 @@ mod tests {
         std::fs::write(
             &script,
             r#"#!/bin/sh
+if test "$1" = "--help"; then
+    printf '%s\n' '--restricted --strict-mcp-config --no-chrome --disable-slash-commands --tools'
+    exit 0
+fi
 printf '%s\n' "$@" > argv
 /bin/cat > input
 printf '%s\n' '{"type":"system","subtype":"init","session_id":"local","model":"reported-model"}'

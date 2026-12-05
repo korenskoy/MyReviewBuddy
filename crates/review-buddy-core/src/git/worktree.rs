@@ -790,6 +790,30 @@ mod tests {
     }
 
     #[test]
+    fn app_commits_a_fix_locally_without_running_hooks() {
+        let sb = GitSandbox::new();
+        let m = sb.manager();
+        let head = sb.git(&sb.origin, &["rev-parse", "feature"]);
+        let wt = m.ensure_worktree(&sb.pr(&head, true), None).unwrap();
+        assert!(m.checkout_contains(&wt, &head).unwrap());
+        assert_eq!(m.commit_fix(&wt, &head).unwrap(), None);
+        let hook_dir = sb.dir.join("hooks");
+        std::fs::create_dir(&hook_dir).unwrap();
+        let hook = hook_dir.join("pre-commit");
+        std::fs::write(&hook, "#!/bin/sh\nexit 9\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o700)).unwrap();
+        sb.git(&wt.path, &["config", "core.hooksPath", hook_dir.to_str().unwrap()]);
+        sb.write(&wt.path, "a.txt", "modified by a fix\n");
+        assert!(m.pending_fix_changes(&wt).unwrap().contains("+modified by a fix"));
+        let commit = m.commit_fix(&wt, &head).unwrap().unwrap();
+        assert_eq!(m.head_sha(&wt).unwrap(), commit);
+        assert!(m.pending_fix_changes(&wt).unwrap().is_empty());
+        assert_eq!(sb.git(&sb.origin, &["rev-parse", "feature"]), head);
+        assert!(m.commit_fix(&wt, &head).is_err());
+    }
+
+    #[test]
     fn cleanup_preserves_worktrees_with_local_data() {
         for case in ["unstaged", "staged", "untracked", "ignored", "assume-unchanged", "commit", "missing-head"] {
             let sb = GitSandbox::new();

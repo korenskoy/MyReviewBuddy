@@ -118,8 +118,12 @@ pub fn editor(ui: &mut egui::Ui, services: &Services, cwd: &Path, profile: &mut 
             profile.effort = None;
         }
     }
-    if let Some(Effort::Fixed) = selected_model.map(|m| &m.effort) {
+    let fixed = matches!(selected_model.map(|m| &m.effort), Some(Effort::Fixed));
+    if fixed {
         ui.label("The model sets its own effort.");
+        if profile.effort.is_none() {
+            return;
+        }
     }
     let selected_levels = selected_model.and_then(|m| match &m.effort {
         Effort::Levels(levels) => Some(levels),

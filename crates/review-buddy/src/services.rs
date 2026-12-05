@@ -153,6 +153,9 @@ impl Services {
         if let Some(path) = ToolLocator::find("opencode") {
             services.adapters.insert(Provider::OpenCode, Arc::new(ai::opencode::Adapter::new(path)));
         }
+        if let Some(path) = ToolLocator::find("agy") {
+            services.adapters.insert(Provider::Antigravity, Arc::new(ai::antigravity::Adapter::new(path)));
+        }
         services
     }
 

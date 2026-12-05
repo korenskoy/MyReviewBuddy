@@ -98,7 +98,7 @@ pub fn discuss_context(
 }
 
 pub const FIX_INSTRUCTION: &str = "Implement the fix we discussed above in this worktree. Keep the change minimal and focused. \
-Do not commit or push. Report the changed files and checks the reviewer should run.";
+Do not commit. Do not push. Report the changed files and checks the reviewer should run.";
 
 pub fn draft_comment(anchor: &CodeAnchor) -> String {
     let (p, a, b) = (&anchor.path, anchor.start_line, anchor.end_line);
