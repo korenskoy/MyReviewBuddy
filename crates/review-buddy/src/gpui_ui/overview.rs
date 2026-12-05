@@ -1,0 +1,1073 @@
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
+
+use gpui::{prelude::*, *};
+use review_buddy_core::{
+    models::{
+        CheckState, CodeAnchor, ConversationComment, ConversationReview, MergeMethod, PRDetail,
+        PRMergeStatus, ReviewRevision, ReviewThread,
+    },
+    Date, PRRef,
+};
+
+use crate::{
+    app::AppState,
+    pr_store::{LoadState, PRStore},
+};
+
+use super::{
+    controls::{button, ButtonKind, Palette},
+    review::markdown,
+    settings::font::CodeTypography,
+    shell::ReviewBuddyWindow,
+    text_editor::{TextEditor, TextEditorEvent},
+};
+
+#[cfg(all(test, feature = "gpui-test-support"))]
+#[path = "overview_push_tests.rs"]
+mod tests;
+
+#[derive(Default)]
+pub(crate) struct ViewState {
+    current: Option<PRRef>,
+    commits: bool,
+    checks: bool,
+    method: Option<MergeMethod>,
+    confirmation: Option<MergeIntent>,
+    operations: HashMap<PRRef, Arc<Mutex<Operations>>>,
+    editor: Option<(Entity<TextEditor>, Subscription)>,
+    scroll: ScrollHandle,
+}
+
+#[derive(Clone, Default)]
+struct Operations {
+    merging: bool,
+    commenting: bool,
+    merge_error: Option<String>,
+    comment_error: Option<String>,
+}
+
+impl Operations {
+    fn busy(&self) -> bool {
+        self.merging || self.commenting
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct MergeIntent {
+    pr_ref: PRRef,
+    revision: ReviewRevision,
+    base: String,
+    head: String,
+    method: MergeMethod,
+    bypass: bool,
+}
+
+impl MergeIntent {
+    fn eligible(pr: &PRStore, method: MergeMethod, bypass: bool) -> Option<Self> {
+        let detail = pr.detail.as_ref()?;
+        let status = detail.status.as_ref()?;
+        (pr.load_state == LoadState::Loaded
+            && !pr.is_outdated()
+            && !pr.review_mutation_running()
+            && !pr.push_state.is_running()
+            && detail.state == "OPEN"
+            && !detail.is_draft
+            && detail.viewer_can_push
+            && methods(status).contains(&method)
+            && if bypass {
+                status.can_bypass()
+            } else {
+                status.can_merge()
+            })
+        .then(|| Self {
+            pr_ref: pr.pr_ref.clone(),
+            revision: detail.revision(),
+            base: format!("{}:{}", pr.pr_ref.name_with_owner(), detail.base_ref_name),
+            head: head_branch(detail),
+            method,
+            bypass,
+        })
+    }
+}
+
+fn methods(status: &PRMergeStatus) -> &[MergeMethod] {
+    status
+        .allowed_merge_methods
+        .as_deref()
+        .unwrap_or(&MergeMethod::ALL)
+}
+
+fn head_branch(detail: &PRDetail) -> String {
+    detail
+        .head_repo_name_with_owner
+        .as_ref()
+        .map(|repo| format!("{repo}:{}", detail.head_ref_name))
+        .unwrap_or_else(|| detail.head_ref_name.clone())
+}
+
+/// Cancels the local confirmation without changing the PR or the review draft.
+pub(crate) fn dismiss(view: &mut ViewState) -> bool {
+    view.confirmation.take().is_some()
+}
+
+fn operations(view: &mut ViewState, id: &PRRef) -> Arc<Mutex<Operations>> {
+    view.operations.entry(id.clone()).or_default().clone()
+}
+
+fn confirm_merge(view: &mut ViewState, pr: &mut PRStore, expected: &MergeIntent) {
+    if view.current.as_ref() != Some(&pr.pr_ref) || view.confirmation.as_ref() != Some(expected) {
+        return;
+    }
+    view.confirmation = None;
+    let shared = operations(view, &pr.pr_ref);
+    {
+        let mut op = shared.lock().unwrap();
+        if op.busy() {
+            return;
+        }
+        if MergeIntent::eligible(pr, expected.method, expected.bypass).as_ref() != Some(expected) {
+            op.merge_error = Some("The PR revision or merge permissions changed. Review the current pull request before merging.".into());
+            return;
+        }
+        op.merging = true;
+        op.merge_error = None;
+    }
+    pr.merge_pull_request(expected.method, expected.bypass, move |_, error| {
+        let mut op = shared.lock().unwrap();
+        op.merging = false;
+        op.merge_error = error;
+    });
+}
+
+fn can_set_closed(d: &PRDetail, closed: bool) -> bool {
+    d.state == if closed { "OPEN" } else { "CLOSED" }
+        && (d.viewer_can_push || d.author == d.viewer_login)
+}
+
+fn update_conversation(view: &mut ViewState, pr: &mut PRStore, closed: Option<bool>) {
+    if view.current.as_ref() != Some(&pr.pr_ref)
+        || !pr.show_overview
+        || pr.review_mutation_running()
+    {
+        return;
+    }
+    let Some(detail) = &pr.detail else { return };
+    let text = pr.conversation_comment.clone();
+    match closed {
+        Some(close) if !can_set_closed(detail, close) => return,
+        None if text.trim().is_empty() => return,
+        _ => {}
+    }
+    let shared = operations(view, &pr.pr_ref);
+    {
+        let mut op = shared.lock().unwrap();
+        if op.busy() {
+            return;
+        }
+        op.commenting = true;
+        op.comment_error = None;
+    }
+    let finish = move |_: &mut PRStore, error| {
+        let mut op = shared.lock().unwrap();
+        op.commenting = false;
+        op.comment_error = error;
+    };
+    if closed == Some(false) || (closed == Some(true) && text.trim().is_empty()) {
+        pr.set_closed(closed.unwrap(), finish);
+    } else {
+        let sent = text.clone();
+        pr.add_conversation_comment(&text, move |pr, error| {
+            if error.is_none() {
+                if pr.conversation_comment == sent {
+                    pr.conversation_comment.clear();
+                }
+                if closed == Some(true) {
+                    pr.set_closed(true, finish);
+                    return;
+                }
+            }
+            finish(pr, error);
+        });
+    }
+}
+
+fn control(
+    id: &'static str,
+    text: impl Into<SharedString>,
+    kind: ButtonKind,
+    p: Palette,
+) -> Stateful<Div> {
+    button(id, text, kind, p).debug_selector(|| id.into())
+}
+
+fn column() -> Div {
+    div().flex().flex_col().min_w_0().gap_2()
+}
+
+fn heading(text: &'static str) -> Div {
+    div()
+        .text_size(px(15.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(text)
+}
+
+fn muted(text: impl Into<SharedString>, p: Palette) -> Div {
+    div().text_color(p.muted).child(text.into())
+}
+
+fn web_link(
+    id: impl Into<ElementId>,
+    text: impl Into<SharedString>,
+    url: &str,
+    p: Palette,
+) -> AnyElement {
+    let text = text.into();
+    if !url.starts_with("https://") && !url.starts_with("http://") {
+        return div().child(text).into_any_element();
+    }
+    let url = url.to_owned();
+    let id = id.into();
+    div()
+        .id(id.clone())
+        .debug_selector(|| id.to_string())
+        .tab_index(0)
+        .cursor_pointer()
+        .text_color(p.accent)
+        .hover(|style| style.underline())
+        .focus(|style| style.underline())
+        .child(text)
+        .on_click(move |_, _, cx| cx.open_url(&url))
+        .into_any_element()
+}
+
+fn rule(p: Palette) -> Div {
+    div().w_full().h(px(1.)).bg(p.border)
+}
+
+pub(crate) fn render(
+    view: &mut ViewState,
+    state: &mut AppState,
+    window: &mut Window,
+    cx: &mut Context<ReviewBuddyWindow>,
+) -> AnyElement {
+    let Some(pr) = state.current_pr() else {
+        return div().into_any_element();
+    };
+    let p = Palette::for_window(window);
+    let Some(d) = pr.detail.as_ref() else {
+        return muted("No pull request details.", p)
+            .p_3()
+            .into_any_element();
+    };
+    if view.current.as_ref() != Some(&pr.pr_ref) {
+        view.current = Some(pr.pr_ref.clone());
+        view.commits = false;
+        view.checks = false;
+        view.method = None;
+        view.confirmation = None;
+        view.editor = None;
+        view.scroll = ScrollHandle::new();
+    }
+    let op = operations(view, &pr.pr_ref).lock().unwrap().clone();
+    let typography = CodeTypography::from_settings(&pr.services.settings(), window);
+    let state_text = match d.state.as_str() {
+        "OPEN" if d.is_draft => "Draft",
+        "OPEN" => "Open",
+        "MERGED" => "Merged",
+        "CLOSED" => "Closed",
+        _ => "Unknown state",
+    };
+    let head = head_branch(d);
+    let n = d.conversation.as_ref().map_or(0, |c| c.commits.len()) + pr.local_commits.len();
+    let tabs = [
+        ("overview-conversation", "Conversation".to_owned(), false),
+        ("overview-commits", format!("Commits ({n})"), true),
+    ];
+    let mut page = column()
+        .max_w(px(900.))
+        .w_full()
+        .p_4()
+        .gap_4()
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_2()
+                .items_center()
+                .child(div().font_weight(FontWeight::SEMIBOLD).child(state_text))
+                .child(muted(
+                    format!("@{}  ·  {} → {}", d.author, head, d.base_ref_name),
+                    p,
+                ))
+                .child(web_link(
+                    "overview-on-github",
+                    format!("PR #{} on GitHub ↗", pr.pr_ref.number),
+                    &pr.pr_ref.web_url(),
+                    p,
+                )),
+        )
+        .child(
+            div()
+                .flex()
+                .gap_2()
+                .children(tabs.map(|(id, text, commits)| {
+                    control(
+                        id,
+                        text,
+                        if view.commits == commits {
+                            ButtonKind::Selected
+                        } else {
+                            ButtonKind::Normal
+                        },
+                        p,
+                    )
+                    .on_click(cx.listener(move |root, _, _, cx| {
+                        root.overview.commits = commits;
+                        root.overview.scroll.set_offset(point(px(0.), px(0.)));
+                        dismiss(&mut root.overview);
+                        cx.notify();
+                    }))
+                })),
+        );
+    if pr.is_outdated() {
+        page = page.child(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_2()
+                .items_center()
+                .child(
+                    div()
+                        .text_color(p.danger)
+                        .child("This pull request has new commits on GitHub."),
+                )
+                .child(
+                    control("overview-refresh", "Refresh", ButtonKind::Primary, p).on_click(
+                        cx.listener(|root, _, _, cx| {
+                            if let Some(pr) = root.state.current_pr_mut() {
+                                pr.refresh();
+                            }
+                            cx.notify();
+                        }),
+                    ),
+                ),
+        );
+    }
+    if view.commits {
+        page = page.child(commits(pr, d, p));
+    } else {
+        // Keep merge information and checks before the potentially long conversation.
+        page = page.child(
+            column()
+                .id("overview-description")
+                .child(heading("Description"))
+                .child(if d.body.trim().is_empty() {
+                    muted("No description provided.", p).into_any_element()
+                } else {
+                    markdown::render(&d.body, p, &typography, window)
+                }),
+        );
+        page = page
+            .child(rule(p))
+            .child(merge_section(pr, d, view, &op, p, cx))
+            .child(rule(p))
+            .child(timeline(pr, d, p, &typography, window, cx))
+            .child(rule(p))
+            .child(composer(view, pr, d, &op, window, p, cx));
+    }
+    div()
+        .id("overview-scroll")
+        .flex_1()
+        .min_w_0()
+        .min_h_0()
+        .overflow_y_scroll()
+        .track_scroll(&view.scroll)
+        .child(page)
+        .into_any_element()
+}
+
+fn merge_section(
+    pr: &PRStore,
+    d: &PRDetail,
+    view: &ViewState,
+    op: &Operations,
+    p: Palette,
+    cx: &mut Context<ReviewBuddyWindow>,
+) -> Div {
+    let mut section = column().child(heading("Merge and checks"));
+    let Some(status) = d.status.as_ref() else {
+        return section.child(muted(
+            "Merge status is not available. Refresh the pull request to retry.",
+            p,
+        ));
+    };
+    let (message, color) = match (d.state.as_str(), status.merge_state_status.as_str()) {
+        ("MERGED", _) => ("Pull request merged", p.text),
+        ("CLOSED", _) => ("Pull request closed", p.muted),
+        (_, "DIRTY") => ("Resolve branch conflicts before merging", p.danger),
+        _ if status.mergeable == "CONFLICTING" => {
+            ("Resolve branch conflicts before merging", p.danger)
+        }
+        (_, "DRAFT") => ("Draft pull request", p.muted),
+        (_, "CLEAN" | "HAS_HOOKS") => {
+            ("Ready to merge · no conflicts with the base branch", p.text)
+        }
+        (_, "UNSTABLE") => ("Merge is allowed, but some checks are failing", p.danger),
+        (_, "BLOCKED") => ("Merge is blocked by repository requirements", p.danger),
+        (_, "BEHIND") => ("This branch is behind the base branch", p.muted),
+        _ => ("GitHub has not reported mergeability yet", p.muted),
+    };
+    let decision = match status.review_decision.as_deref() {
+        Some("APPROVED") => "Changes approved",
+        Some("CHANGES_REQUESTED") => "Changes requested",
+        Some("REVIEW_REQUIRED") => "Approval required",
+        _ => "No required review reported",
+    };
+    section = section
+        .child(
+            div()
+                .text_color(color)
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(message),
+        )
+        .child(muted(decision, p))
+        .child(checks(status, view.checks, p, cx));
+    if let Some(error) = &op.merge_error {
+        section = section.child(
+            div()
+                .text_color(p.danger)
+                .child(format!("{error} Refresh and try again.")),
+        );
+    }
+    if op.merging {
+        return section.child(muted("Merging on GitHub…", p));
+    }
+    if let Some(expected) = &view.confirmation {
+        let valid =
+            MergeIntent::eligible(pr, expected.method, expected.bypass).as_ref() == Some(expected);
+        let panel = column()
+            .p_3()
+            .bg(p.panel)
+            .rounded_md()
+            .child(heading(if expected.bypass {
+                "Confirm merge without required checks or reviews"
+            } else {
+                "Confirm merge"
+            }))
+            .child(expected.method.title())
+            .child(format!(
+                "Head  {} ({})",
+                expected.head, expected.revision.head_oid
+            ))
+            .child(format!(
+                "Base  {} ({})",
+                expected.base, expected.revision.base_oid
+            ))
+            .when(!valid, |node| {
+                node.child(div().text_color(p.danger).child(
+                    "The merge conditions changed. Cancel and review the current pull request.",
+                ))
+            });
+        let expected = expected.clone();
+        return section.child(
+            panel.child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .when(valid && !op.busy(), |node| {
+                        node.child(
+                            control(
+                                "overview-merge-confirm",
+                                if expected.bypass {
+                                    "Confirm bypass merge"
+                                } else {
+                                    "Confirm merge"
+                                },
+                                ButtonKind::Primary,
+                                p,
+                            )
+                            .on_click(cx.listener(
+                                move |root, _, _, cx| {
+                                    if let Some(pr) =
+                                        root.state.current_pr_mut().filter(|pr| pr.show_overview)
+                                    {
+                                        confirm_merge(&mut root.overview, pr, &expected);
+                                    }
+                                    cx.notify();
+                                },
+                            )),
+                        )
+                    })
+                    .child(
+                        control("overview-merge-cancel", "Cancel", ButtonKind::Normal, p).on_click(
+                            cx.listener(|root, _, _, cx| {
+                                dismiss(&mut root.overview);
+                                cx.notify();
+                            }),
+                        ),
+                    ),
+            ),
+        );
+    }
+    if d.state != "OPEN" || !d.viewer_can_push || d.is_draft || status.merge_state_status == "DRAFT"
+    {
+        return section;
+    }
+    let allowed = methods(status);
+    let Some(method) = view
+        .method
+        .filter(|m| allowed.contains(m))
+        .or(status.default_merge_method.filter(|m| allowed.contains(m)))
+        .or_else(|| allowed.first().copied())
+    else {
+        return section.child(muted("This repository does not allow any merge method.", p));
+    };
+    let add_action =
+        |id, label: &'static str, kind, bypass, cx: &mut Context<ReviewBuddyWindow>| {
+            control(id, label, kind, p).on_click(cx.listener(move |root, _, _, cx| {
+                if let Some(pr) = root.state.current_pr().filter(|pr| pr.show_overview) {
+                    let ops = operations(&mut root.overview, &pr.pr_ref);
+                    let mut op = ops.lock().unwrap();
+                    if !op.busy() && root.overview.current.as_ref() == Some(&pr.pr_ref) {
+                        root.overview.confirmation = MergeIntent::eligible(pr, method, bypass);
+                        if root.overview.confirmation.is_some() {
+                            op.merge_error = None;
+                        }
+                    }
+                }
+                cx.notify();
+            }))
+        };
+    section.child(
+        div()
+            .flex()
+            .flex_wrap()
+            .gap_2()
+            .items_center()
+            .when(allowed.len() > 1, |node| {
+                node.child(muted("Merge method", p))
+                    .children(allowed.iter().map(|m| {
+                        let m = *m;
+                        button(
+                            SharedString::from(format!("overview-merge-method-{}", m.as_str())),
+                            m.title(),
+                            if m == method {
+                                ButtonKind::Selected
+                            } else {
+                                ButtonKind::Normal
+                            },
+                            p,
+                        )
+                        .on_click(cx.listener(move |root, _, _, cx| {
+                            root.overview.method = Some(m);
+                            cx.notify();
+                        }))
+                    }))
+            })
+            .when(
+                !op.busy() && MergeIntent::eligible(pr, method, false).is_some(),
+                |node| {
+                    node.child(add_action(
+                        "overview-merge-start",
+                        method.button_title(),
+                        ButtonKind::Primary,
+                        false,
+                        cx,
+                    ))
+                },
+            )
+            .when(
+                !op.busy() && MergeIntent::eligible(pr, method, true).is_some(),
+                |node| {
+                    node.child(add_action(
+                        "overview-merge-bypass",
+                        "Merge by bypassing rules…",
+                        ButtonKind::Normal,
+                        true,
+                        cx,
+                    ))
+                },
+            ),
+    )
+}
+
+fn check_label(state: CheckState) -> &'static str {
+    match state {
+        CheckState::Failure | CheckState::Error => "Checks failed",
+        CheckState::Pending | CheckState::Expected => "Checks pending",
+        CheckState::Success => "Checks passed",
+        CheckState::None => "No overall check status reported",
+    }
+}
+
+fn checks(
+    status: &PRMergeStatus,
+    visible: bool,
+    p: Palette,
+    cx: &mut Context<ReviewBuddyWindow>,
+) -> Div {
+    let failed = status.checks.iter().filter(|c| c.is_failure()).count();
+    let pending = status.checks.iter().filter(|c| c.is_pending()).count();
+    let reported = status.checks.len();
+    let total = status.checks_total.max(reported);
+    let summary = if total == 0 {
+        check_label(status.check_state).into()
+    } else {
+        format!(
+            "{} · {reported} of {total} listed · {failed} failing, {pending} pending, {} passed or skipped",
+            check_label(status.check_state),
+            reported - failed - pending
+        )
+    };
+    let color = match status.check_state {
+        CheckState::Failure | CheckState::Error => p.danger,
+        CheckState::Success => p.text,
+        _ => p.muted,
+    };
+    let mut section = column().child(div().text_color(color).child(summary));
+    if reported == 0 {
+        return section;
+    }
+    section = section.child(
+        div().child(
+            control(
+                "overview-checks",
+                if visible {
+                    "Hide check details"
+                } else {
+                    "Show check details"
+                },
+                ButtonKind::Normal,
+                p,
+            )
+            .on_click(cx.listener(|root, _, _, cx| {
+                root.overview.checks = !root.overview.checks;
+                cx.notify();
+            })),
+        ),
+    );
+    if visible {
+        let mut sorted = status.checks.iter().collect::<Vec<_>>();
+        sorted.sort_by_key(|check| (!check.is_failure(), !check.is_pending(), &check.name));
+        section = section.child(
+            column()
+                .gap_1()
+                .children(sorted.into_iter().enumerate().map(|(index, check)| {
+                    let state = check.state.to_lowercase().replace('_', " ");
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_color(if check.is_failure() {
+                                    p.danger
+                                } else {
+                                    p.muted
+                                })
+                                .child(state),
+                        )
+                        .child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(check.name.clone()),
+                        )
+                        .when_some(check.app.clone(), |node, app| node.child(muted(app, p)))
+                        .when_some(check.url.as_deref(), |node, url| {
+                            node.child(web_link(
+                                ("overview-check-details", index),
+                                "Details ↗",
+                                url,
+                                p,
+                            ))
+                        })
+                })),
+        );
+    }
+    section
+}
+
+enum Item<'a> {
+    Comment(&'a ConversationComment),
+    Review(&'a ConversationReview),
+    Thread(&'a ReviewThread),
+}
+
+impl Item<'_> {
+    fn order(&self) -> (Date, &str) {
+        match self {
+            Self::Comment(c) => (c.created_at, &c.id),
+            Self::Review(r) => (r.submitted_at, &r.id),
+            Self::Thread(t) => (t.comments[0].created_at, &t.id),
+        }
+    }
+}
+
+fn timeline(
+    pr: &PRStore,
+    d: &PRDetail,
+    p: Palette,
+    font: &CodeTypography,
+    window: &Window,
+    cx: &mut Context<ReviewBuddyWindow>,
+) -> Div {
+    let mut items = vec![];
+    if let Some(c) = &d.conversation {
+        items.extend(c.comments.iter().map(Item::Comment));
+        items.extend(c.reviews.iter().map(Item::Review));
+    }
+    items.extend(
+        pr.threads
+            .values()
+            .filter(|t| !t.comments.is_empty())
+            .map(Item::Thread),
+    );
+    items.sort_by(|a, b| a.order().cmp(&b.order()));
+    let mut section = column().child(heading("Conversation"));
+    if d.conversation.is_none() {
+        section = section.child(muted(
+            "Conversation details are not loaded. Refresh the pull request to retry.",
+            p,
+        ));
+    } else if items.is_empty() {
+        section = section.child(muted("No comments or reviews yet.", p));
+    }
+    section.children(items.into_iter().map(|item| match item {
+        Item::Comment(c) => entry(
+            &c.id,
+            &c.author,
+            "commented",
+            c.created_at,
+            c.url.as_deref(),
+            &c.body,
+            p,
+            font,
+            window,
+        ),
+        Item::Review(r) => entry(
+            &r.id,
+            &r.author,
+            match r.state.as_str() {
+                "APPROVED" => "approved these changes",
+                "CHANGES_REQUESTED" => "requested changes",
+                "DISMISSED" => "left a dismissed review",
+                _ => "reviewed",
+            },
+            r.submitted_at,
+            r.url.as_deref(),
+            &r.body,
+            p,
+            font,
+            window,
+        ),
+        Item::Thread(t) => thread(pr, t, p, font, window, cx).into_any_element(),
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn entry(
+    id: &str,
+    author: &str,
+    verb: &str,
+    date: Date,
+    url: Option<&str>,
+    body: &str,
+    p: Palette,
+    font: &CodeTypography,
+    window: &Window,
+) -> AnyElement {
+    let date = date.format("%Y-%m-%d %H:%M UTC").to_string();
+    column()
+        .id(SharedString::from(format!("overview-event-{id}")))
+        .gap_1()
+        .py_2()
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_2()
+                .items_center()
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(format!("@{author}")),
+                )
+                .child(muted(format!("{verb} · {date}"), p))
+                .when_some(url, |node, url| {
+                    node.child(web_link("overview-event-link", "GitHub ↗", url, p))
+                }),
+        )
+        .when(!body.trim().is_empty(), |node| {
+            node.child(markdown::render(body, p, font, window))
+        })
+        .into_any_element()
+}
+
+fn thread(
+    pr: &PRStore,
+    t: &ReviewThread,
+    p: Palette,
+    font: &CodeTypography,
+    window: &Window,
+    cx: &mut Context<ReviewBuddyWindow>,
+) -> Div {
+    let end = t.anchor_line();
+    let start = t.start_line.unwrap_or(end);
+    let span = if start == end {
+        format!("{end}")
+    } else {
+        format!("{start}–{end}")
+    };
+    let location = if end > 0 {
+        format!("{}:{span}", t.path)
+    } else {
+        t.path.clone()
+    };
+    let id = t.id.clone();
+    let pr_ref = pr.pr_ref.clone();
+    let mut content = column()
+        .gap_1()
+        .border_l_1()
+        .border_color(p.border)
+        .pl_3()
+        .py_2()
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .id(SharedString::from(format!("overview-thread-{id}")))
+                        .debug_selector(|| format!("overview-thread-{id}"))
+                        .tab_index(0)
+                        .cursor_pointer()
+                        .text_color(p.accent)
+                        .hover(|style| style.underline())
+                        .focus(|style| style.underline())
+                        .child(location)
+                        .on_click(cx.listener(move |root, _, _, cx| {
+                            if let Some(pr) =
+                                root.state.current_pr_mut().filter(|pr| pr.pr_ref == pr_ref)
+                            {
+                                jump_to_thread(pr, &id);
+                                dismiss(&mut root.overview);
+                            }
+                            cx.notify();
+                        })),
+                )
+                .when(t.is_resolved, |node| node.child(muted("Resolved", p)))
+                .when(t.is_outdated, |node| node.child(muted("Outdated", p)))
+                .when(t.is_pending(), |node| {
+                    node.child(muted("Pending review", p))
+                }),
+        );
+    for (j, c) in t.comments.iter().enumerate() {
+        content = content.child(entry(
+            &c.id,
+            &c.author,
+            if c.is_pending {
+                "drafted"
+            } else if j == 0 {
+                "commented on code"
+            } else {
+                "replied"
+            },
+            c.created_at,
+            c.url.as_deref(),
+            &c.body,
+            p,
+            font,
+            window,
+        ));
+    }
+    content
+}
+
+fn jump_to_thread(pr: &mut PRStore, id: &str) {
+    let Some(t) = pr.threads.get(id) else { return };
+    let end = t.anchor_line();
+    let has_location = t.line.is_some() && end > 0;
+    let anchor = CodeAnchor::new(t.path.clone(), t.side, t.start_line.unwrap_or(end), end);
+    pr.scroll_to_anchor(&anchor);
+    if let Some(file) = pr
+        .diff
+        .as_ref()
+        .and_then(|diff| diff.file_index(&anchor.path))
+    {
+        if has_location {
+            pr.select(file, anchor.side, anchor.start_line, false, None);
+            if anchor.is_multiline() {
+                pr.select(file, anchor.side, anchor.end_line, true, None);
+            }
+        }
+        if pr
+            .layout
+            .as_ref()
+            .is_some_and(|layout| layout.blocks.iter().any(|b| b.id == id))
+        {
+            pr.scroll_to_block(id);
+        }
+        pr.focused_thread_id = Some(id.to_owned());
+    }
+    pr.wants_focus = true;
+}
+
+fn commits(pr: &PRStore, d: &PRDetail, p: Palette) -> Div {
+    let mut section = column().child(heading("Commits"));
+    if let Some(c) = &d.conversation {
+        let url = pr.pr_ref.web_url();
+        for commit in &c.commits {
+            section = section.child(
+                column()
+                    .gap_1()
+                    .py_2()
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(commit.headline.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(web_link(
+                                SharedString::from(format!("overview-commit-{}", commit.oid)),
+                                commit.oid.chars().take(7).collect::<String>(),
+                                &format!("{url}/commits/{}", commit.oid),
+                                p,
+                            ))
+                            .child(muted(
+                                format!("@{} · {}", commit.author, commit.date.format("%Y-%m-%d")),
+                                p,
+                            ))
+                            .when(commit.checks != CheckState::None, |node| {
+                                node.child(muted(check_label(commit.checks), p))
+                            }),
+                    ),
+            );
+        }
+    }
+    for commit in &pr.local_commits {
+        section = section.child(
+            column()
+                .gap_1()
+                .py_2()
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(commit.subject.clone()),
+                )
+                .child(muted(
+                    format!(
+                        "{} · @{} · Local, not pushed",
+                        commit.short_sha(),
+                        commit.author
+                    ),
+                    p,
+                )),
+        );
+    }
+    if pr.local_commits.is_empty() && d.conversation.as_ref().is_none_or(|c| c.commits.is_empty()) {
+        section = section.child(muted("No commits loaded.", p));
+    }
+    section
+}
+
+fn composer(
+    view: &mut ViewState,
+    pr: &PRStore,
+    d: &PRDetail,
+    op: &Operations,
+    window: &mut Window,
+    p: Palette,
+    cx: &mut Context<ReviewBuddyWindow>,
+) -> Div {
+    let disabled = op.busy() || pr.review_mutation_running();
+    let pr_ref = pr.pr_ref.clone();
+    let (editor, _) = view.editor.get_or_insert_with(|| {
+        let editor = cx.new(|cx| TextEditor::new(pr.conversation_comment.clone(), cx));
+        let events = cx.subscribe_in(&editor, window, move |root, editor, event, _, cx| {
+            if let Some(pr) = root
+                .state
+                .current_pr_mut()
+                .filter(|pr| pr.pr_ref == pr_ref && pr.show_overview)
+            {
+                match event {
+                    TextEditorEvent::Changed => {
+                        pr.conversation_comment = editor.read(cx).value().to_owned()
+                    }
+                    TextEditorEvent::Submit => update_conversation(&mut root.overview, pr, None),
+                }
+                cx.notify();
+            }
+        });
+        (editor, events)
+    });
+    editor.update(cx, |editor, cx| {
+        if editor.value() != pr.conversation_comment {
+            editor.set_value(pr.conversation_comment.clone(), cx);
+        }
+        editor.set_submit_enabled(!disabled, cx);
+        editor.set_read_only(disabled, cx);
+    });
+    let closed = d.state == "OPEN";
+    let has_text = !pr.conversation_comment.trim().is_empty();
+    let mut actions = div().flex().flex_wrap().gap_2().items_center();
+    if !disabled && has_text {
+        actions = actions.child(
+            control("overview-comment", "Post comment", ButtonKind::Primary, p).on_click(
+                cx.listener(|root, _, _, cx| {
+                    if let Some(pr) = root.state.current_pr_mut() {
+                        update_conversation(&mut root.overview, pr, None);
+                    }
+                    cx.notify();
+                }),
+            ),
+        );
+    }
+    if !disabled && can_set_closed(d, closed) {
+        let label = if !closed {
+            "Reopen pull request"
+        } else if has_text {
+            "Close with comment"
+        } else {
+            "Close pull request"
+        };
+        actions = actions.child(
+            control("overview-set-closed", label, ButtonKind::Normal, p).on_click(cx.listener(
+                move |root, _, _, cx| {
+                    if let Some(pr) = root.state.current_pr_mut() {
+                        update_conversation(&mut root.overview, pr, Some(closed));
+                    }
+                    cx.notify();
+                },
+            )),
+        );
+    }
+    column()
+        .child(heading("Add a comment"))
+        .child(muted(
+            "Posts to GitHub immediately, outside your review. Markdown is supported.",
+            p,
+        ))
+        .child(
+            div()
+                .id("overview-comment-editor")
+                .debug_selector(|| "overview-comment-editor".into())
+                .child(editor.clone()),
+        )
+        .when(op.commenting, |node| {
+            node.child(muted("Updating the conversation on GitHub…", p))
+        })
+        .when_some(op.comment_error.clone(), |node, error| {
+            node.child(div().text_color(p.danger).child(error))
+        })
+        .child(actions)
+}
