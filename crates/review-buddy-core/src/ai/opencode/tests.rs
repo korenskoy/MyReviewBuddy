@@ -1,5 +1,8 @@
 use super::*;
 use crate::ai::Provider;
+use crate::claude::prompts::{PRE_REVIEW_SCHEMA, SUMMARY_SCHEMA};
+use crate::models::{AIFinding, AISummary};
+use serde::Deserialize;
 use std::fs;
 
 struct Scratch(PathBuf);
@@ -32,6 +35,10 @@ fn request(action: Action, cwd: &Path) -> RunRequest {
 
 const SCHEMA: &str = r#"{"type":"object","properties":{"answer":{"type":"string"}},"required":["answer"]}"#;
 const PATCH: &str = "diff --git a/example.txt b/example.txt\n--- a/example.txt\n+++ b/example.txt\n@@ -1 +1 @@\n-before\n+after\n";
+const ADD: &str = "diff --git a/new.txt b/new.txt\nnew file mode 100644\n--- /dev/null\n+++ b/new.txt\n@@ -0,0 +1 @@\n+created\n";
+const DELETE: &str = "diff --git a/obsolete.txt b/obsolete.txt\ndeleted file mode 100644\n--- a/obsolete.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-remove me\n";
+const SUMMARY: &str = r#"{"summary":"Synthetic summary","readingOrder":[],"risks":[{"path":null,"description":"General risk"}]}"#;
+const PRE_REVIEW: &str = r#"{"findings":[{"path":"example.txt","side":"RIGHT","startLine":1,"endLine":1,"severity":"low","title":"Synthetic finding","body":"Synthetic body","suggestion":null}]}"#;
 
 #[test]
 fn v2_catalog_and_message_are_not_structured_payloads() {
@@ -45,15 +52,14 @@ fn v2_catalog_and_message_are_not_structured_payloads() {
             "content":[{"type":"reasoning","text":"not part of the output"},{"type":"text","text":"{\"answer\":"},{"type":"text","text":"\"ok\"}"}]},
         {"type":"user","id":"prompt"}
     ]});
-    let (_, reply) = completed_turn(&response, "prompt", "ses_test").unwrap().unwrap();
+    let (_, reply) = completed_turn(turn_messages(&response, "prompt").unwrap(), "ses_test").unwrap().unwrap();
     assert_eq!(reply.effective_effort.as_deref(), Some("custom"));
     assert_eq!(reply.effective_model.as_deref(), Some("gateway/local/alias"));
     assert_eq!(reply.text.unwrap(), r#"{"answer":"ok"}"#);
     assert_eq!(reply.session_id.as_deref(), Some("ses_test"));
     assert!(reply.structured_output.is_none());
-    assert!(completed_turn(&response, "other", "ses_test").unwrap().is_none());
-    assert!(completed_turn(&json!({"data":[{"type":"idle","outcome":"failed"},{"type":"user","id":"prompt"}]}),
-        "prompt", "ses_test").is_err());
+    assert!(completed_turn(turn_messages(&response, "other").unwrap(), "ses_test").unwrap().is_none());
+    assert!(completed_turn(&[json!({"type":"idle","outcome":"failed"})], "ses_test").is_err());
     let schema = parse_schema(SCHEMA).unwrap();
     assert!(matches_schema(&json!({"answer":"ok"}), &schema));
     assert!(!matches_schema(&json!({"answer":5}), &schema));
@@ -63,12 +69,86 @@ fn v2_catalog_and_message_are_not_structured_payloads() {
     assert_eq!(basic_auth("test"), "Basic b3BlbmNvZGU6dGVzdA==");
 }
 
+#[test]
+fn only_streams_new_text_from_this_prompt() {
+    let mut shown = PendingText::default();
+    let snapshot = |message_id: &str, text: &str| json!({"data":[
+        {"type":"assistant","id": message_id,"content":[{"type":"reasoning","text":"hidden"},{"type":"text","text":text}]},
+        {"type":"user","id":"new"},
+        {"type":"assistant","id":"old","content":[{"type":"text","text":"Old answer"}]},
+    ]});
+    let first = snapshot("answer", "Café");
+    let second = snapshot("answer", "Café noir");
+    let next = |shown: &mut PendingText, messages| shown.next(turn_messages(messages, "new").unwrap()).unwrap();
+    assert_eq!(next(&mut shown, &first), Some(Event::TextDelta { message_id: Some("answer".into()), text: "Café".into() }));
+    assert_eq!(next(&mut shown, &first), None);
+    assert_eq!(next(&mut shown, &second), Some(Event::TextDelta { message_id: Some("answer".into()), text: " noir".into() }));
+    assert_eq!(next(&mut shown, &snapshot("retried", "New answer")), None);
+}
+
+#[test]
+fn validates_nullable_types() {
+    let types = parse_schema(r#"{"type":["string","null"]}"#).unwrap();
+    assert!(matches_schema(&Value::Null, &types));
+    assert!(matches_schema(&json!("path"), &types));
+    assert!(!matches_schema(&json!(42), &types));
+    assert!(parse_schema(r#"{"type":["string","not-a-type"]}"#).is_err());
+}
+
 fn init_git(dir: &Path) {
     assert!(Command::new(ToolLocator::find("git").unwrap()).args(["init", "-q"])
         .current_dir(dir).status().unwrap().success());
     fs::write(dir.join("example.txt"), "before\n").unwrap();
-    assert!(Command::new(ToolLocator::find("git").unwrap()).args(["add", "--", "example.txt"])
+    fs::write(dir.join("obsolete.txt"), "remove me\n").unwrap();
+    assert!(Command::new(ToolLocator::find("git").unwrap()).args(["add", "--", "example.txt", "obsolete.txt"])
         .current_dir(dir).status().unwrap().success());
+    assert!(Command::new(ToolLocator::find("git").unwrap())
+        .args(["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "core.hooksPath=/dev/null",
+            "commit", "--no-gpg-sign", "-qm", "Fixture"])
+        .current_dir(dir).status().unwrap().success());
+}
+
+#[test]
+fn fix_can_add_and_delete_text_without_clobbering_changes() {
+    let dir = Scratch::new();
+    init_git(&dir.0);
+    let cancel = Cancellation::default();
+    let apply = |patch: &str| apply_fix(&dir.0, patch, &cancel);
+    let new = dir.0.join("new.txt");
+    let obsolete = dir.0.join("obsolete.txt");
+    fs::write(&new, "untracked\n").unwrap();
+    assert!(apply(ADD).is_err());
+    assert_eq!(fs::read_to_string(&new).unwrap(), "untracked\n");
+    fs::remove_file(&new).unwrap();
+    fs::create_dir(&new).unwrap();
+    assert!(apply(ADD).is_err());
+    fs::remove_dir(&new).unwrap();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(dir.0.join("dangling"), &new).unwrap();
+        assert!(apply(ADD).is_err());
+        assert!(apply(&ADD.replace("new.txt", "new.txt/child")).is_err());
+        fs::remove_file(&new).unwrap();
+    }
+    assert!(apply(&ADD.replace("100644", "100755")).is_err());
+    assert!(apply(&ADD.replace("new.txt", ".git/new.txt")).is_err());
+    fs::write(&obsolete, "uncommitted\nremove me\n").unwrap();
+    assert!(apply(DELETE).is_err());
+    assert_eq!(fs::read_to_string(&obsolete).unwrap(), "uncommitted\nremove me\n");
+    fs::write(&obsolete, "remove me\n").unwrap();
+    let git = ToolLocator::find("git").unwrap();
+    assert!(Command::new(&git).args(["rm", "-q", "--", "obsolete.txt"]).current_dir(&dir.0).status().unwrap().success());
+    fs::write(&obsolete, "remove me\n").unwrap();
+    assert!(apply(DELETE).is_err());
+    assert!(Command::new(&git).args(["reset", "-q", "HEAD", "--", "obsolete.txt"]).current_dir(&dir.0).status().unwrap().success());
+    let patch = format!("{ADD}{DELETE}");
+    let cancelled = Cancellation::default();
+    cancelled.cancel();
+    assert_eq!(apply_fix(&dir.0, &patch, &cancelled), Err(ProviderError::Cancelled));
+    assert!(!new.exists() && obsolete.exists());
+    apply(&patch).unwrap();
+    assert_eq!(fs::read_to_string(&new).unwrap(), "created\n");
+    assert!(!obsolete.exists());
 }
 
 #[test]
@@ -145,7 +225,13 @@ fn real_child_contract_with_synthetic_model() {
             return;
         }
         stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n").unwrap();
+        let mut chunk = |delta: Value, reason: Value| {
+            let chunk = json!({"id":"fixture","object":"chat.completion.chunk","created":0,"model":"test",
+                "choices":[{"index":0,"delta":delta,"finish_reason":reason}]});
+            write!(stream, "data: {chunk}\n\n").unwrap();
+        };
         if prompt.contains("synthetic slow") {
+            chunk(json!({"role":"assistant","content":"Only the partial."}), Value::Null);
             for _ in 0..250 {
                 if stream.write_all(b": waiting\n\n").is_err() {
                     stopped.send(()).unwrap();
@@ -155,18 +241,25 @@ fn real_child_contract_with_synthetic_model() {
             }
             return;
         }
-        let answer = if prompt.contains("synthetic invalid") {
+        let patch;
+        let answer = if prompt.contains("synthetic streaming question") {
+            chunk(json!({"role":"assistant","content":"Café"}), Value::Null);
+            thread::sleep(Duration::from_millis(750));
+            " noir."
+        } else if prompt.contains("synthetic invalid") {
             r#"{"answer":42}"#
         } else if prompt.contains("synthetic fix") {
-            PATCH
+            patch = format!("{PATCH}{ADD}{DELETE}");
+            &patch
+        } else if prompt.contains("synthetic summary") {
+            SUMMARY
+        } else if prompt.contains("synthetic pre-review") {
+            PRE_REVIEW
         } else {
             r#"{"answer":"ok"}"#
         };
-        for (delta, reason) in [(json!({"role":"assistant","content":answer}), Value::Null), (json!({}), json!("stop"))] {
-            let chunk = json!({"id":"fixture","object":"chat.completion.chunk","created":0,"model":"test",
-                "choices":[{"index":0,"delta":delta,"finish_reason":reason}]});
-            write!(stream, "data: {chunk}\n\n").unwrap();
-        }
+        chunk(json!({"role":"assistant","content":answer}), Value::Null);
+        chunk(json!({}), json!("stop"));
         stream.write_all(b"data: [DONE]\n\n").unwrap();
     }
 
@@ -218,18 +311,39 @@ fn real_child_contract_with_synthetic_model() {
         Effort::Levels(vec!["custom".into(), "other".into()]));
 
     let cancel = Cancellation::default();
-    for action in [Action::Summary, Action::PreReview, Action::DraftComment] {
+    let capture = |r: &RunRequest, prompt: &str| {
+        let events = std::cell::RefCell::new(Vec::new());
+        let mut session_id = r.resume_session_id.clone();
+        let mut fork = r.fork_session;
+        let result = adapter.execute(r, prompt, &cancel, &mut session_id, &mut fork,
+            |event| events.borrow_mut().push(event)).unwrap();
+        (result, events.into_inner())
+    };
+    for (action, schema, prompt) in [
+        (Action::Summary, Some(SUMMARY_SCHEMA), "synthetic summary"),
+        (Action::PreReview, Some(PRE_REVIEW_SCHEMA), "synthetic pre-review"),
+        (Action::DraftComment, None, "synthetic comment"),
+    ] {
         let mut r = request(action, &work.0);
-        if action != Action::DraftComment {
-            r.json_schema = Some(SCHEMA.into());
+        if let Some(schema) = schema {
+            r.json_schema = Some(schema.into());
             r.profile.effort = Some("custom".into());
         }
-        let response = adapter.run(r, "@example.txt is literal synthetic text", &cancel).unwrap();
+        let (response, events) = capture(&r, &format!("{prompt} @example.txt is literal"));
         assert_eq!(response.effective_model.as_deref(), Some("synthetic/test"));
         let response_body = seen(if action == Action::DraftComment { None } else { Some(0.25) });
-        if action != Action::DraftComment {
-            assert_eq!(response.structured_output.unwrap(), json!({"answer":"ok"}));
+        if schema.is_some() {
             assert_eq!(response.effective_effort.as_deref(), Some("custom"));
+            assert!(matches!(events.as_slice(), [Event::Initialized { .. }]));
+        }
+        match action {
+            Action::Summary => assert_eq!(response.decode_output::<AISummary>().unwrap().risks[0].path, None),
+            Action::PreReview => {
+                #[derive(Deserialize)]
+                struct Findings { findings: Vec<AIFinding> }
+                assert_eq!(response.decode_output::<Findings>().unwrap().findings[0].suggestion, None);
+            }
+            _ => {}
         }
         let messages = response_body["messages"].to_string();
         assert!(!messages.contains("before\\n"));
@@ -246,21 +360,45 @@ fn real_child_contract_with_synthetic_model() {
             break result.session_id.unwrap();
         }
     };
-    session.send("first synthetic question").unwrap();
-    let id = next();
+    session.send("synthetic streaming question").unwrap();
+    let mut final_text = Vec::new();
+    let mut partial = Vec::new();
+    let id = loop {
+        match events.recv_timeout(READY).unwrap() {
+            SessionOutput::Event(Event::TextDelta { text, .. }) => {
+                assert!(final_text.is_empty());
+                partial.push(text);
+            }
+            SessionOutput::Event(Event::Assistant { blocks, .. }) => final_text.push(blocks),
+            SessionOutput::Event(Event::Result(result)) => {
+                assert!(!result.is_error);
+                break result.session_id.unwrap();
+            }
+            _ => {}
+        }
+    };
+    assert_eq!(partial.first().map(String::as_str), Some("Café"));
+    assert!("Café noir.".starts_with(&partial.concat()));
+    assert_eq!(final_text, vec![vec![ContentBlock::Text("Café noir.".into())]]);
     seen(Some(0.75));
     session.send("second synthetic question").unwrap();
     assert_eq!(next(), id);
-    assert!(seen(Some(0.75))["messages"].to_string().contains("first synthetic question"));
+    assert!(seen(Some(0.75))["messages"].to_string().contains("synthetic streaming question"));
     session.terminate();
 
     let mut fix = request(Action::Fix, &work.0);
     fix.resume_session_id = Some(id.clone());
     fix.fork_session = true;
-    let result = adapter.run(fix, "synthetic fix", &cancel).unwrap();
+    let (result, fix_events) = capture(&fix, "synthetic fix");
+    let [Event::Initialized { .. }, Event::Assistant { blocks, .. }] = fix_events.as_slice() else {
+        panic!("Fix emitted unexpected chat events: {fix_events:?}");
+    };
+    assert_eq!(blocks, &[ContentBlock::Text("Applied the proposed patch to the checkout.".into())]);
     assert_ne!(result.session_id.as_deref(), Some(id.as_str()));
     assert!(seen(None)["messages"].to_string().contains("second synthetic question"));
     assert_eq!(fs::read_to_string(work.0.join("example.txt")).unwrap(), "after\n");
+    assert_eq!(fs::read_to_string(work.0.join("new.txt")).unwrap(), "created\n");
+    assert!(!work.0.join("obsolete.txt").exists());
     let mut invalid = request(Action::Summary, &work.0);
     invalid.json_schema = Some(SCHEMA.into());
     assert_eq!(adapter.run(invalid, "synthetic invalid", &cancel), Err(ProviderError::BadOutput));
@@ -273,11 +411,23 @@ fn real_child_contract_with_synthetic_model() {
     let session = adapter.session(request(Action::Discuss, &work.0), Box::new(move |evt| sink.send(evt).unwrap())).unwrap();
     session.send("synthetic slow").unwrap();
     seen(None);
+    loop {
+        match events.recv_timeout(Duration::from_secs(3)).unwrap() {
+            SessionOutput::Event(Event::TextDelta { text, .. }) => {
+                assert_eq!(text, "Only the partial.");
+                break;
+            }
+            SessionOutput::Event(Event::Result(result)) => panic!("No partial text before {result:?}"),
+            _ => {}
+        }
+    }
     let start = Instant::now();
     session.interrupt();
     let result = loop {
-        if let SessionOutput::Event(Event::Result(result)) = events.recv_timeout(Duration::from_secs(3)).unwrap() {
-            break result;
+        match events.recv_timeout(Duration::from_secs(3)).unwrap() {
+            SessionOutput::Event(Event::Result(result)) => break result,
+            SessionOutput::Event(Event::Assistant { .. }) => panic!("Cancelled assistant sent a final reply"),
+            _ => {}
         }
     };
     assert!(result.is_error);

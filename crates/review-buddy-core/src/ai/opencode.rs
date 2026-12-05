@@ -57,7 +57,8 @@ impl Adapter {
         emit(Event::Initialized { session_id: id.clone(), model: None });
 
         let text = format_prompt(request, prompt, schema.as_ref());
-        let response = server.turn(&id, &model, &text, cancel);
+        let show_partial = request.action == Action::Discuss && schema.is_none();
+        let response = server.turn(&id, &model, &text, cancel, show_partial.then_some(&emit));
         drop(server);
         check_cancel(cancel)?;
         let (message_id, mut result) = response?;
@@ -73,8 +74,10 @@ impl Adapter {
             }
             result.structured_output = Some(output);
         }
-        if let Some(text) = &result.text {
-            emit(Event::Assistant { message_id, blocks: vec![ContentBlock::Text(text.clone())] });
+        if result.structured_output.is_none() {
+            if let Some(text) = &result.text {
+                emit(Event::Assistant { message_id, blocks: vec![ContentBlock::Text(text.clone())] });
+            }
         }
         Ok(result)
     }
@@ -415,6 +418,7 @@ impl Server {
 
     fn turn(
         &self, id: &str, model: &Value, text: &str, cancel: &Cancellation,
+        emit: Option<&dyn Fn(Event)>,
     ) -> Result<(String, RunResult), ProviderError> {
         check_cancel(cancel)?;
         let route = format!("/api/session/{id}");
@@ -425,13 +429,21 @@ impl Server {
                 .map_err(|e| e.provider("prompt"))?;
             let message = prompt["data"]["id"].as_str().ok_or(ProviderError::BadOutput)?;
             let start = Instant::now();
+            let mut shown = PendingText::default();
             loop {
                 check_cancel(cancel)?;
                 let messages = self.call(&format!("{route}/message?limit=32"), None).map_err(|e| e.provider("reply"))?;
-                if let Some(result) = completed_turn(&messages, message, id)? {
+                check_cancel(cancel)?;
+                let turn = turn_messages(&messages, message)?;
+                if let Some(result) = completed_turn(turn, id)? {
                     // Idle is persisted before the server releases its execution slot.
                     self.wait(id)?;
                     return Ok(result);
+                }
+                if let Some(emit) = emit {
+                    if let Some(event) = shown.next(turn)? {
+                        emit(event);
+                    }
                 }
                 if start.elapsed() >= TURN_LIMIT {
                     return Err(failed("the turn timed out"));
@@ -497,12 +509,54 @@ impl CatalogModel {
     }
 }
 
-fn completed_turn(messages: &Value, prompt: &str, session_id: &str) -> Result<Option<(String, RunResult)>, ProviderError> {
+fn turn_messages<'a>(messages: &'a Value, prompt: &str) -> Result<&'a [Value], ProviderError> {
     let messages = messages["data"].as_array().ok_or(ProviderError::BadOutput)?;
-    let Some(prompt_index) = messages.iter().position(|m| m["id"].as_str() == Some(prompt)) else {
-        return Ok(None);
-    };
-    let turn = &messages[..prompt_index];
+    // The list is newest first. Only inspect messages after our own prompt.
+    Ok(messages.iter().position(|m| m["id"].as_str() == Some(prompt))
+        .map_or(&[], |index| &messages[..index]))
+}
+
+fn assistant_text(msg: &Value) -> Result<String, ProviderError> {
+    let mut text = String::new();
+    for part in msg["content"].as_array().ok_or(ProviderError::BadOutput)? {
+        match part["type"].as_str() {
+            Some("text") => text.push_str(part["text"].as_str().ok_or(ProviderError::BadOutput)?),
+            Some("reasoning") => {}
+            _ => return Err(failed("the reply did not respect the no-tools contract")),
+        }
+    }
+    Ok(text)
+}
+
+#[derive(Default)]
+struct PendingText {
+    shown: Option<(String, String)>,
+}
+
+impl PendingText {
+    fn next(&mut self, turn: &[Value]) -> Result<Option<Event>, ProviderError> {
+        let Some(msg) = turn.iter().find(|m| m["type"] == "assistant") else {
+            return Ok(None);
+        };
+        let id = msg["id"].as_str().ok_or(ProviderError::BadOutput)?;
+        let text = assistant_text(msg)?;
+        let delta = match &self.shown {
+            None => text.as_str(),
+            Some((shown_id, shown)) if shown_id == id => text.strip_prefix(shown).unwrap_or_default(),
+            // A retry can replace a message. The authoritative final reply replaces
+            // the text in the UI, which cannot retract individual deltas.
+            _ => return Ok(None),
+        };
+        if delta.is_empty() {
+            return Ok(None);
+        }
+        let event = Event::TextDelta { message_id: Some(id.into()), text: delta.into() };
+        self.shown = Some((id.into(), text));
+        Ok(Some(event))
+    }
+}
+
+fn completed_turn(turn: &[Value], session_id: &str) -> Result<Option<(String, RunResult)>, ProviderError> {
     let Some(idle) = turn.iter().find(|m| m["type"] == "idle") else {
         return Ok(None);
     };
@@ -516,14 +570,7 @@ fn completed_turn(messages: &Value, prompt: &str, session_id: &str) -> Result<Op
     if msg["finish"] != "stop" {
         return Err(failed("the model did not finish its reply"));
     }
-    let mut text = String::new();
-    for part in msg["content"].as_array().ok_or(ProviderError::BadOutput)? {
-        match part["type"].as_str() {
-            Some("text") => text.push_str(part["text"].as_str().ok_or(ProviderError::BadOutput)?),
-            Some("reasoning") => {}
-            _ => return Err(failed("the reply did not respect the no-tools contract")),
-        }
-    }
+    let text = assistant_text(msg)?;
     if text.trim().is_empty() {
         return Err(ProviderError::BadOutput);
     }
@@ -547,7 +594,7 @@ fn format_prompt(request: &RunRequest, prompt: &str, schema: Option<&Value>) -> 
         request.system_prompt.as_deref().unwrap_or("")
     );
     if request.action == Action::Fix {
-        text.push_str("\n\nReturn only a Git unified text patch against the supplied checkout context. Use full diff --git headers and modify only existing regular files. Do not commit or change file modes. Use no tools.");
+        text.push_str("\n\nReturn only a Git unified text patch against the supplied checkout context. Use full diff --git headers. Edit or delete existing tracked text files, or add regular non-executable text files. Do not commit, rename, or change file modes. Use no tools.");
     } else if let Some(schema) = schema {
         text.push_str(&format!("\n\nReturn only JSON matching this schema. Do not use Markdown.\n{schema}"));
     }
@@ -556,9 +603,14 @@ fn format_prompt(request: &RunRequest, prompt: &str, schema: Option<&Value>) -> 
 
 fn parse_schema(raw: &str) -> Result<Value, ProviderError> {
     let schema: Value = serde_json::from_str(raw).map_err(|_| failed("invalid output schema"))?;
+    fn known_type(value: &Value) -> bool {
+        matches!(value.as_str(), Some("object" | "array" | "string" | "integer" | "number" | "boolean" | "null"))
+    }
     fn supported(schema: &Value) -> bool {
         schema.as_object().is_some_and(|fields| fields.iter().all(|(key, value)| match key.as_str() {
-            "type" => matches!(value.as_str(), Some("object" | "array" | "string" | "integer" | "number" | "boolean" | "null")),
+            "type" => known_type(value) || value.as_array().is_some_and(|types|
+                !types.is_empty()
+                    && types.iter().enumerate().all(|(i, kind)| known_type(kind) && !types[..i].contains(kind))),
             "properties" => value.as_object().is_some_and(|v| v.values().all(supported)),
             "items" => supported(value),
             "required" => value.as_array().is_some_and(|v| v.iter().all(Value::is_string)),
@@ -575,7 +627,7 @@ fn parse_schema(raw: &str) -> Result<Value, ProviderError> {
 }
 
 fn matches_schema(value: &Value, schema: &Value) -> bool {
-    let type_ok = match schema["type"].as_str() {
+    let accepts = |kind: &Value| match kind.as_str() {
         Some("object") => value.is_object(),
         Some("array") => value.is_array(),
         Some("string") => value.is_string(),
@@ -583,8 +635,11 @@ fn matches_schema(value: &Value, schema: &Value) -> bool {
         Some("number") => value.is_number(),
         Some("boolean") => value.is_boolean(),
         Some("null") => value.is_null(),
-        _ => true,
+        _ => false,
     };
+    let type_ok = schema.get("type").is_none_or(|kind| {
+        kind.as_array().map_or_else(|| accepts(kind), |types| types.iter().any(accepts))
+    });
     type_ok
         && schema["enum"].as_array().is_none_or(|options| options.contains(value))
         && value.as_array().is_none_or(|array| schema.get("items").is_none_or(|item| array.iter().all(|v| matches_schema(v, item))))
@@ -616,42 +671,74 @@ fn apply_fix(cwd: &Path, text: &str, cancel: &Cancellation) -> Result<(), Provid
     }
     // Keep an ending newline, which Git needs even if the answer wrapped the patch.
     let patch = format!("{}\n", unfence(text, "diff").trim_end_matches('\n'));
-    if !patch.starts_with("diff --git ")
-        || patch.lines().any(|line| ["old mode ", "new mode ", "new file mode ", "deleted file mode ",
-            "rename from ", "copy from ", "GIT binary patch", "Binary files "].iter().any(|bad| line.starts_with(bad)))
+    if !patch.starts_with("diff --git ") || patch.contains('\0')
+        || patch.lines().any(|line| {
+            ["old mode ", "new mode ", "rename from ", "rename to ", "copy from ", "copy to ",
+                "GIT binary patch", "Binary files "].iter().any(|bad| line.starts_with(bad))
+                || line.strip_prefix("new file mode ").is_some_and(|mode| mode != "100644")
+                || line.strip_prefix("deleted file mode ").is_some_and(|mode| !matches!(mode, "100644" | "100755"))
+                || line.strip_prefix("index ").and_then(|index| index.split_once(' '))
+                    .is_some_and(|(_, mode)| !matches!(mode, "100644" | "100755"))
+        })
     {
-        return Err(failed("Fix requires a Git text patch that only edits existing files"));
+        return Err(failed("Fix requires a Git text patch without renames, copies, or mode changes"));
     }
     let stats = run(&["apply", "--numstat", "-z", "-"], Some(patch.as_bytes()))?;
     if stats.status != 0 || stats.stdout.is_empty() {
         return Err(failed("the proposed patch is not a valid Git text patch"));
     }
     let entries = stats.stdout.strip_suffix(&[0]).ok_or(ProviderError::BadOutput)?;
-    let mut tracked = vec!["--literal-pathspecs", "ls-files", "--error-unmatch", "--"];
+    let mut staged = vec!["--literal-pathspecs", "diff", "--cached", "--quiet", "--no-ext-diff", "--no-textconv", "--"];
     for entry in entries.split(|b| *b == 0) {
         let path = std::str::from_utf8(entry).ok().and_then(|s| s.splitn(3, '\t').nth(2)).ok_or(ProviderError::BadOutput)?;
-        let relative = Path::new(path);
-        if relative.components().any(|part| !matches!(part, std::path::Component::Normal(_))) {
-            return Err(failed("the proposed patch has a path outside the checkout"));
-        }
-        let full = root.join(relative);
-        let canonical = full.canonicalize().map_err(|_| failed("the proposed patch must target existing files"))?;
-        if canonical != full || !canonical.starts_with(&root) || !canonical.is_file() {
-            return Err(failed("the proposed patch must target regular files inside the checkout"));
-        }
-        tracked.push(path);
+        check_patch_path(&root, Path::new(path))?;
+        staged.push(path);
     }
-    if run(&tracked, None)?.status != 0 {
-        return Err(failed("the proposed patch must only edit tracked files"));
+    if run(&staged, None)?.status != 0 {
+        return Err(failed("the proposed patch would touch staged changes"));
     }
-    let check = run(&["apply", "--no-unsafe-paths", "--no-ignore-whitespace", "--whitespace=nowarn", "--check", "-"], Some(patch.as_bytes()))?;
+    // Validate against both the index and worktree, so an add cannot overwrite
+    // an untracked file and an edit or delete cannot discard local changes.
+    let check = run(&["apply", "--no-unsafe-paths", "--no-ignore-whitespace", "--whitespace=nowarn", "--index", "--check", "-"], Some(patch.as_bytes()))?;
     if check.status != 0 {
-        return Err(failed("the proposed patch does not apply to the current checkout"));
+        return Err(failed("the proposed patch does not apply cleanly to the index and checkout"));
     }
     check_cancel(cancel)?;
     let applied = run(&["apply", "--no-unsafe-paths", "--no-ignore-whitespace", "--whitespace=nowarn", "-"], Some(patch.as_bytes()))?;
     if applied.status != 0 {
         return Err(failed("Git could not apply the proposed patch"));
+    }
+    Ok(())
+}
+
+fn check_patch_path(root: &Path, path: &Path) -> Result<(), ProviderError> {
+    let mut components = path.components().peekable();
+    if components.peek().is_none() {
+        return Err(ProviderError::BadOutput);
+    }
+    let mut full = root.to_path_buf();
+    while let Some(part) = components.next() {
+        let std::path::Component::Normal(name) = part else {
+            return Err(failed("the proposed patch has a path outside the checkout"));
+        };
+        if name.to_string_lossy().eq_ignore_ascii_case(".git") {
+            return Err(failed("the proposed patch targets Git metadata"));
+        }
+        full.push(name);
+        match std::fs::symlink_metadata(&full) {
+            Ok(meta) if components.peek().is_some() && meta.is_dir() => {}
+            Ok(meta) if components.peek().is_none() && meta.is_file() => {
+                #[cfg(unix)]
+                if std::os::unix::fs::MetadataExt::nlink(&meta) > 1 {
+                    return Err(failed("the proposed patch would touch a hard link"));
+                }
+                if std::fs::read_to_string(&full).map_or(true, |s| s.contains('\0')) {
+                    return Err(failed("the proposed patch must target text files"));
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return Err(failed("the proposed patch targets a link or conflicts with a file or directory")),
+        }
     }
     Ok(())
 }
