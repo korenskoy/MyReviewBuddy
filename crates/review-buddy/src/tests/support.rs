@@ -535,7 +535,7 @@ pub struct Harness {
     pub one_shot: Arc<FakeOneShot>,
     pub sessions: Arc<Sessions>,
     pub app: AppState,
-    rx: Receiver<Job>,
+    pub(crate) rx: Receiver<Job>,
 }
 
 impl Harness {
@@ -544,6 +544,10 @@ impl Harness {
     }
 
     pub fn with(o: Opts) -> Self {
+        Self::with_adapters(o, |_| {})
+    }
+
+    pub fn with_adapters(o: Opts, configure: impl FnOnce(&mut Services)) -> Self {
         let demo = Arc::new(DemoGitHub::synthetic(TEST_SHAPE, o.threads_every));
         let flaky = o.flaky.then(|| {
             let f = FlakyGitHub::new(demo.clone());
@@ -576,6 +580,7 @@ impl Harness {
         services.adapters.insert(Provider::Codex, Arc::new(FakeAdapter {
             sessions: sessions.clone(), one_shot: one_shot.clone(),
         }));
+        configure(&mut services);
         let services = Arc::new(services);
         let (spawner, rx) = Spawner::inline();
         let mut app = AppState::new(services.clone(), spawner.clone());

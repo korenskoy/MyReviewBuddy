@@ -24,6 +24,9 @@ use review_buddy_core::support::synthetic::Shape as DiffShape;
 use super::script::ScriptRunner;
 use super::ReviewBuddyApp;
 
+#[path = "ai_integration_tests.rs"]
+mod ai_integration;
+
 const SCREEN: Vec2 = Vec2::new(1600.0, 1000.0);
 const DT: f64 = 1.0 / 60.0;
 
@@ -224,6 +227,10 @@ impl Harness {
     }
 
     fn frame(&mut self, events: Vec<Event>) -> Snap {
+        Snap::from_output(&self.frame_output(events))
+    }
+
+    fn frame_output(&mut self, events: Vec<Event>) -> egui::FullOutput {
         self.time += DT;
         let mut input = RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.screen)),
@@ -240,8 +247,7 @@ impl Harness {
             }
         }
         let app = &mut self.app;
-        let out = self.ctx.run_ui(input, |ui| app.draw(ui));
-        Snap::from_output(&out)
+        self.ctx.run_ui(input, |ui| app.draw(ui))
     }
 
     /// Runs frames until two in a row are identical; panics if layout never settles.
@@ -484,6 +490,7 @@ fn scenarios() -> Vec<(&'static str, Vec<Step>)> {
         ("merge-confirm", vec![Cmd("overview"), Cmd("admin"), Click(BYPASS), Click("Squash and merge")]),
         ("commits", vec![Cmd("overview"), Click("Commits (3)")]),
         ("settings", vec![Cmd("settings")]),
+        ("settings-ai", vec![Cmd("settings"), Click("AI")]),
         ("settings-repos", vec![Cmd("settings"), Click("Repositories")]),
         ("settings-review", vec![Cmd("settings"), Click("Review")]),
         ("palette", vec![Cmd("palette")]),

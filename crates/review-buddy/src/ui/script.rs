@@ -210,6 +210,9 @@ impl ReviewBuddyApp {
             }
             "settings" => {
                 self.state.ui.show_settings = parts.get(1).map(|s| s != "off").unwrap_or(true);
+                if parts.get(1).is_some_and(|s| s == "ai") {
+                    self.view.settings.select_ai_tab();
+                }
                 return;
             }
             "inbox" => {

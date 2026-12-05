@@ -39,6 +39,10 @@ pub struct SettingsState {
 }
 
 impl SettingsState {
+    pub(super) fn select_ai_tab(&mut self) {
+        self.tab = Tab::Ai;
+    }
+
     fn on_open(&mut self, ctx: &egui::Context) {
         self.pat.clear();
         self.pat_saved = None;
