@@ -302,10 +302,6 @@ impl PRStore {
                             git.diff(&wt.repo_dir, &run.base_oid, &run.head_oid)
                         }).map_err(|_| fail("pinned diff", ProviderError::Failed(
                             "Could not read the pinned PR revision.".into())))?;
-                    if diff.len() > 256 * 1024 {
-                        return Err(fail("pinned diff", ProviderError::Unsupported(
-                            "The pinned PR diff exceeds the 256 KiB AI input limit.".into())));
-                    }
                     if cancel.is_cancelled() {
                         return Err(TaskState::Cancelled);
                     }

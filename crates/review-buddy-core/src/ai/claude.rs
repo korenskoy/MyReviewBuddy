@@ -111,6 +111,8 @@ fn process_error(status: i32, text: &str) -> ProviderError {
         "Sign in with the Claude Code CLI and try again."
     } else if text.contains("rate limit") {
         "Claude Code rate limited the request."
+    } else if input_is_too_large(&text) {
+        "The request exceeds the Claude Code context window."
     } else if text.contains("sandbox") {
         "Claude Code could not enable the required isolation."
     } else if text.contains("model") || text.contains("effort") {
@@ -158,6 +160,14 @@ fn parse_catalog(data: &[u8]) -> Result<Vec<Model>, ProviderError> {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn reports_context_limits_without_copying_provider_output() {
+        assert_eq!(
+            process_error(1, "API Error: Prompt is too long: /private/repo").to_string(),
+            "The request exceeds the Claude Code context window. Exit code 1."
+        );
+    }
 
     #[test]
     fn catalog_uses_cli_capabilities_and_keeps_aliases() {

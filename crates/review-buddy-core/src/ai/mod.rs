@@ -196,6 +196,25 @@ impl fmt::Display for ProviderError {
 
 impl std::error::Error for ProviderError {}
 
+fn input_is_too_large(text: &str) -> bool {
+    let text = text.to_ascii_lowercase();
+    [
+        "context window",
+        "maximum context length",
+        "context_length_exceeded",
+        "contextlengthexceeded",
+        "prompt is too long",
+        "prompt too long",
+        "input is too long",
+        "input too long",
+        "input token limit",
+        "request too large",
+        "request is too large",
+        "payload too large",
+        "http 413",
+    ].iter().any(|pattern| text.contains(pattern))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Failure {
     pub action: Action,
@@ -210,7 +229,11 @@ impl Failure {
     }
 
     pub fn message(&self) -> String {
-        format!("{} · {} · {}", self.profile.provider.label(), self.action.label(), self.error)
+        let cause = match &self.error {
+            ProviderError::Failed(s) if input_is_too_large(s) => "The request exceeds the provider's input limit.".into(),
+            _ => self.error.to_string(),
+        };
+        format!("{} · {} · {cause}", self.profile.provider.label(), self.action.label())
     }
 
     pub fn diagnostic(&self) -> String {
@@ -240,6 +263,8 @@ impl Failure {
                     "Authentication required"
                 } else if lower.contains("rate limit") {
                     "Rate limit"
+                } else if input_is_too_large(&lower) {
+                    "Request exceeds the provider's input limit"
                 } else if lower.contains("timeout") || lower.contains("timed out") {
                     "Timeout"
                 } else {
