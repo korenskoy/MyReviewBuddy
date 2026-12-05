@@ -1,0 +1,11 @@
+[package]
+name = "review-buddy-gpui"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+gpui = { version = "=0.2.2", default-features = false, features = ["font-kit", "runtime_shaders"] }
+review_buddy_core = { path = "../../crates/review-buddy-core" }
