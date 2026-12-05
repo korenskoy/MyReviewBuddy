@@ -169,7 +169,13 @@ pub(super) fn run(args: Vec<String>) -> ExitCode {
             ..Default::default()
         };
         match cx.open_window(options, move |window, cx| {
-            cx.new(|cx| ReviewBuddyWindow::new(state, jobs, wake_rx, invalid_open, window, cx))
+            cx.new(|cx| {
+                let mut root = ReviewBuddyWindow::new(state, jobs, wake_rx, invalid_open, window, cx);
+                if synthetic {
+                    root.settings = settings::SettingsView::synthetic();
+                }
+                root
+            })
         }) {
             Ok(window) => {
                 cx.activate(true);

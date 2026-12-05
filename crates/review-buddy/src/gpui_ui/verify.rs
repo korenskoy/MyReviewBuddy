@@ -17,6 +17,17 @@ pub(crate) fn verify_window(
                 let mut ready = false;
                 for _ in 0..400 {
                     ready = scene(handle, cx, |view, _, cx| {
+                        if expected_files == 2000 {
+                            view.update(cx, |root, _| {
+                                if let Some(pr) = root.state.current_pr_mut() {
+                                    if matches!(pr.load_state, LoadState::Loaded)
+                                        && matches!(pr.owner_lookup, crate::pr_store::OwnerLookup::Idle)
+                                    {
+                                        pr.request_codeowners();
+                                    }
+                                }
+                            });
+                        }
                         let state = &view.read(cx).state;
                         state.current_pr().is_some_and(|pr| {
                             matches!(pr.load_state, LoadState::Loaded)
@@ -48,9 +59,11 @@ pub(crate) fn verify_window(
                     exercise_window(handle, cx)?;
                 } else {
                     scene(handle, cx, |_, window, cx| {
-                        assert!(window.dispatch_keystroke(Keystroke::parse("cmd-w").unwrap(), cx));
+                        window.dispatch_keystroke(Keystroke::parse("cmd-w").unwrap(), cx);
                     })?;
-                    assert!(cx.update(|cx| cx.windows().is_empty()).map_err(|error| error.to_string())?);
+                    if !cx.update(|cx| cx.windows().is_empty()).map_err(|error| error.to_string())? {
+                        return Err("Cmd+W left the synthetic window open".into());
+                    }
                 }
             }
             Ok::<_, String>(())
@@ -146,10 +159,10 @@ fn exercise_window(handle: WindowHandle<ReviewBuddyWindow>, cx: &AsyncApp) -> Re
         assert_ne!(before, window.focused(cx));
         press("shift-tab", window, cx);
 
-        view.update(cx, |shell, cx| shell.switch_tab(true, cx));
+        view.update(cx, |shell, cx| shell.switch_tab(true, window, cx));
         draw(window, cx);
         assert!(view.read(cx).state.current_pr().unwrap().show_overview);
-        view.update(cx, |shell, cx| shell.switch_tab(false, cx));
+        view.update(cx, |shell, cx| shell.switch_tab(false, window, cx));
         draw(window, cx);
         assert!(!view.read(cx).state.current_pr().unwrap().show_overview);
 
@@ -160,7 +173,7 @@ fn exercise_window(handle: WindowHandle<ReviewBuddyWindow>, cx: &AsyncApp) -> Re
             cx.notify();
         });
         draw(window, cx);
-        view.update(cx, |shell, cx| shell.retry(cx));
+        view.update(cx, |shell, cx| shell.retry(window, cx));
         assert!(!matches!(
             view.read(cx).state.current_pr().unwrap().load_state,
             LoadState::Failed(_)

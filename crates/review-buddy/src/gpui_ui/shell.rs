@@ -230,6 +230,7 @@ impl ReviewBuddyWindow {
     fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.state.ui.show_settings = false;
         self.state.ui.show_open_url = false;
+        self.state.ui.show_submit_review = false;
         self.open_error = None;
         window.focus(&self.focus);
         cx.notify();
@@ -449,20 +450,22 @@ impl ReviewBuddyWindow {
             )
     }
 
-    fn switch_tab(&mut self, overview: bool, cx: &mut Context<Self>) {
+    fn switch_tab(&mut self, overview: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.state.ui.show_submit_review = false;
         if let Some(pr) = self.state.current_pr_mut() {
             pr.show_overview = overview;
         }
+        window.focus(&self.focus);
         cx.notify();
     }
 
-    fn retry(&mut self, cx: &mut Context<Self>) {
+    fn retry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(pr) = self.state.current_pr_mut() {
             if pr.diff.is_some() {
                 pr.refresh();
             } else {
                 pr.load();
+                window.focus(&self.focus);
             }
         }
         cx.notify();
@@ -527,7 +530,7 @@ impl ReviewBuddyWindow {
                     .child(div().text_color(palette.danger).child(error.clone()))
                     .child(
                         button("retry-pr", "Retry", ButtonKind::Normal, palette)
-                            .on_click(cx.listener(|view, _, _, cx| view.retry(cx))),
+                            .on_click(cx.listener(|view, _, window, cx| view.retry(window, cx))),
                     ),
             ),
             _ => None,
@@ -575,7 +578,7 @@ impl ReviewBuddyWindow {
                                     palette,
                                 )
                                 .on_click(
-                                    cx.listener(move |view, _, _, cx| view.switch_tab(target, cx)),
+                                    cx.listener(move |view, _, window, cx| view.switch_tab(target, window, cx)),
                                 )
                             }),
                         )
@@ -584,7 +587,8 @@ impl ReviewBuddyWindow {
                                 "review-tab", "Review",
                                 if reviewing { ButtonKind::Selected } else { ButtonKind::Normal },
                                 palette,
-                            ).on_click(cx.listener(|view, _, _, cx| {
+                            ).on_click(cx.listener(|view, _, window, cx| {
+                                window.focus(&view.focus);
                                 view.state.ui.show_submit_review = !view.state.ui.show_submit_review;
                                 cx.notify();
                             })))
