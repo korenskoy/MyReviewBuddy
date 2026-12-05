@@ -4,7 +4,7 @@ use gpui::{
     MouseButton, ParentElement, Pixels, Stateful, StatefulInteractiveElement, Styled, Window,
 };
 use review_buddy_core::{
-    diff::layout::{DiffViewMode, InlineBlockKind, InlineBlockRef, RowKind},
+    diff::layout::{DiffViewMode, InlineBlockKind, RowKind},
     review::keybindings::{KeyBindings, KeyStroke, ReviewAction},
     CodeAnchor, DiffSet, PRRef,
 };
@@ -679,21 +679,4 @@ fn action_button(
             cx.notify();
         }
     }))
-}
-
-fn render_inline_block(
-    review_view: &mut super::review::ViewState,
-    block: &InlineBlockRef,
-    store: &PRStore,
-    window: &mut Window,
-    cx: &mut Context<ReviewBuddyWindow>,
-) -> AnyElement {
-    let label = match block.kind {
-        InlineBlockKind::Composer | InlineBlockKind::ReviewThread => {
-            return super::review::render_inline_block(review_view, block, store, window, cx);
-        }
-        InlineBlockKind::Discuss => "Discuss thread",
-        InlineBlockKind::Finding => "AI finding",
-    };
-    div().px_3().py_2().child(label).into_any_element()
 }

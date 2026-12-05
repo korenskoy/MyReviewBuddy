@@ -1,7 +1,7 @@
 use std::{sync::mpsc::Receiver, time::Duration};
 
 use gpui::{prelude::*, *};
-use review_buddy_core::PRRef;
+use review_buddy_core::{ai::Action as AiAction, PRRef};
 
 use crate::{app::AppState, pr_store::LoadState, rt::Job};
 
@@ -28,6 +28,8 @@ pub(crate) struct ReviewBuddyWindow {
     pub(crate) files: super::files_changed::FilesChangedView,
     pub(crate) settings: super::settings::SettingsView,
     pub(crate) review: super::review::ViewState,
+    pub(crate) discuss: super::discuss::ViewState,
+    pub(crate) ai: super::ai::ViewState,
     jobs: Receiver<Job>,
     focus: FocusHandle,
     open_input: Entity<TextInput>,
@@ -117,6 +119,8 @@ impl ReviewBuddyWindow {
             files: Default::default(),
             settings: Default::default(),
             review: Default::default(),
+            discuss: Default::default(),
+            ai: Default::default(),
             jobs,
             focus,
             open_input,
@@ -135,6 +139,10 @@ impl ReviewBuddyWindow {
             job(&mut self.state);
         }
         if self.state.current != previous {
+            self.ai.close();
+            self.state.ui.show_submit_review = false;
+            self.state.ui.show_push_sheet = false;
+            self.state.ui.show_discuss_panel = false;
             self.compact_inbox = false;
         }
         self.state.trim_pr_cache();
@@ -216,6 +224,7 @@ impl ReviewBuddyWindow {
 
     fn open(&mut self, pr: PRRef, window: &mut Window, cx: &mut Context<Self>) {
         self.state.open(pr);
+        self.state.ui.show_discuss_panel = false;
         self.compact_inbox = false;
         self.dismiss(window, cx);
     }
@@ -231,6 +240,7 @@ impl ReviewBuddyWindow {
         self.state.ui.show_settings = false;
         self.state.ui.show_open_url = false;
         self.state.ui.show_submit_review = false;
+        self.ai.close();
         self.open_error = None;
         window.focus(&self.focus);
         cx.notify();
@@ -452,9 +462,32 @@ impl ReviewBuddyWindow {
 
     fn switch_tab(&mut self, overview: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.state.ui.show_submit_review = false;
+        self.ai.close();
         if let Some(pr) = self.state.current_pr_mut() {
             pr.show_overview = overview;
         }
+        window.focus(&self.focus);
+        cx.notify();
+    }
+
+    fn toggle_discuss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.state.current_pr().is_none_or(|pr| pr.detail.is_none()) {
+            return;
+        }
+        self.state.ui.show_discuss_panel = !self.state.ui.show_discuss_panel;
+        if self.state.ui.show_discuss_panel {
+            self.ai.close();
+            self.state.ui.show_submit_review = false;
+            self.state.ui.show_push_sheet = false;
+        }
+        window.focus(&self.focus);
+        cx.notify();
+    }
+
+    fn show_ai(&mut self, action: AiAction, window: &mut Window, cx: &mut Context<Self>) {
+        self.state.ui.show_submit_review = false;
+        self.state.ui.show_push_sheet = false;
+        self.ai.show(action);
         window.focus(&self.focus);
         cx.notify();
     }
@@ -499,7 +532,10 @@ impl ReviewBuddyWindow {
                 .into_any_element();
         };
         let reviewing = self.state.ui.show_submit_review;
+        let ai = self.ai.selected();
         let overview = pr.show_overview;
+        let discussing = self.state.ui.show_discuss_panel && pr.detail.is_some();
+        let compact_discuss = window.viewport_size().width < px(1000.);
         let loaded = if overview {
             pr.detail.is_some()
         } else {
@@ -561,10 +597,10 @@ impl ReviewBuddyWindow {
                         node.child(div().truncate().text_color(palette.muted).child(current))
                     })
                     .child(
-                        div().flex().gap_2().children(
+                        div().flex().flex_wrap().gap_2().children(
                             [
-                                ("files-tab", "Files changed", !overview && !reviewing, false),
-                                ("overview-tab", "Overview", overview && !reviewing, true),
+                                ("files-tab", "Files changed", !overview && !reviewing && ai.is_none(), false),
+                                ("overview-tab", "Overview", overview && !reviewing && ai.is_none(), true),
                             ]
                             .map(|(id, label, active, target)| {
                                 button(
@@ -589,12 +625,28 @@ impl ReviewBuddyWindow {
                                 palette,
                             ).on_click(cx.listener(|view, _, window, cx| {
                                 window.focus(&view.focus);
+                                view.ai.close();
                                 view.state.ui.show_submit_review = !view.state.ui.show_submit_review;
                                 cx.notify();
                             })))
+                            .children([
+                                ("ai-summary-tab", "AI summary", AiAction::Summary),
+                                ("ai-pre-review-tab", "AI pre-review", AiAction::PreReview),
+                            ].map(|(id, label, action)| {
+                                button(id, label, if ai == Some(action) { ButtonKind::Selected } else { ButtonKind::Normal }, palette)
+                                    .on_click(cx.listener(move |view, _, window, cx| view.show_ai(action, window, cx)))
+                            }))
+                            .child(button("discuss-toggle", "Discuss", if discussing { ButtonKind::Selected } else { ButtonKind::Normal }, palette)
+                                .on_click(cx.listener(|view, _, window, cx| view.toggle_discuss(window, cx))))
                         }),
                     ),
             )
+            .when(pr.is_outdated(), |node| {
+                node.child(div().flex().flex_wrap().gap_2().items_center().p_3()
+                    .child("This pull request changed on GitHub.")
+                    .child(button("refresh-pr", "Refresh", ButtonKind::Normal, palette)
+                        .on_click(cx.listener(|view, _, window, cx| view.retry(window, cx)))))
+            })
             .when_some(pr.banner.clone(), |node, message| {
                 node.child(
                     div()
@@ -606,13 +658,29 @@ impl ReviewBuddyWindow {
             })
             .children(status)
             .when(loaded, |node| {
-                node.child(if reviewing {
-                    super::review::render(&mut self.review, &mut self.state, window, cx)
-                } else if overview {
-                    self.overview(palette)
-                } else {
-                    super::files_changed::render(&mut self.files, &mut self.state, window, cx)
-                })
+                if reviewing {
+                    return node.child(super::review::render(&mut self.review, &mut self.state, window, cx));
+                }
+                if ai.is_some() {
+                    return node.child(super::ai::render(&mut self.ai, &mut self.state, window, cx));
+                }
+                let mut row = div().flex().flex_1().min_w_0().min_h_0().overflow_hidden();
+                if !discussing || !compact_discuss {
+                    let primary = if overview {
+                        self.overview(palette)
+                    } else {
+                        super::files_changed::render(&mut self.files, &mut self.state, window, cx)
+                    };
+                    row = row.child(div().flex_1().min_w_0().min_h_0().child(primary));
+                }
+                if discussing {
+                    row = row.child(
+                        div().h_full().min_h_0().when(compact_discuss, |pane| pane.flex_1().min_w_0())
+                            .when(!compact_discuss, |pane| pane.w(px(340.)).flex_shrink_0().border_l_1().border_color(palette.border))
+                            .child(super::discuss::render(&mut self.discuss, &mut self.state, window, cx)),
+                    );
+                }
+                node.child(row)
             })
             .into_any_element()
     }
@@ -691,7 +759,8 @@ pub(super) use verification::verify_window;
 impl Render for ReviewBuddyWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = Palette::for_window(window);
-        let compact = window.viewport_size().width < COMPACT_WIDTH;
+        let width = window.viewport_size().width;
+        let compact = width < COMPACT_WIDTH || (self.state.ui.show_discuss_panel && width < px(1380.));
         let content = if self.state.ui.show_settings {
             self.settings_panel(palette, window, cx).into_any_element()
         } else if compact && self.compact_inbox {

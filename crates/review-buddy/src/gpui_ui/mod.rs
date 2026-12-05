@@ -1,5 +1,7 @@
+pub(crate) mod ai;
 pub(crate) mod controls;
 mod diff_geometry;
+pub(crate) mod discuss;
 pub(crate) mod files_changed;
 mod files_tree;
 pub(crate) mod review;

@@ -6,7 +6,7 @@ use gpui::{
 };
 use review_buddy_core::{
     diff::{
-        layout::{DiffViewMode, PlaceholderReason, RowKind},
+        layout::{DiffViewMode, InlineBlockKind, PlaceholderReason, RowKind},
         split::{IntralineDiff, SplitAligner},
     },
     highlight::{
@@ -17,7 +17,7 @@ use review_buddy_core::{
 };
 use std::{cell::Cell, ops::Range, rc::Rc};
 
-use super::{render_inline_block, visible_file, CodeTypography, ReviewBuddyWindow};
+use super::{visible_file, CodeTypography, ReviewBuddyWindow};
 use crate::gpui_ui::{
     controls::{button, ButtonKind, Palette},
     diff_geometry::{line_number, DisplayLine},
@@ -147,7 +147,18 @@ pub(super) fn render(
     let f = row.file as usize;
     let data = &layout.diff.files[f];
     if row.kind == RowKind::Block {
-        return render_inline_block(&mut root.review, &layout.blocks[row.a as usize], store, window, cx);
+        let block = &layout.blocks[row.a as usize];
+        return match block.kind {
+            InlineBlockKind::Composer | InlineBlockKind::ReviewThread => {
+                crate::gpui_ui::review::render_inline_block(&mut root.review, block, store, window, cx)
+            }
+            InlineBlockKind::Discuss => {
+                crate::gpui_ui::discuss::render_inline_block(&mut root.discuss, block, store, window, cx)
+            }
+            InlineBlockKind::Finding => {
+                crate::gpui_ui::ai::render_inline_block(&mut root.ai, block, store, window, cx)
+            }
+        };
     }
 
     let base = div()
