@@ -11,6 +11,8 @@ use crate::pr_store::PRStore;
 use crate::rt::Spawner;
 use crate::services::Services;
 
+const PR_CACHE_LIMIT: usize = 6;
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Section {
     pub id: String,
@@ -87,6 +89,7 @@ pub struct AppState {
     pub inbox: InboxStore,
     pub prs: HashMap<PRRef, PRStore>,
     cache_order: Vec<PRRef>,
+    pub cache_error: Option<String>,
     pub current: Option<PRRef>,
     pub ui: UiFlags,
     last_inbox_timer: Instant,
@@ -102,6 +105,7 @@ impl AppState {
             inbox,
             prs: HashMap::new(),
             cache_order: vec![],
+            cache_error: None,
             current: None,
             ui: UiFlags { show_sidebar: true, ..Default::default() },
             last_inbox_timer: Instant::now(),
@@ -124,27 +128,45 @@ impl AppState {
     }
 
     pub fn open(&mut self, r: PRRef) {
+        self.current = Some(r.clone());
+        self.cache_order.retain(|pr| pr != &r);
+        self.cache_order.push(r.clone());
         if let Some(s) = self.prs.get_mut(&r) {
-            self.current = Some(r);
             s.check_for_updates(false);
+        } else {
+            let mut store = PRStore::new(r.clone(), self.services.clone(), self.spawner.clone());
+            store.load();
+            self.prs.insert(r, store);
+        }
+        self.trim_pr_cache();
+    }
+
+    /// Busy PRs temporarily overflow the cache rather than lose in-flight actions.
+    pub fn trim_pr_cache(&mut self) {
+        let mut i = 0;
+        if self.prs.len() <= PR_CACHE_LIMIT {
             return;
         }
-        let store = PRStore::new(r.clone(), self.services.clone(), self.spawner.clone());
-        self.prs.insert(r.clone(), store);
-        self.cache_order.push(r.clone());
-        // Keep a handful of PRs warm; drop the oldest.
-        if self.cache_order.len() > 6 {
-            let old = self.cache_order.remove(0);
-            if Some(&old) != self.current.as_ref() && old != r {
-                if let Some(s) = self.prs.remove(&old) {
-                    for c in s.controllers.values() {
-                        c.shutdown();
-                    }
-                }
+        self.cache_error = None;
+        while self.prs.len() > PR_CACHE_LIMIT && i < self.cache_order.len() {
+            let pr = &self.cache_order[i];
+            let s = &self.prs[pr];
+            if self.current.as_ref() == Some(pr) || s.is_busy() {
+                i += 1;
+                continue;
             }
+            if let Err(e) = s.save_review_draft() {
+                self.cache_error = Some(format!("Kept {pr} open because its draft could not be saved: {e}"));
+                i += 1;
+                continue;
+            }
+            s.spawner.close();
+            for c in s.controllers.values() {
+                c.shutdown();
+            }
+            self.prs.remove(pr);
+            self.cache_order.remove(i);
         }
-        self.current = Some(r.clone());
-        self.prs.get_mut(&r).unwrap().load();
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -230,6 +252,7 @@ impl AppState {
 
     /// Timers: inbox every 5 minutes, PR head check every minute.
     pub fn tick(&mut self) {
+        self.trim_pr_cache();
         if self.last_inbox_timer.elapsed() >= Duration::from_secs(300) {
             self.last_inbox_timer = Instant::now();
             self.refresh_inbox();

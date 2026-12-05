@@ -4,8 +4,11 @@
 //! copy is never touched. The repo is either the user's mapped clone or a blobless bare
 //! clone managed under the app's data dir. Blocking: call from worker threads.
 
+use base64::Engine;
+
 use crate::args;
 use crate::git::process::{CommandRunning, ProcessResult, ProcessRunner, ToolLocator};
+use crate::github::client::GHTokenProvider;
 use crate::models::{Date, PRDetail};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -81,6 +84,7 @@ pub struct WorktreeManager {
     /// Remote URL builder, overridable in tests (file remotes).
     remote_url: RemoteUrlFn,
     credential_args: Vec<String>,
+    auth: Option<Arc<GHTokenProvider>>,
 }
 
 fn path_str(p: &Path) -> String {
@@ -93,6 +97,14 @@ fn trimmed(r: &ProcessResult) -> String {
 
 fn concat(a: &[String], b: Vec<String>) -> Vec<String> {
     a.iter().cloned().chain(b).collect()
+}
+
+fn valid_repo_slug(repo: &str) -> bool {
+    let valid_part = |s: &str| {
+        !s.is_empty() && !matches!(s, "." | "..")
+            && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+    };
+    repo.split_once('/').is_some_and(|(owner, name)| valid_part(owner) && valid_part(name))
 }
 
 impl WorktreeManager {
@@ -114,7 +126,50 @@ impl WorktreeManager {
             Some(gh) => args!["-c", "credential.helper=", "-c", format!("credential.helper=!{gh} auth git-credential")],
             None => Vec::new(),
         };
-        Ok(WorktreeManager { root: root.into(), runner, git, remote_url, credential_args })
+        Ok(WorktreeManager { root: root.into(), runner, git, remote_url, credential_args, auth: None })
+    }
+
+    pub fn with_github_auth(mut self, auth: Arc<GHTokenProvider>) -> Self {
+        self.auth = Some(auth);
+        self
+    }
+
+    fn pat(&self) -> Option<String> {
+        self.auth.as_ref().and_then(|auth| auth.configured_pat())
+    }
+
+    /// Keep the PAT out of command lines, repo config, hooks, trace output and errors.
+    fn remote_command(
+        &self, repo: &str, operation: &str, args: Vec<String>, pat: Option<&str>,
+    ) -> Result<()> {
+        let Some(pat) = pat else {
+            return self.check(concat(&self.credential_args, args)).map(|_| ());
+        };
+        if !valid_repo_slug(repo) || (self.remote_url)(repo) != format!("https://github.com/{repo}.git") {
+            return Err(WorktreeError::Command("PAT authentication requires a github.com HTTPS repository.".into()));
+        }
+        let header = format!("http.https://github.com/{repo}.git.extraHeader");
+        let prefix = args![
+            "-c", "credential.helper=", "-c", "core.hooksPath=/dev/null", "-c", "init.templateDir=",
+            "-c", "maintenance.auto=false", "-c", "gc.auto=0",
+            "-c", format!("http.https://github.com/{repo}.git.followRedirects=false"),
+            "-c", format!("http.https://github.com/{repo}.git.sslVerify=true"),
+            "-c", format!("{header}="), format!("--config-env={header}=RB_GIT_AUTH_HEADER")
+        ];
+        let auth = base64::engine::general_purpose::STANDARD.encode(format!("x-access-token:{pat}"));
+        let env = [
+            ("RB_GIT_AUTH_HEADER".into(), format!("Authorization: Basic {auth}")),
+            ("GIT_CONFIG_GLOBAL".into(), "/dev/null".into()), ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
+            ("GIT_ALLOW_PROTOCOL".into(), "https".into()), ("GIT_TERMINAL_PROMPT".into(), "0".into()),
+        ].into();
+        let result = self.runner.run_isolated(&self.git, &concat(&prefix, args), Some(Path::new("/")), &env);
+        if matches!(result, Ok(r) if r.status == 0) {
+            Ok(())
+        } else {
+            Err(WorktreeError::Command(format!(
+                "Git could not {operation} {repo} with the saved token. Check its repository access and permissions."
+            )))
+        }
     }
 
     pub fn root(&self) -> &Path {
@@ -144,6 +199,9 @@ impl WorktreeManager {
             }
             return Ok(PathBuf::from(trimmed(&r)));
         }
+        if !valid_repo_slug(name_with_owner) {
+            return Err(WorktreeError::Command("Expected a GitHub repository name in owner/repo form.".into()));
+        }
         let dir = self.managed_repo_dir(name_with_owner);
         if dir.join("HEAD").exists() {
             return Ok(dir);
@@ -151,17 +209,13 @@ impl WorktreeManager {
         if let Some(parent) = dir.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        self.check(concat(
-            &self.credential_args,
-            args![
-                "clone",
-                "--bare",
-                "--filter=blob:none",
-                "--quiet",
-                (self.remote_url)(name_with_owner),
-                path_str(&dir)
-            ],
-        ))?;
+        let pat = self.pat();
+        let mut args = args!["clone", "--bare", "--quiet"];
+        if pat.is_none() {
+            args.push("--filter=blob:none".into());
+        }
+        args.extend(args!["--", (self.remote_url)(name_with_owner), path_str(&dir)]);
+        self.remote_command(name_with_owner, "clone", args, pat.as_deref())?;
         Ok(dir)
     }
 
@@ -250,26 +304,30 @@ impl WorktreeManager {
     pub fn fetch_pr(&self, repo_dir: &Path, pr: &PRDetail) -> Result<()> {
         let n = pr.pr_ref.number;
         let nwo = pr.pr_ref.name_with_owner();
-        let fetch = |remote: String, refspec: String| {
-            concat(
-                &self.credential_args,
-                args!["--git-dir", path_str(repo_dir), "fetch", "--quiet", "--no-tags", remote, refspec],
-            )
+        let pat = self.pat();
+        // An older gh-mode clone can lack blobs. Hydrate the requested refs before any
+        // checkout so filters and other local commands never need the PAT.
+        let partial = pat.is_some() && self.run(args![
+            "--git-dir", path_str(repo_dir), "config", "--get-regexp", r"^remote\..*\.promisor$"
+        ])?.status == 0;
+        let fetch = |repo: &str, refspec: String| {
+            let mut args = args!["--git-dir", path_str(repo_dir), "fetch", "--quiet", "--no-tags"];
+            if pat.is_some() {
+                args.push("--no-recurse-submodules".into());
+            }
+            if partial {
+                args.extend(args!["--refetch", "--no-filter"]);
+            }
+            args.extend(args!["--", (self.remote_url)(repo), refspec]);
+            self.remote_command(repo, "fetch", args, pat.as_deref())
         };
-        self.check(fetch(
-            (self.remote_url)(&nwo),
-            format!("+refs/heads/{}:refs/review-buddy/base-{n}", pr.base_ref_name),
-        ))?;
+        fetch(&nwo, format!("+refs/heads/{}:refs/review-buddy/base-{n}", pr.base_ref_name))?;
         if let Some(head_repo) = &pr.head_repo_name_with_owner {
-            let r = self.run(fetch(
-                (self.remote_url)(head_repo),
-                format!("+refs/heads/{}:refs/review-buddy/head-{n}", pr.head_ref_name),
-            ))?;
-            if r.status == 0 {
+            if fetch(head_repo, format!("+refs/heads/{}:refs/review-buddy/head-{n}", pr.head_ref_name)).is_ok() {
                 return Ok(());
             }
         }
-        self.check(fetch((self.remote_url)(&nwo), format!("+refs/pull/{n}/head:refs/review-buddy/head-{n}")))?;
+        fetch(&nwo, format!("+refs/pull/{n}/head:refs/review-buddy/head-{n}"))?;
         Ok(())
     }
 
@@ -337,20 +395,25 @@ impl WorktreeManager {
 
     /// Pushes the worktree HEAD to the PR head branch. Never force-pushes.
     pub fn push(&self, wt: &Worktree, pr: &PRDetail) -> Result<()> {
+        let Some(repo) = pr.head_repo_name_with_owner.as_deref() else {
+            return Err(WorktreeError::CannotPush("GitHub did not report a head repository for this PR.".into()));
+        };
         if !pr.can_push_fixes() {
             return Err(WorktreeError::CannotPush(if pr.is_from_fork() {
-                "This PR is from a fork and the author did not allow edits from maintainers.".to_string()
+                format!("You don't have push access to the fork {repo}.")
             } else {
                 format!("You don't have push access to {}.", pr.pr_ref.name_with_owner())
             }));
         }
-        let target =
-            (self.remote_url)(&pr.head_repo_name_with_owner.clone().unwrap_or_else(|| pr.pr_ref.name_with_owner()));
+        let target = (self.remote_url)(repo);
         let path = path_str(&wt.path);
-        self.check(concat(
-            &self.credential_args,
-            args!["-C", path.clone(), "push", "--quiet", target, format!("HEAD:refs/heads/{}", pr.head_ref_name)],
-        ))?;
+        let pat = self.pat();
+        let mut args = args!["-C", path.clone(), "push", "--quiet"];
+        if pat.is_some() {
+            args.extend(args!["--no-verify", "--recurse-submodules=no"]);
+        }
+        args.extend(args!["--", target, format!("HEAD:refs/heads/{}", pr.head_ref_name)]);
+        self.remote_command(repo, "push to", args, pat.as_deref())?;
         // Our view of the remote head is now our HEAD.
         self.check(args!["-C", path, "update-ref", wt.remote_head_ref.clone(), "HEAD"])?;
         Ok(())
@@ -441,6 +504,65 @@ mod tests {
     use super::*;
     use crate::models::PRRef;
     use std::collections::HashMap;
+
+    #[test]
+    fn pat_network_commands_are_scoped_and_fork_fetch_can_fall_back() {
+        #[derive(Default)]
+        struct RemoteMock(std::sync::Mutex<Vec<String>>);
+
+        impl CommandRunning for RemoteMock {
+            fn run(
+                &self, _: &str, args: &[String], _: Option<&Path>,
+                env: Option<&HashMap<String, String>>, _: Option<&[u8]>,
+            ) -> std::result::Result<ProcessResult, String> {
+                assert!(env.is_none(), "local Git must not receive the PAT");
+                assert!(!args.iter().any(|arg| arg.contains("mock-secret")));
+                Ok(ProcessResult { status: i32::from(args.iter().any(|arg| arg == "config")), ..Default::default() })
+            }
+
+            fn run_isolated(
+                &self, _: &str, args: &[String], _: Option<&Path>, env: &HashMap<String, String>,
+            ) -> std::result::Result<ProcessResult, String> {
+                let url = args.iter().find(|arg| arg.starts_with("https://")).unwrap();
+                let encoded = base64::engine::general_purpose::STANDARD.encode("x-access-token:mock-secret");
+                assert_eq!(env["RB_GIT_AUTH_HEADER"], format!("Authorization: Basic {encoded}"));
+                assert!(args.contains(&format!("--config-env=http.{url}.extraHeader=RB_GIT_AUTH_HEADER")));
+                assert!(args.contains(&format!("http.{url}.followRedirects=false")));
+                assert!(args.contains(&"core.hooksPath=/dev/null".into()));
+                assert_eq!(env["GIT_ALLOW_PROTOCOL"], "https");
+                assert!(!args.iter().any(|arg| arg.contains(&encoded) || arg.contains("mock-secret")));
+                self.0.lock().unwrap().push(args.join(" "));
+                if url.contains("fork") && args.contains(&"fetch".into()) {
+                    return Ok(ProcessResult { status: 1, stderr: encoded.into_bytes(), ..Default::default() });
+                }
+                Ok(ProcessResult::default())
+            }
+        }
+
+        let sb = GitSandbox::new();
+        let remote = Arc::new(RemoteMock::default());
+        let auth = Arc::new(GHTokenProvider::with_sources(
+            remote.clone(), Box::new(|| None), Box::new(|| Some("mock-secret".into())),
+        ));
+        let m = WorktreeManager::with_options(sb.dir.join("mock"), remote.clone(), Some(sb.git_path.clone()), None)
+            .unwrap().with_github_auth(auth);
+        let mut pr = sb.pr("feature", true);
+        pr.head_repo_name_with_owner = Some("contributor/fork".into());
+        pr.viewer_can_push_to_head = true;
+        let repo = m.ensure_repo("o/r", None).unwrap();
+        m.fetch_pr(&repo, &pr).unwrap();
+        m.push(&Worktree {
+            path: sb.dir.clone(), repo_dir: repo, branch: "pr".into(), remote_head_ref: "refs/pr".into(),
+        }, &pr).unwrap();
+        assert!(m.ensure_repo("attacker.example/o/r", None).is_err());
+        let calls = remote.0.lock().unwrap();
+        assert_eq!(calls.len(), 5);
+        assert!(calls[0].contains("clone --bare --quiet -- https://github.com/o/r.git"));
+        assert!(calls[1].contains("https://github.com/o/r.git +refs/heads/main:"));
+        assert!(calls[2].contains("https://github.com/contributor/fork.git +refs/heads/feature:"));
+        assert!(calls[3].contains("https://github.com/o/r.git +refs/pull/1/head:"));
+        assert!(calls[4].contains("https://github.com/contributor/fork.git HEAD:refs/heads/feature"));
+    }
 
     /// Isolates git from the user's global config (signing, hooks, identity).
     struct EnvRunner {

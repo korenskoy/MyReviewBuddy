@@ -143,8 +143,14 @@ impl Shared {
                 .collect()
         };
         for (key, state) in batch {
-            if let Ok(data) = encode_sorted(&state) {
-                let _ = write_atomic(&self.pr_path(&key), &data);
+            let result = encode_sorted(&state).and_then(|data| write_atomic(&self.pr_path(&key), &data));
+            let mut st = self.lock();
+            if !st.pending.contains_key(&key) {
+                if result.is_ok() {
+                    st.cache.remove(&key);
+                } else {
+                    st.pending.insert(key, Instant::now() + Duration::from_secs(5));
+                }
             }
         }
     }
@@ -227,18 +233,39 @@ impl LocalStore {
         write_atomic(&self.settings_path(), &encode_sorted(s)?)
     }
 
-    /// The PR's state: cached, else from disk, else empty.
+    /// The PR’s pending state, or its last saved copy.
     pub fn load(&self, pr: &PRRef) -> PRLocalState {
-        let key = pr.storage_key();
-        if let Some(c) = self.shared.lock().cache.get(&key) {
+        let _w = self.shared.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.load_local(&pr.storage_key())
+    }
+
+    fn load_local(&self, key: &str) -> PRLocalState {
+        if let Some(c) = self.shared.lock().cache.get(key) {
             return c.clone();
         }
-        let from_disk = std::fs::read(self.shared.pr_path(&key))
+        std::fs::read(self.shared.pr_path(key))
             .ok()
-            .and_then(|d| serde_json::from_slice::<PRLocalState>(&d).ok())
-            .unwrap_or_default();
-        // A save may have landed while reading; it wins.
-        self.shared.lock().cache.entry(key).or_insert(from_disk).clone()
+            .and_then(|d| serde_json::from_slice(&d).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn load_draft<T: serde::de::DeserializeOwned>(&self, pr: &PRRef) -> io::Result<Option<T>> {
+        match std::fs::read(self.shared.root.join("drafts").join(format!("{}.json", pr.storage_key()))) {
+            Ok(data) => serde_json::from_slice(&data).map(Some).map_err(io::Error::other),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn save_draft(&self, pr: &PRRef, draft: Option<&impl Serialize>) -> io::Result<()> {
+        let path = self.shared.root.join("drafts").join(format!("{}.json", pr.storage_key()));
+        match draft {
+            Some(draft) => write_atomic(&path, &encode_sorted(draft)?),
+            None => match std::fs::remove_file(path) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+                result => result,
+            },
+        }
     }
 
     /// Saves after [`DEFAULT_DEBOUNCE`], coalescing bursts (e.g. streaming transcript updates).
@@ -257,8 +284,9 @@ impl LocalStore {
 
     /// Loads, mutates and saves (debounced) the PR's state.
     pub fn update(&self, pr: &PRRef, body: impl FnOnce(&mut PRLocalState)) {
-        let mut s = self.load(pr);
+        let _w = self.shared.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let key = pr.storage_key();
+        let mut s = self.load_local(&key);
         let mut st = self.shared.lock();
         // Re-read under the lock so concurrent updates don't lose each other's changes.
         if let Some(c) = st.cache.get(&key) {

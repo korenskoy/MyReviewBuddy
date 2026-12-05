@@ -491,6 +491,10 @@ pub struct PRMergeStatus {
     pub review_decision: Option<String>,
     #[serde(default)]
     pub checks: Vec<MergeCheck>,
+    #[serde(default)]
+    pub check_state: CheckState,
+    #[serde(default)]
+    pub checks_total: usize,
     /// Merge methods the repository allows; None in older caches (treated as all).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allowed_merge_methods: Option<Vec<MergeMethod>>,
@@ -510,6 +514,8 @@ impl PRMergeStatus {
             merge_state_status: merge_state_status.into(),
             review_decision: None,
             checks: vec![],
+            check_state: CheckState::None,
+            checks_total: 0,
             allowed_merge_methods: None,
             default_merge_method: None,
             viewer_can_merge_as_admin: None,
@@ -642,6 +648,8 @@ pub struct PRDetail {
     #[serde(rename = "headRepoURL", default, skip_serializing_if = "Option::is_none")]
     pub head_repo_url: Option<String>,
     #[serde(default)]
+    pub viewer_can_push_to_head: bool,
+    #[serde(default)]
     pub maintainer_can_modify: bool,
     #[serde(default)]
     pub viewer_login: String,
@@ -687,6 +695,7 @@ impl PRDetail {
             head_repo_name_with_owner: None,
             head_repo_ssh_url: None,
             head_repo_url: None,
+            viewer_can_push_to_head: false,
             maintainer_can_modify: false,
             viewer_login: String::new(),
             viewer_can_push: false,
@@ -710,8 +719,12 @@ impl PRDetail {
 
     /// Whether the app may push fixes to the PR head branch.
     pub fn can_push_fixes(&self) -> bool {
+        if self.head_repo_name_with_owner.is_none() {
+            return false;
+        }
         if self.is_from_fork() {
-            return self.maintainer_can_modify || self.viewer_login == self.author;
+            return self.viewer_can_push_to_head || self.viewer_login == self.author
+                || (self.viewer_can_push && self.maintainer_can_modify);
         }
         self.viewer_can_push || self.viewer_login == self.author
     }

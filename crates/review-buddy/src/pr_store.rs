@@ -72,26 +72,33 @@ impl DiffSelection {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ComposerKind {
     NewThread(CodeAnchor),
     Reply { thread_id: String },
     Edit { thread_id: String, comment_id: String },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Composer {
     pub id: String,
     pub kind: ComposerKind,
     pub text: String,
+    #[serde(skip)]
     pub is_submitting: bool,
+    #[serde(skip)]
     pub error: Option<String>,
     /// Lines under the anchor, used for "Insert suggestion" and previews.
     pub anchor_lines: Vec<String>,
     /// Set when the draft came from an AI finding or Discuss conversation.
     pub origin: Option<String>,
     /// Ask the view to focus the text box once.
+    #[serde(skip)]
     pub wants_focus: bool,
+    #[serde(default)]
+    draft_head: Option<String>,
+    #[serde(default)]
+    draft_base: Option<String>,
 }
 
 impl Composer {
@@ -105,6 +112,8 @@ impl Composer {
             anchor_lines: vec![],
             origin: None,
             wants_focus: true,
+            draft_head: None,
+            draft_base: None,
         }
     }
     pub fn anchor(&self) -> Option<&CodeAnchor> {
@@ -282,6 +291,15 @@ pub fn split_lines(data: &[u8]) -> Vec<String> {
 
 // MARK: - Store
 
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ReviewDraft {
+    composers: Vec<Composer>,
+    review_body: String,
+    conversation_comment: String,
+    #[serde(default)]
+    discuss_inputs: HashMap<String, String>,
+}
+
 pub struct PRStore {
     pub pr_ref: PRRef,
     pub services: Arc<Services>,
@@ -319,6 +337,8 @@ pub struct PRStore {
     pub pending_review_id: Option<String>,
     pub viewed: HashSet<String>,
     pub review_body: String,
+    pub conversation_comment: String,
+    draft_read_failed: bool,
     pub submit_state: TaskState,
 
     // AI
@@ -374,7 +394,7 @@ impl PRStore {
         PRStore {
             pr_ref,
             services,
-            spawner,
+            spawner: spawner.tracked(),
             detail: None,
             diff: None,
             layout: None,
@@ -397,6 +417,8 @@ impl PRStore {
             pending_review_id: None,
             viewed: HashSet::new(),
             review_body: String::new(),
+            conversation_comment: String::new(),
+            draft_read_failed: false,
             submit_state: TaskState::Idle,
             discuss_threads: HashMap::new(),
             controllers: HashMap::new(),
@@ -467,6 +489,7 @@ impl PRStore {
             let local = self.services.store.load(&self.pr_ref);
             self.custom_review_order = local.review_order.clone();
             self.apply_local(local);
+            self.load_review_draft();
         }
         let env = self.env();
         let retry_delay = self.stale_diff_retry_delay;
@@ -1114,7 +1137,11 @@ impl PRStore {
     pub fn start_comment(&mut self, anchor: Option<CodeAnchor>, text: &str, origin: Option<&str>) {
         let Some(anchor) = anchor.or_else(|| self.selection.as_ref().map(|s| s.anchor())) else { return };
         // Reuse an open composer on the same anchor.
-        if let Some(existing) = self.composers.values_mut().find(|c| c.anchor() == Some(&anchor)) {
+        let draft_head = self.detail.as_ref().map(|d| d.head_oid.clone());
+        let draft_base = self.detail.as_ref().map(|d| d.base_oid.clone());
+        if let Some(existing) = self.composers.values_mut().find(|c| {
+            c.anchor() == Some(&anchor) && c.draft_head == draft_head && c.draft_base == draft_base
+        }) {
             if !text.is_empty() {
                 existing.text = text.to_string();
             }
@@ -1122,6 +1149,8 @@ impl PRStore {
             return;
         }
         let mut c = Composer::new(ComposerKind::NewThread(anchor.clone()), text);
+        c.draft_head = draft_head;
+        c.draft_base = draft_base;
         c.anchor_lines = self.lines_for(&anchor);
         c.origin = origin.map(str::to_string);
         self.composers.insert(c.id.clone(), c);
@@ -1198,6 +1227,13 @@ impl PRStore {
         if c.text.trim().is_empty() || c.is_submitting
             || (!single && creating_review && !matches!(c.kind, ComposerKind::Edit { .. }))
         {
+            return;
+        }
+        if matches!(c.kind, ComposerKind::NewThread(_))
+            && (c.draft_head.as_ref().is_some_and(|sha| sha != &detail.head_oid)
+                || c.draft_base.as_ref().is_some_and(|sha| sha != &detail.base_oid))
+        {
+            c.error = Some("This draft belongs to an earlier revision. Copy its text to a new comment.".into());
             return;
         }
         c.is_submitting = true;
@@ -1822,14 +1858,64 @@ impl PRStore {
         if d.can_push_fixes() {
             return None;
         }
+        let Some(head) = &d.head_repo_name_with_owner else {
+            return Some("GitHub did not report a head repository for this PR.".into());
+        };
         Some(if d.is_from_fork() {
-            "This PR comes from a fork and the author doesn't allow edits from maintainers.".into()
+            format!("You don't have push access to the fork {head}.")
         } else {
             format!("You don't have push access to {}.", self.pr_ref.name_with_owner())
         })
     }
 
     // MARK: - Persistence
+
+    pub fn is_busy(&self) -> bool {
+        self.spawner.is_busy() || self.controllers.values().any(|c| c.is_running() || c.draft_state.is_running())
+    }
+
+    fn load_review_draft(&mut self) {
+        match self.services.store.load_draft::<ReviewDraft>(&self.pr_ref) {
+            Ok(Some(draft)) => {
+                self.composers = draft.composers.into_iter().map(|c| (c.id.clone(), c)).collect();
+                self.review_body = draft.review_body;
+                self.conversation_comment = draft.conversation_comment;
+                for (id, input) in draft.discuss_inputs {
+                    if self.discuss_threads.contains_key(&id) {
+                        self.controller(&id).input = input;
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(e) => {
+                self.draft_read_failed = true;
+                self.banner = Some(format!("Couldn’t open the local review draft: {e}"));
+            }
+        }
+    }
+
+    pub fn save_review_draft(&self) -> std::io::Result<()> {
+        let composers: Vec<_> = self.composers.values().filter(|c| !c.text.is_empty()).cloned().collect();
+        let discuss_inputs: HashMap<_, _> = self.controllers.iter().filter(|(_, c)| !c.input.is_empty())
+            .map(|(id, c)| (id.clone(), c.input.clone())).collect();
+        let has_draft = !composers.is_empty() || !self.review_body.is_empty()
+            || !self.conversation_comment.is_empty() || !discuss_inputs.is_empty();
+        if self.draft_read_failed {
+            if !has_draft {
+                return Ok(());
+            }
+            if !matches!(self.services.store.load_draft::<ReviewDraft>(&self.pr_ref), Ok(None)) {
+                return Err(std::io::Error::other("an existing draft could not be read"));
+            }
+        }
+        let draft = has_draft.then(|| ReviewDraft {
+            composers,
+            review_body: self.review_body.clone(),
+            conversation_comment: self.conversation_comment.clone(),
+            discuss_inputs,
+        });
+        self.services.store.save_draft(&self.pr_ref, draft.as_ref())
+    }
 
     pub fn persist(&self) {
         let mut ds: Vec<DiscussThread> = self.discuss_threads.values().cloned().collect();
