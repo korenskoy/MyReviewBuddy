@@ -441,7 +441,7 @@ impl ReviewBuddyApp {
                 if icons::icon_button(ui, icons::Icon::Sidebar, 14.0, on(open), true).on_hover_text("Toggle Discuss panel (⌘\\)").clicked() {
                     self.state.ui.show_discuss_panel = !open;
                 }
-                if icons::icon_button(ui, icons::Icon::Sparkle, 13.0, if open { p.ai_accent } else { p.muted_text }, true).on_hover_text("Discuss with Claude (D)").clicked() {
+                if icons::icon_button(ui, icons::Icon::Sparkle, 13.0, if open { p.ai_accent } else { p.muted_text }, true).on_hover_text("Open or close Discuss").clicked() {
                     self.state.ui.show_discuss_panel = !open;
                 }
                 ui.add_space(6.0);

@@ -297,7 +297,7 @@ fn discuss_marker(ui: &mut Ui, store: &mut PRStore, id: &str) -> Option<BlockAct
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 super::icons::label(ui, "✦ Discuss", 13.0, p.ai_accent);
-                let title = if t.messages.is_empty() { format!("New conversation — ask Claude about {}", t.anchor.label()) } else { t.title() };
+                let title = if t.messages.is_empty() { format!("New conversation about {}", t.anchor.label()) } else { t.title() };
                 ui.add(egui::Label::new(RichText::new(title).size(13.0).color(p.text)).truncate());
                 if t.status == DiscussStatus::Outdated {
                     pill(ui, "Outdated", p.attention, false);

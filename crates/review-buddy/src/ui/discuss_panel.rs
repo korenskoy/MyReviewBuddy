@@ -78,7 +78,7 @@ fn thread_list(ui: &mut Ui, store: &mut PRStore, p: &Palette) {
             ui.set_max_width((ui.available_width() - 48.0).max(100.0));
             ui.spacing_mut().item_spacing.y = 10.0;
             super::icons::icon(ui, super::icons::Icon::Sparkle, 28.0, p.ai_accent.gamma_multiply(0.6));
-            ui.label(RichText::new("Select lines in the diff and press Discuss (or D) to ask Claude about them.").size(13.0).color(p.muted_text));
+            ui.label(RichText::new("Select lines in the diff, then click Discuss or press D.").size(13.0).color(p.muted_text));
             ui.label(
                 RichText::new("AI reads the PR in a private checkout. Only Fix it can edit files there.")
                     .size(12.0)
@@ -559,7 +559,7 @@ fn tool_icon(name: Option<&str>) -> &'static str {
     }
 }
 
-/// Three pulsing dots while Claude is thinking.
+/// Three pulsing dots while the provider is working.
 fn typing_indicator(ui: &mut Ui, p: &Palette) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(60.0, 10.0), Sense::hover());
     let t = ui.input(|i| i.time) as f32;

@@ -99,7 +99,7 @@ impl ReviewAction {
             ReviewAction::PreviousThread => "Previous thread",
             ReviewAction::ToggleViewed => "Toggle viewed",
             ReviewAction::Comment => "Comment on selection",
-            ReviewAction::Discuss => "Discuss selection with Claude",
+            ReviewAction::Discuss => "Discuss selection",
             ReviewAction::Reply => "Reply to thread",
             ReviewAction::ToggleSplit => "Toggle split / unified",
             ReviewAction::OpenByUrl => "Open pull request by URL…",

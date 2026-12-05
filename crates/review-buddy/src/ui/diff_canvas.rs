@@ -1025,7 +1025,7 @@ fn selection_bar(ui: &mut Ui, store: &mut PRStore, cs: &CanvasState, geo: &Geo, 
                 if super::common::gh_button(ui, "💬 Comment", super::common::BtnKind::Primary, true).on_hover_text("Comment (C)").clicked() {
                     store.start_comment(None, "", None);
                 }
-                if super::common::gh_button(ui, "✦ Discuss", super::common::BtnKind::Ai, true).on_hover_text("Ask Claude about this (D)").clicked() {
+                if super::common::gh_button(ui, "✦ Discuss", super::common::BtnKind::Ai, true).on_hover_text("Discuss these lines (D)").clicked() {
                     store.start_discuss(None, None);
                     *action = CanvasAction::OpenDiscussPanel;
                 }
