@@ -103,8 +103,8 @@ The **Summary** row above the file tree opens the PR's overview, like GitHub's C
 - [GitHub CLI](https://cli.github.com), signed in with `gh auth login`. Alternatively, enter a
   personal access token in Settings.
 - [Claude Code](https://claude.com/claude-code) (`claude`) for Discuss, the AI summary and the
-  pre-review. Discuss and Fix it use the restricted mode and strict sandbox settings available
-  in Claude Code 2.1.337. Update Claude Code if it rejects these options.
+  pre-review. Discuss and Fix it use restricted tools. Fix it also requires a working local
+  sandbox. The app shows an error when the command rejects the requested mode.
   The rest of the app works without it.
 
 Claude Code runs locally under your own account. Review Buddy has no server, and talks only to
