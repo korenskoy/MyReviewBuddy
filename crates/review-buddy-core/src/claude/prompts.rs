@@ -16,7 +16,7 @@ pub fn system_prompt(pr: &PRDetail) -> String {
          The current working directory is a git worktree checked out at the head of {r} \
          (\"{title}\"), branch `{head}` → `{base}`.\n\
          The base of the PR is `refs/review-buddy/base-{n}` and the PR head as published on GitHub is \
-         `refs/review-buddy/head-{n}`; run `git diff {range}` to see the PR diff. \
+         `refs/review-buddy/head-{n}`; if a shell is available, run `git diff {range}` to see the PR diff. \
          HEAD may additionally contain local fix commits made in this session.\n\
          Be concise and concrete: reference files and line numbers, quote the code you mean, and say \
          clearly when something is a real bug versus a style preference.\n\
@@ -34,6 +34,7 @@ pub fn system_prompt(pr: &PRDetail) -> String {
 pub fn discuss_context(
     pr: &PRDetail,
     anchor: &CodeAnchor,
+    commit: &str,
     selected_lines: &[String],
     surrounding: Option<&str>,
     threads_on_file: &[ReviewThread],
@@ -54,6 +55,7 @@ pub fn discuss_context(
         s += &format!("\nPR description:\n{}\n", prefix(body, 4000));
     }
     let side_name = if anchor.side == DiffSide::Left { "old (base) version" } else { "new (head) version" };
+    s += &format!("\nSelected code commit: {commit}\n");
     s += &format!(
         "\nSelected: {} lines {}-{} of the {}:\n```\n",
         anchor.path, anchor.start_line, anchor.end_line, side_name

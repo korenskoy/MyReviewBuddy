@@ -126,6 +126,10 @@ impl TranscriptReducer {
     pub fn session_id(&self) -> Option<&str> {
         self.session_id.as_deref()
     }
+
+    pub fn clear_session_id(&mut self) {
+        self.session_id = None;
+    }
     pub fn is_running(&self) -> bool {
         self.is_running
     }

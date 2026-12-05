@@ -142,6 +142,7 @@ pub enum WorktreeState {
     #[default]
     Idle,
     Preparing,
+    Cleaning,
     Ready(Worktree),
     Failed(String),
 }
@@ -171,6 +172,16 @@ impl WorktreeCell {
         *self.state.lock().unwrap() = s;
         self.cv.notify_all();
     }
+    fn clean_if_idle(&self, clean: impl FnOnce()) {
+        let mut state = self.state.lock().unwrap();
+        if *state != WorktreeState::Idle {
+            return;
+        }
+        *state = WorktreeState::Cleaning;
+        drop(state);
+        clean();
+        self.set(WorktreeState::Idle);
+    }
     /// Returns the ready worktree, waits for one being prepared, or prepares it with `make`.
     /// The bool is true when this call created it.
     pub fn ensure(&self, make: impl FnOnce() -> Result<Worktree, String>) -> Result<(Worktree, bool), String> {
@@ -178,7 +189,7 @@ impl WorktreeCell {
         loop {
             match &*g {
                 WorktreeState::Ready(w) => return Ok((w.clone(), false)),
-                WorktreeState::Preparing => g = self.cv.wait(g).unwrap(),
+                WorktreeState::Preparing | WorktreeState::Cleaning => g = self.cv.wait(g).unwrap(),
                 _ => break,
             }
         }
@@ -452,9 +463,11 @@ impl PRStore {
     pub fn load_then(&mut self, then: impl FnOnce(&mut PRStore) + Send + 'static) {
         let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         self.load_state = LoadState::Loading("Loading pull request…".into());
-        let local = self.services.store.load(&self.pr_ref);
-        self.custom_review_order = local.review_order.clone();
-        self.apply_local(local);
+        if generation == 1 {
+            let local = self.services.store.load(&self.pr_ref);
+            self.custom_review_order = local.review_order.clone();
+            self.apply_local(local);
+        }
         let env = self.env();
         let retry_delay = self.stale_diff_retry_delay;
         let start = Instant::now();
@@ -648,10 +661,6 @@ impl PRStore {
 
     /// Polls GitHub's PR head (cheap) so the UI can offer a refresh; at most every 30 s unless forced.
     pub fn check_for_updates(&mut self, force: bool) {
-        self.check_for_updates_then(force, |_| {});
-    }
-
-    fn check_for_updates_then(&mut self, force: bool, then: impl FnOnce(&mut PRStore) + Send + 'static) {
         if self.load_state != LoadState::Loaded || self.detail.is_none() {
             return;
         }
@@ -668,29 +677,7 @@ impl PRStore {
                         s.remote_head_oid = Some(oid);
                     }
                 }
-                then(s);
             })
-        });
-    }
-
-    /// Reloads when GitHub's PR head is now the checkout's HEAD, i.e. it was pushed from
-    /// here (e.g. `git push` run by a Discuss agent) and the diff still shows the old head.
-    pub fn refresh_if_pushed_from_checkout(&mut self) {
-        let (Some(wt), Some(w)) = (self.worktree(), self.services.worktrees.clone()) else { return };
-        self.check_for_updates_then(true, move |s| {
-            if !s.is_outdated() {
-                return;
-            }
-            let remote = s.remote_head_oid.clone();
-            let env = s.env();
-            s.spawner.spawn(move || {
-                let head = w.head_sha(&wt).ok();
-                with_pr(&env.pr_ref, move |s| {
-                    if head.is_some() && head == remote {
-                        s.refresh();
-                    }
-                })
-            });
         });
     }
 
@@ -1203,14 +1190,19 @@ impl PRStore {
     /// Posts the composer. `single` publishes it right away instead of adding it to the
     /// pending review (only offered while there is no pending review, as on GitHub).
     pub fn submit_composer(&mut self, id: &str, single: bool) {
+        let Some(detail) = self.detail.clone() else { return };
+        // One composer at a time may create the pending review.
+        let creating_review = self.pending_review_id.is_none()
+            && self.composers.values().any(|c| c.is_submitting && !matches!(c.kind, ComposerKind::Edit { .. }));
         let Some(c) = self.composers.get_mut(id) else { return };
-        if c.text.trim().is_empty() || c.is_submitting {
+        if c.text.trim().is_empty() || c.is_submitting
+            || (!single && creating_review && !matches!(c.kind, ComposerKind::Edit { .. }))
+        {
             return;
         }
         c.is_submitting = true;
         c.error = None;
         let c = c.clone();
-        let Some(detail) = self.detail.clone() else { return };
         let pending = self.pending_review_id.clone();
         let first_db_id = match &c.kind {
             ComposerKind::Reply { thread_id } => {
@@ -1222,82 +1214,99 @@ impl PRStore {
         let id = id.to_string();
         self.spawner.spawn(move || {
             let gh = &env.github;
-            let ensure_review = |pending: &Option<String>| -> Result<(String, bool), GitHubError> {
-                match pending {
-                    Some(id) => Ok((id.clone(), false)),
-                    None => gh.start_review(&detail.node_id).map(|id| (id, true)),
+            let mut created_review = None;
+            let ensure_review = || -> Result<String, GitHubError> {
+                if let Some(id) = pending {
+                    return Ok(id);
                 }
+                let id = gh.start_review(&detail.node_id)?;
+                created_review = Some(id.clone());
+                Ok(id)
             };
-            #[allow(clippy::large_enum_variant)]
             enum Done {
-                Reload(PRDetail),
-                Thread(ReviewThread, Option<String>),
-                Reply(String, ReviewComment, Option<String>),
+                Published,
+                Thread(ReviewThread),
+                Reply(String, ReviewComment),
                 Edited(String, ReviewComment),
             }
             let r: Result<Done, GitHubError> = (|| match &c.kind {
                 ComposerKind::NewThread(anchor) if single => {
                     gh.add_single_comment(&env.pr_ref, &detail.head_oid, anchor, &c.text)?;
-                    Ok(Done::Reload(gh.pull_request(&env.pr_ref)?))
+                    Ok(Done::Published)
                 }
                 ComposerKind::Reply { thread_id } if single => match first_db_id {
                     Some(db) => {
                         gh.reply_single(&env.pr_ref, thread_id, db, &c.text)?;
-                        Ok(Done::Reload(gh.pull_request(&env.pr_ref)?))
+                        Ok(Done::Published)
                     }
                     // No REST id (shouldn't happen for GitHub data): a reply outside a review.
-                    None => Ok(Done::Reply(thread_id.clone(), gh.reply(thread_id, None, &c.text)?, None)),
+                    None => Ok(Done::Reply(thread_id.clone(), gh.reply(thread_id, None, &c.text)?)),
                 },
                 ComposerKind::NewThread(anchor) => {
-                    let (review, new) = ensure_review(&pending)?;
+                    let review = ensure_review()?;
                     let t = gh.add_thread(&detail.node_id, &review, anchor, &c.text)?;
-                    Ok(Done::Thread(t, new.then_some(review)))
+                    Ok(Done::Thread(t))
                 }
                 ComposerKind::Reply { thread_id } => {
-                    let (review, new) = ensure_review(&pending)?;
+                    let review = ensure_review()?;
                     let comment = gh.reply(thread_id, Some(&review), &c.text)?;
-                    Ok(Done::Reply(thread_id.clone(), comment, new.then_some(review)))
+                    Ok(Done::Reply(thread_id.clone(), comment))
                 }
                 ComposerKind::Edit { thread_id, comment_id } => {
                     Ok(Done::Edited(thread_id.clone(), gh.update_comment(comment_id, &c.text)?))
                 }
             })();
-            with_pr(&env.pr_ref, move |s| match r {
-                Ok(done) => {
-                    match done {
-                        Done::Reload(d) => s.apply_reloaded_threads(d),
-                        Done::Thread(t, review) => {
-                            if review.is_some() {
-                                s.pending_review_id = review;
+            with_pr(&env.pr_ref, move |s| {
+                if let Some(review) = created_review {
+                    s.pending_review_id = Some(review);
+                }
+                match r {
+                    Ok(done) => {
+                        s.composers.remove(&id);
+                        match done {
+                            Done::Published => s.reload_after_single_comment(),
+                            Done::Thread(t) => {
+                                s.threads.insert(t.id.clone(), t);
+                                s.recompute_thread_counts();
                             }
-                            s.threads.insert(t.id.clone(), t);
-                            s.recompute_thread_counts();
-                        }
-                        Done::Reply(tid, comment, review) => {
-                            if review.is_some() {
-                                s.pending_review_id = review;
+                            Done::Reply(tid, comment) => {
+                                if let Some(t) = s.threads.get_mut(&tid) {
+                                    t.comments.push(comment);
+                                }
                             }
-                            if let Some(t) = s.threads.get_mut(&tid) {
-                                t.comments.push(comment);
-                            }
-                        }
-                        Done::Edited(tid, updated) => {
-                            if let Some(t) = s.threads.get_mut(&tid) {
-                                if let Some(c) = t.comments.iter_mut().find(|c| c.id == updated.id) {
-                                    *c = updated;
+                            Done::Edited(tid, updated) => {
+                                if let Some(t) = s.threads.get_mut(&tid) {
+                                    if let Some(c) = t.comments.iter_mut().find(|c| c.id == updated.id) {
+                                        *c = updated;
+                                    }
                                 }
                             }
                         }
+                        s.rebuild_layout(true);
                     }
-                    s.composers.remove(&id);
+                    Err(e) => {
+                        if let Some(c) = s.composers.get_mut(&id) {
+                            c.is_submitting = false;
+                            c.error = Some(e.to_string());
+                        }
+                    }
+                }
+            })
+        });
+    }
+
+    fn reload_after_single_comment(&mut self) {
+        let env = self.env();
+        let generation = self.generation.load(Ordering::SeqCst);
+        self.spawner.spawn(move || {
+            let r = env.github.pull_request(&env.pr_ref);
+            with_pr(&env.pr_ref, move |s| match r {
+                Ok(d) if s.generation.load(Ordering::SeqCst) == generation => {
+                    s.apply_reloaded_threads(d);
                     s.rebuild_layout(true);
                 }
-                Err(e) => {
-                    if let Some(c) = s.composers.get_mut(&id) {
-                        c.is_submitting = false;
-                        c.error = Some(e.to_string());
-                    }
-                }
+                Ok(_) => {}
+                Err(e) => s.banner = Some(format!("Comment published. Couldn't refresh comments: {e}. Use Refresh to reload.")),
             })
         });
     }
@@ -1709,7 +1718,7 @@ impl PRStore {
     }
 
     /// Spec §5.1: when the PR is merged or closed, its worktree is removed unless it
-    /// holds unpushed fix commits.
+    /// holds local changes or commits, or Git cannot verify that it is disposable.
     pub fn clean_up_worktree_if_closed(&mut self) {
         let Some(detail) = self.detail.clone() else { return };
         if detail.state != "MERGED" && detail.state != "CLOSED" {
@@ -1720,14 +1729,17 @@ impl PRStore {
         if self.worktree_state() != WorktreeState::Idle {
             return;
         }
+        let generation = self.generation.load(Ordering::SeqCst);
         let env = self.env();
         self.spawner.spawn(move || {
-            if let Ok(Some(wt)) = w.ensure_existing_worktree(&detail, env.local_clone.as_deref()) {
-                let has_commits = w.local_commits(&wt).map(|c| !c.is_empty()).unwrap_or(true);
-                if !has_commits && env.wt.state() == WorktreeState::Idle {
-                    let _ = w.remove(&wt);
+            env.wt.clean_if_idle(|| {
+                if let Ok(Some(wt)) = w.ensure_existing_worktree(&detail, env.local_clone.as_deref()) {
+                    if env.generation.load(Ordering::SeqCst) != generation {
+                        return;
+                    }
+                    let _ = w.remove_if_clean(&wt, &detail.head_oid);
                 }
-            }
+            });
             job(|_| {})
         });
     }
@@ -1852,10 +1864,11 @@ impl PRStore {
     }
 
     /// Routes a Claude session's output to its Discuss controller.
-    pub fn handle_session_output(&mut self, thread_id: &str, out: SessionOutput) {
+    pub fn handle_session_output(&mut self, thread_id: &str, token: &str, out: SessionOutput) {
         let Some(mut c) = self.controllers.remove(thread_id) else { return };
-        c.handle(self, out);
+        c.handle(self, token, out);
         self.controllers.insert(thread_id.to_string(), c);
+        self.run_next_queued_fix();
     }
 }
 

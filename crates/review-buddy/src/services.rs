@@ -25,13 +25,14 @@ pub trait WorktreeProviding: Send + Sync {
     fn push(&self, wt: &Worktree, pr: &PRDetail) -> GitResult<()>;
     fn diff(&self, repo_dir: &Path, base: &str, head: &str) -> GitResult<Vec<u8>>;
     fn diff_path(&self, repo_dir: &Path, from: &str, to: &str, path: &str) -> GitResult<Vec<u8>>;
+    fn merge_base(&self, repo_dir: &Path, base: &str, head: &str) -> GitResult<String>;
     fn file_contents(&self, repo_dir: &Path, sha: &str, path: &str) -> GitResult<Vec<u8>>;
     fn head_sha(&self, wt: &Worktree) -> GitResult<String>;
     #[allow(dead_code)] // the push sheet lists commits; diffs per commit are not shown yet
     fn commit_diff(&self, wt: &Worktree, sha: &str) -> GitResult<Vec<u8>>;
     /// The PR's worktree if it already exists on disk (never clones or fetches).
     fn ensure_existing_worktree(&self, pr: &PRDetail, local_clone: Option<&Path>) -> GitResult<Option<Worktree>>;
-    fn remove(&self, wt: &Worktree) -> GitResult<()>;
+    fn remove_if_clean(&self, wt: &Worktree, pr_head: &str) -> GitResult<()>;
 }
 
 fn s<T, E: std::fmt::Display>(r: Result<T, E>) -> GitResult<T> {
@@ -63,6 +64,9 @@ impl WorktreeProviding for WorktreeManager {
     fn diff_path(&self, repo_dir: &Path, from: &str, to: &str, path: &str) -> GitResult<Vec<u8>> {
         s(WorktreeManager::diff_path(self, repo_dir, from, to, path))
     }
+    fn merge_base(&self, repo_dir: &Path, base: &str, head: &str) -> GitResult<String> {
+        s(WorktreeManager::merge_base(self, repo_dir, base, head))
+    }
     fn file_contents(&self, repo_dir: &Path, sha: &str, path: &str) -> GitResult<Vec<u8>> {
         s(WorktreeManager::file_contents(self, repo_dir, sha, path))
     }
@@ -75,8 +79,8 @@ impl WorktreeProviding for WorktreeManager {
     fn ensure_existing_worktree(&self, pr: &PRDetail, local_clone: Option<&Path>) -> GitResult<Option<Worktree>> {
         s(WorktreeManager::ensure_existing_worktree(self, pr, local_clone))
     }
-    fn remove(&self, wt: &Worktree) -> GitResult<()> {
-        s(WorktreeManager::remove(self, wt))
+    fn remove_if_clean(&self, wt: &Worktree, pr_head: &str) -> GitResult<()> {
+        s(WorktreeManager::remove_if_clean(self, wt, pr_head))
     }
 }
 

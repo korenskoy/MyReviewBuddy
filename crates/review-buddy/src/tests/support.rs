@@ -47,6 +47,7 @@ pub struct FakeWorktrees {
     pub ensure_error: Mutex<Option<String>>,
     /// Unified diff returned by `diff_path`.
     pub path_diff: Mutex<String>,
+    pub path_diff_error: AtomicBool,
     pub file_contents_text: Mutex<String>,
     /// `git show` fails, e.g. the commit isn't fetched yet.
     pub file_contents_error: Mutex<Option<String>>,
@@ -66,6 +67,7 @@ impl FakeWorktrees {
             push_error: Mutex::new(None),
             ensure_error: Mutex::new(None),
             path_diff: Mutex::new(String::new()),
+            path_diff_error: AtomicBool::new(false),
             file_contents_text: Mutex::new((1..=300).map(|i| format!("content line {i}")).collect::<Vec<_>>().join("\n")),
             file_contents_error: Mutex::new(None),
             unknown_heads: Mutex::new(HashSet::new()),
@@ -145,9 +147,17 @@ impl WorktreeProviding for FakeWorktrees {
     }
     fn diff_path(&self, _repo_dir: &Path, _from: &str, _to: &str, path: &str) -> GitResult<Vec<u8>> {
         self.record(format!("diffPath:{path}"));
+        if self.path_diff_error.load(Ordering::SeqCst) {
+            return Err("could not compare commits".into());
+        }
         Ok(lock(&self.path_diff).clone().into_bytes())
     }
-    fn file_contents(&self, _repo_dir: &Path, _sha: &str, path: &str) -> GitResult<Vec<u8>> {
+    fn merge_base(&self, _repo_dir: &Path, base: &str, head: &str) -> GitResult<String> {
+        self.record(format!("mergeBase:{base}:{head}"));
+        Ok("merge-base".into())
+    }
+    fn file_contents(&self, _repo_dir: &Path, sha: &str, path: &str) -> GitResult<Vec<u8>> {
+        self.record(format!("blob:{sha}:{path}"));
         self.record(format!("fileContents:{path}"));
         if let Some(e) = lock(&self.file_contents_error).clone() {
             return Err(e);
@@ -165,8 +175,10 @@ impl WorktreeProviding for FakeWorktrees {
         self.record("ensureExisting");
         Ok(self.has_existing_worktree.load(Ordering::SeqCst).then(|| self.worktree()))
     }
-    fn remove(&self, _wt: &Worktree) -> GitResult<()> {
-        self.record("remove");
+    fn remove_if_clean(&self, wt: &Worktree, _pr_head: &str) -> GitResult<()> {
+        if self.local_commits(wt)?.is_empty() {
+            self.record("remove");
+        }
         Ok(())
     }
 }
@@ -301,6 +313,8 @@ impl ClaudeOneShotRunning for FakeOneShot {
 
 /// Delegates to `DemoGitHub` but can fail selected calls.
 pub struct FlakyGitHub {
+    pub fail_pull_request: AtomicBool,
+    pub fail_review_comment: AtomicBool,
     pub base: Arc<DemoGitHub>,
     pub fail_viewed: AtomicBool,
     pub fail_search: AtomicBool,
@@ -318,6 +332,8 @@ impl FlakyGitHub {
     pub fn new(base: Arc<DemoGitHub>) -> Self {
         FlakyGitHub {
             base,
+            fail_pull_request: AtomicBool::new(false),
+            fail_review_comment: AtomicBool::new(false),
             fail_viewed: AtomicBool::new(false),
             fail_search: AtomicBool::new(false),
             fail_resolve: AtomicBool::new(false),
@@ -341,6 +357,9 @@ impl GitHubAPI for FlakyGitHub {
         self.base.search(query)
     }
     fn pull_request(&self, pr: &PRRef) -> GitHubResult<PRDetail> {
+        if self.fail_pull_request.load(Ordering::SeqCst) {
+            return Err(test_error("reading PR failed"));
+        }
         self.base.pull_request(pr)
     }
     fn diff(&self, pr: &PRRef) -> GitHubResult<Vec<u8>> {
@@ -369,9 +388,15 @@ impl GitHubAPI for FlakyGitHub {
         self.base.start_review(id)
     }
     fn add_thread(&self, pr_id: &str, review_id: &str, anchor: &CodeAnchor, body: &str) -> GitHubResult<ReviewThread> {
+        if self.fail_review_comment.load(Ordering::SeqCst) {
+            return Err(test_error("adding thread failed"));
+        }
         self.base.add_thread(pr_id, review_id, anchor, body)
     }
     fn reply(&self, thread_id: &str, review_id: Option<&str>, body: &str) -> GitHubResult<ReviewComment> {
+        if review_id.is_some() && self.fail_review_comment.load(Ordering::SeqCst) {
+            return Err(test_error("adding reply failed"));
+        }
         self.base.reply(thread_id, review_id, body)
     }
     fn add_single_comment(&self, pr: &PRRef, commit: &str, anchor: &CodeAnchor, body: &str) -> GitHubResult<()> {

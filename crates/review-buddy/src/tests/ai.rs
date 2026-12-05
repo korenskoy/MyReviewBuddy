@@ -96,11 +96,17 @@ fn remap_moves_anchor_with_worktree_diff() {
     // Two lines inserted after line 5 → old line 13 is now 15.
     *h.worktrees.path_diff.lock().unwrap() = "--- a/x\n+++ b/x\n@@ -5,0 +6,2 @@\n+a\n+b\n".into();
     let t = seed_thread(&mut h, 13, &["something else".into()]);
-    h.act(|s| s.remap_discuss_threads());
+    h.s().remap_discuss_threads();
+    let jobs = h.take_jobs();
+    let mut latest = t.clone();
+    latest.session_id = Some("new-session".into());
+    h.s().update_discuss_thread(latest);
+    h.apply(jobs);
     let p0 = h.path(0);
     let s = h.s();
     assert_eq!(s.discuss_threads[&t.id].commit_sha, s.detail.as_ref().unwrap().head_oid);
     assert_eq!(s.discuss_threads[&t.id].anchor.start_line, 15);
+    assert_eq!(s.discuss_threads[&t.id].session_id.as_deref(), Some("new-session"));
     assert!(h.worktrees.calls().contains(&format!("diffPath:{p0}")));
 }
 
@@ -123,6 +129,17 @@ fn remap_marks_outdated_when_line_changed() {
 fn remap_without_worktree_leaves_thread() {
     let mut h = Harness::new();
     h.load();
+    let t = seed_thread(&mut h, 13, &["different".into()]);
+    h.act(|s| s.remap_discuss_threads());
+    assert_eq!(h.s().discuss_threads[&t.id].commit_sha, "oldsha");
+}
+
+#[test]
+fn remap_does_not_move_the_pin_if_git_diff_fails() {
+    let mut h = Harness::new();
+    h.load();
+    h.ensure_worktree().unwrap();
+    h.worktrees.path_diff_error.store(true, Ordering::SeqCst);
     let t = seed_thread(&mut h, 13, &["different".into()]);
     h.act(|s| s.remap_discuss_threads());
     assert_eq!(h.s().discuss_threads[&t.id].commit_sha, "oldsha");
@@ -288,7 +305,7 @@ fn last_message(h: &mut Harness, id: &str) -> (Role, String) {
 #[test]
 fn first_message_wraps_context_then_raw() {
     let (mut h, id) = setup();
-    // Surrounding code is read from the worktree.
+    // Even if the worktree differs, the prompt uses only the pinned Git blob.
     let p0 = h.path(0);
     let path = h.worktrees.dir.join(&p0);
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -301,7 +318,11 @@ fn first_message_wraps_context_then_raw() {
     assert!(sent[0].contains("<review_context>"));
     assert!(sent[0].contains("Why is this here?"));
     assert!(sent[0].contains(&p0));
-    assert!(sent[0].contains("13\tsrc 13"));
+    assert!(sent[0].contains("\ncontent line 13\n"));
+    assert!(sent[0].contains("13\tcontent line 13"));
+    assert!(!sent[0].contains("src 13"));
+    let sha = h.s().discuss_threads[&id].commit_sha.clone();
+    assert_eq!(h.worktrees.count(&format!("blob:{sha}:{p0}")), 1);
     assert!(session.turn_active());
     assert!(session.config.append_system_prompt.as_deref().unwrap_or("").contains("Review Buddy"));
     assert_eq!(session.config.cwd, h.worktrees.dir);
@@ -320,10 +341,39 @@ fn first_message_wraps_context_then_raw() {
 
     send(&mut h, &id, "And then?");
     assert_eq!(session.sent().len(), 2);
-    assert_eq!(session.sent()[1], "And then?");
+    assert_eq!(session.sent()[1], "Question:\nAnd then?");
     assert_eq!(h.sessions.count(), 1); // same process reused
     send(&mut h, &id, "   ");
     assert_eq!(session.sent().len(), 2);
+}
+
+#[test]
+fn discuss_left_uses_pinned_merge_base_and_old_path() {
+    let (mut h, _) = setup();
+    let head = h.s().detail.as_ref().unwrap().head_oid.clone();
+    let path = h.path(0);
+    let id = h.act(|s| s.start_discuss(Some(CodeAnchor::new(path, DiffSide::Left, 2, 2)), None)).unwrap();
+    let mut thread = h.s().discuss_threads[&id].clone();
+    assert_eq!(thread.left_head_sha.as_deref(), Some(head.as_str()));
+    thread.old_path = Some("old-name".into());
+    let base = thread.commit_sha.clone();
+    h.s().update_discuss_thread(thread);
+    h.s().detail.as_mut().unwrap().head_oid = "not-the-anchor-head".into();
+    send(&mut h, &id, "What changed?");
+    assert_eq!(h.worktrees.count(&format!("mergeBase:{base}:{head}")), 1);
+    assert_eq!(h.worktrees.count("blob:merge-base:old-name"), 1);
+    let prompt = &h.sessions.get(0).sent()[0];
+    assert!(prompt.contains("Selected: old-name lines 2-2"));
+    assert!(prompt.contains("2\tcontent line 2"));
+}
+
+#[test]
+fn discuss_never_falls_back_to_checkout_when_git_cannot_read_the_blob() {
+    let (mut h, id) = setup();
+    *h.worktrees.file_contents_error.lock().unwrap() = Some("missing blob".into());
+    send(&mut h, &id, "Explain it.");
+    assert_eq!(h.sessions.count(), 0);
+    assert_eq!(last_message(&mut h, &id), (Role::Error, "missing blob".into()));
 }
 
 #[test]
@@ -411,13 +461,21 @@ fn fix_it_commits_new_commits() {
     h.worktrees.set_commits(vec![commit("old1", "earlier")]);
     h.act(|s| s.refresh_git_state(false));
     h.ctl(&id, |c, s| c.fix_it(s));
-    assert_eq!(s.sent().last().map(String::as_str), Some(prompts::FIX_INSTRUCTION));
+    assert!(s.terminated.load(Ordering::SeqCst));
+    let writer = h.sessions.get(1);
+    assert_eq!(writer.config.permission_mode, "dontAsk");
+    assert_eq!(writer.config.resume_session_id, None);
+    assert!(writer.sent()[0].contains("Found it."));
+    assert!(writer.sent()[0].ends_with(prompts::FIX_INSTRUCTION));
+    s.emit(SessionOutput::Exited { status: 1, stderr: "late event".into() });
+    h.drain();
+    assert!(h.controller(&id).is_fixing());
     assert_eq!(h.s().fix_status(&id).unwrap().status, FixStatus::Running);
     assert!(h.controller(&id).is_fixing());
     // The agent commits: HEAD moves and a new commit appears on top.
     h.worktrees.set_head("new1");
     h.worktrees.set_commits(vec![commit("new1", "fix"), commit("base", "earlier")]);
-    s.reply("Committed.", "sess-1");
+    writer.reply("Committed.", "fix-session");
     h.drain();
     let f = h.s().fix_status(&id).unwrap().clone();
     assert_eq!(f.status, FixStatus::Committed);
@@ -425,6 +483,13 @@ fn fix_it_commits_new_commits() {
     assert_eq!(h.s().discuss_threads[&id].fix_commits, ["new1"]);
     assert_eq!(h.s().local_commits.len(), 2);
     assert!(!h.controller(&id).is_fixing());
+    assert!(writer.terminated.load(Ordering::SeqCst));
+    assert!(h.s().discuss_threads[&id].session_id.is_none());
+    send(&mut h, &id, "Explain the fix.");
+    let reader = h.sessions.get(2);
+    assert_eq!(reader.config.permission_mode, "plan");
+    assert_eq!(reader.config.resume_session_id, None);
+    assert!(reader.sent()[0].contains("Committed."));
 }
 
 #[test]
@@ -436,7 +501,7 @@ fn fix_it_without_commit_fails() {
     h.drain();
     assert!(!h.controller(&id).is_running());
     h.ctl(&id, |c, s| c.fix_it(s));
-    s.reply("I could not fix it.", "sess-1");
+    h.sessions.get(1).reply("I could not fix it.", "fix-session");
     h.drain();
     let f = h.s().fix_status(&id).unwrap().clone();
     assert_eq!(f.status, FixStatus::Failed);
@@ -458,12 +523,15 @@ fn second_fix_is_queued_until_first_finishes() {
     h.ctl(&id2, |c, s| c.fix_it(s));
     assert_eq!(h.s().fix_status(&id1).unwrap().status, FixStatus::Running);
     assert_eq!(h.s().fix_status(&id2).unwrap().status, FixStatus::Queued);
-    assert_ne!(h.sessions.get(1).sent().last().map(String::as_str), Some(prompts::FIX_INSTRUCTION));
+    assert_eq!(h.sessions.count(), 3); // two readers, first writer
+    h.act(|s| s.refresh());
+    assert_eq!(h.s().fix_status(&id1).unwrap().status, FixStatus::Running);
+    assert_eq!(h.s().fix_status(&id2).unwrap().status, FixStatus::Queued);
     h.worktrees.set_head("x1");
     h.worktrees.set_commits(vec![commit("x1", "fix")]);
-    h.sessions.get(0).reply("done", "s1");
+    h.sessions.get(2).reply("done", "fix1");
     h.drain();
-    assert_eq!(h.sessions.get(1).sent().last().map(String::as_str), Some(prompts::FIX_INSTRUCTION));
+    assert!(h.sessions.get(3).sent()[0].ends_with(prompts::FIX_INSTRUCTION));
     assert_eq!(h.s().fix_status(&id2).unwrap().status, FixStatus::Running);
 }
 

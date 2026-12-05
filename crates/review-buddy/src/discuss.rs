@@ -16,7 +16,7 @@ pub struct DiscussController {
     pub draft_state: TaskState,
     pub input: String,
     pub wants_focus: bool,
-    session: Option<Box<dyn ClaudeSessionApi>>,
+    session: Option<(String, Box<dyn ClaudeSessionApi>)>,
     /// Set while a "Fix it" turn is running: (request id, HEAD before the fix).
     fix_baseline: Option<(String, String)>,
 }
@@ -39,7 +39,7 @@ impl DiscussController {
         self.reducer.messages()
     }
     pub fn is_running(&self) -> bool {
-        self.reducer.is_running() || self.status.is_some()
+        self.reducer.is_running() || self.status.is_some() || self.is_fixing()
     }
     pub fn is_fixing(&self) -> bool {
         self.fix_baseline.is_some()
@@ -48,63 +48,80 @@ impl DiscussController {
     // MARK: Sending
 
     pub fn send(&mut self, pr: &mut PRStore, raw: &str) {
-        let text = raw.trim().to_string();
-        if text.is_empty() {
-            return;
+        if !self.is_running() && !raw.trim().is_empty() {
+            self.send_turn(pr, raw.trim());
         }
+    }
+
+    fn send_turn(&mut self, pr: &mut PRStore, text: &str) {
         let (Some(thread), Some(detail)) = (pr.discuss_threads.get(&self.thread_id).cloned(), pr.detail.clone()) else { return };
-        let first = self.reducer.messages().is_empty() && self.reducer.session_id().is_none();
-        self.reducer.user_sent(&text, None);
+        let first = self.reducer.session_id().is_none();
+        let prompt_text = if first { self.with_transcript(text) } else { format!("Question:\n{text}") };
+        self.reducer.user_sent(text, None);
         self.save(pr);
         self.status = Some("Preparing checkout…".into());
-        // Gathered now, on the UI thread; the surrounding lines are read in the worker.
-        let selected = pr.lines_for(&thread.anchor);
         let on_file: Vec<ReviewThread> = pr.threads.values().filter(|t| t.path == thread.anchor.path).cloned().collect();
         let others: Vec<ReviewThread> = pr.threads.values().filter(|t| t.path != thread.anchor.path).cloned().collect();
         let tid = self.thread_id.clone();
         pr.ensure_worktree_then(move |s, wt| {
-            let wt = match wt {
-                Ok(w) => w,
-                Err(e) => {
-                    s.with_controller(&tid, |c, s| {
-                        c.status = None;
-                        c.reducer.process_exited(-1, &e);
-                        c.save(s);
-                    });
-                    return;
-                }
-            };
             let env = s.env();
-            let base_oid = detail.base_oid.clone();
             s.spawner.spawn(move || {
-                let prompt = if first {
-                    let surrounding = surrounding(&env, &wt, &thread.anchor, &base_oid);
-                    prompts::discuss_context(&detail, &thread.anchor, &selected, surrounding.as_deref(), &on_file, &others, &text)
-                } else {
-                    text
-                };
+                let r = wt.and_then(|wt| {
+                    let prompt = if first {
+                        let (anchor, sha, selected, surrounding) = anchored_context(&env, &wt, &thread)?;
+                        prompts::discuss_context(&detail, &anchor, &sha, &selected, Some(&surrounding), &on_file, &others, &prompt_text)
+                    } else {
+                        prompt_text
+                    };
+                    Ok((wt, prompt))
+                });
                 with_pr(&env.pr_ref, move |s| {
                     s.with_controller(&tid, |c, s| {
                         c.status = None;
-                        let r = c.start_session_if_needed(s, &wt, &detail).and_then(|_| {
-                            let sess = c.session.as_ref().unwrap();
+                        let r = r.and_then(|(wt, prompt)| {
+                            c.start_session_if_needed(s, &wt, &detail).map_err(|e| e.to_string())?;
+                            let (_, sess) = c.session.as_ref().unwrap();
                             sess.set_turn_active(true);
-                            sess.send(&prompt)
+                            sess.send(&prompt).map_err(|e| e.to_string())
                         });
                         if let Err(e) = r {
-                            c.reducer.process_exited(-1, &e.to_string());
-                            c.save(s);
+                            c.fail_turn(s, &e);
                         }
                     });
+                    s.run_next_queued_fix();
                 })
             });
         });
     }
 
+    fn with_transcript(&self, question: &str) -> String {
+        let mut history = String::new();
+        for m in self.messages() {
+            let speaker = match m.role {
+                Role::User => "Reviewer",
+                Role::Assistant => "Assistant",
+                _ => continue,
+            };
+            history.push_str(&format!("{speaker}: {}\n", m.text));
+        }
+        format!("Previous discussion:\n{history}\nQuestion:\n{question}")
+    }
+
+    fn fail_turn(&mut self, pr: &mut PRStore, error: &str) {
+        self.reducer.process_exited(-1, error);
+        if let Some((id, _)) = self.fix_baseline.take() {
+            self.reset_session();
+            pr.mark_fix(&id, FixStatus::Failed, vec![], Some(error.into()));
+        }
+        self.save(pr);
+    }
+
     /// "Fix it": ask the agent to implement and commit what was discussed.
     pub fn fix_it(&mut self, pr: &mut PRStore) {
         let Some(thread) = pr.discuss_threads.get(&self.thread_id).cloned() else { return };
-        if self.is_running() {
+        if self.is_running() || pr.fix_status(&self.thread_id)
+            .is_some_and(|r| matches!(r.status, FixStatus::Queued | FixStatus::Running))
+        {
             return;
         }
         if pr.is_fix_running(&self.thread_id) {
@@ -120,29 +137,32 @@ impl DiscussController {
         let rid = request_id.to_string();
         pr.mark_fix(&rid, FixStatus::Running, vec![], None);
         self.status = Some("Preparing checkout…".into());
-        pr.ensure_worktree_then(move |s, wt| match wt {
-            Err(e) => {
-                s.mark_fix(&rid, FixStatus::Failed, vec![], Some(e));
-                s.with_controller(&tid, |c, _| c.status = None);
-            }
-            Ok(wt) => {
-                let env = s.env();
-                s.spawner.spawn(move || {
-                    let head = env.worktrees.as_ref().and_then(|w| w.head_sha(&wt).ok()).unwrap_or_default();
-                    with_pr(&env.pr_ref, move |s| {
-                        s.with_controller(&tid, |c, s| {
-                            c.status = None;
-                            c.fix_baseline = Some((rid, head));
-                            c.send(s, prompts::FIX_INSTRUCTION);
-                        });
-                    })
+        pr.ensure_worktree_then(move |s, wt| {
+            let env = s.env();
+            s.spawner.spawn(move || {
+                let head = wt.and_then(|wt| {
+                    env.worktrees.as_ref().ok_or("git was not found")?.head_sha(&wt)
                 });
-            }
+                with_pr(&env.pr_ref, move |s| {
+                    s.with_controller(&tid, |c, s| {
+                        c.status = None;
+                        match head {
+                            Ok(head) => {
+                                c.reset_session();
+                                c.fix_baseline = Some((rid, head));
+                                c.send_turn(s, prompts::FIX_INSTRUCTION);
+                            }
+                            Err(e) => s.mark_fix(&rid, FixStatus::Failed, vec![], Some(e)),
+                        }
+                    });
+                    s.run_next_queued_fix();
+                })
+            });
         });
     }
 
     pub fn stop(&mut self, pr: &mut PRStore) {
-        if let Some(s) = &self.session {
+        if let Some((_, s)) = &self.session {
             s.interrupt();
         }
         self.reducer.interrupted();
@@ -160,17 +180,8 @@ impl DiscussController {
         };
         self.draft_state = TaskState::Running("Drafting comment…".into());
         let session_id = self.reducer.session_id().map(str::to_string);
-        let mut prompt = prompts::draft_comment(&thread.anchor);
-        if session_id.is_none() {
-            // No session yet: include the visible transcript.
-            let t: Vec<String> = self
-                .messages()
-                .iter()
-                .filter(|m| m.role == Role::User || m.role == Role::Assistant)
-                .map(|m| format!("{}: {}", if m.role == Role::User { "user" } else { "assistant" }, m.text))
-                .collect();
-            prompt = format!("{}\n\n{}", t.join("\n\n"), prompt);
-        }
+        let prompt = prompts::draft_comment(&thread.anchor);
+        let prompt = if session_id.is_none() { self.with_transcript(&prompt) } else { prompt };
         let model = pr.services.claude_model();
         let tid = self.thread_id.clone();
         pr.ensure_worktree_then(move |s, wt| {
@@ -181,12 +192,11 @@ impl DiscussController {
                     return;
                 }
             };
-            let mut cfg = ClaudeConfig::new(claude, wt.path.clone());
+            let mut cfg = ClaudeConfig::discuss(claude, wt.path.clone(), false);
             cfg.fork_session = session_id.is_some();
             cfg.resume_session_id = session_id;
             cfg.append_system_prompt = Some(prompts::system_prompt(&detail));
             cfg.model = model;
-            cfg.permission_mode = "plan".into();
             let env = s.env();
             s.spawner.spawn(move || {
                 let r = env.one_shot.run(&cfg, &prompt);
@@ -212,37 +222,40 @@ impl DiscussController {
             return Ok(());
         }
         let claude = pr.services.claude_path.clone().ok_or(ClaudeError::NotInstalled)?;
-        let mut cfg = ClaudeConfig::new(claude, wt.path.clone());
+        let mut cfg = ClaudeConfig::discuss(claude, wt.path.clone(), self.is_fixing());
         cfg.resume_session_id = self.reducer.session_id().map(str::to_string);
         cfg.append_system_prompt = Some(prompts::system_prompt(detail));
         cfg.model = pr.services.claude_model();
         let spawner = pr.spawner.clone();
         let r = pr.pr_ref.clone();
         let tid = self.thread_id.clone();
+        let token = new_id();
+        let token_for_sink = token.clone();
         let sink = Box::new(move |out: SessionOutput| {
             let tid = tid.clone();
-            spawner.post(with_pr(&r, move |s| s.handle_session_output(&tid, out)));
+            let token = token_for_sink.clone();
+            spawner.post(with_pr(&r, move |s| s.handle_session_output(&tid, &token, out)));
         });
-        self.session = Some((pr.services.make_session)(cfg, sink));
+        self.session = Some((token, (pr.services.make_session)(cfg, sink)));
         Ok(())
     }
 
-    pub fn handle(&mut self, pr: &mut PRStore, out: SessionOutput) {
+    pub fn handle(&mut self, pr: &mut PRStore, token: &str, out: SessionOutput) {
+        if !self.session.as_ref().is_some_and(|(active, _)| active == token) {
+            return;
+        }
         match out {
             SessionOutput::Event(ev) => {
                 self.reducer.apply(&ev);
                 match ev {
                     ClaudeEvent::Result(_) => {
-                        if let Some(s) = &self.session {
+                        if let Some((_, s)) = &self.session {
                             s.set_turn_active(false);
                         }
-                        self.save(pr);
-                        if self.fix_baseline.is_some() {
+                        if self.is_fixing() {
                             self.finish_fix(pr);
-                        } else {
-                            // The agent may have pushed (asked to, despite the prompt).
-                            pr.refresh_if_pushed_from_checkout();
                         }
+                        self.save(pr);
                     }
                     ClaudeEvent::Assistant { .. } => self.save(pr),
                     _ => {}
@@ -251,16 +264,17 @@ impl DiscussController {
             SessionOutput::Exited { status, stderr } => {
                 self.reducer.process_exited(status, &stderr);
                 self.session = None;
-                self.save(pr);
-                if self.fix_baseline.is_some() {
+                if self.is_fixing() {
                     self.finish_fix(pr);
                 }
+                self.save(pr);
             }
         }
     }
 
     fn finish_fix(&mut self, pr: &mut PRStore) {
         let Some((request_id, before)) = self.fix_baseline.take() else { return };
+        self.reset_session();
         let tid = self.thread_id.clone();
         pr.refresh_git_state_then(false, move |s| {
             let env = s.env();
@@ -299,32 +313,51 @@ impl DiscussController {
     fn save(&self, pr: &mut PRStore) {
         let Some(mut t) = pr.discuss_threads.get(&self.thread_id).cloned() else { return };
         t.messages = self.reducer.messages().to_vec();
-        t.session_id = self.reducer.session_id().map(str::to_string);
+        t.session_id = if self.is_fixing() { None } else { self.reducer.session_id().map(str::to_string) };
         pr.update_discuss_thread(t);
     }
 
+    fn reset_session(&mut self) {
+        self.shutdown();
+        self.session = None;
+        self.reducer.clear_session_id();
+    }
+
     pub fn shutdown(&self) {
-        if let Some(s) = &self.session {
+        if let Some((_, s)) = &self.session {
             s.terminate();
         }
     }
 }
 
-/// ±20 lines around the anchor, numbered, from the worktree (new side) or base commit.
-fn surrounding(env: &crate::pr_store::Env, wt: &Worktree, anchor: &CodeAnchor, base_oid: &str) -> Option<String> {
-    let lines: Vec<String> = if anchor.side == DiffSide::Right {
-        let s = std::fs::read_to_string(wt.path.join(&anchor.path)).ok()?;
-        s.split('\n').map(str::to_string).collect()
-    } else {
-        let d = env.worktrees.as_ref()?.file_contents(&wt.repo_dir, base_oid, &anchor.path).ok()?;
-        split_lines(&d)
+/// Read the pinned blob, never a path in the checkout (which could be a symlink).
+fn anchored_context(
+    env: &crate::pr_store::Env, wt: &Worktree, thread: &DiscussThread,
+) -> Result<(CodeAnchor, String, Vec<String>, String), String> {
+    let git = env.worktrees.as_ref().ok_or("git was not found")?;
+    let mut anchor = thread.anchor.clone();
+    let sha = match anchor.side {
+        DiffSide::Right => thread.commit_sha.clone(),
+        DiffSide::Left => {
+            let head = thread.left_head_sha.as_deref().ok_or("The original left side is unknown. Start a new Discuss on these lines.")?;
+            if let Some(path) = &thread.old_path {
+                anchor.path = path.clone();
+            }
+            git.merge_base(&wt.repo_dir, &thread.commit_sha, head)?
+        }
     };
-    let lo = (anchor.start_line - 20).max(1);
-    let hi = (anchor.end_line + 20).min(lines.len() as i64);
-    if lo > hi {
-        return None;
+    let data = git.file_contents(&wt.repo_dir, &sha, &anchor.path)?;
+    let lines = split_lines(&data);
+    let start = anchor.start_line;
+    let end = anchor.end_line;
+    if start < 1 || end < start || end > lines.len() as i64 {
+        return Err("The selected lines are not present in the anchored commit.".into());
     }
-    Some((lo..=hi).map(|n| format!("{}\t{}", n, lines[n as usize - 1])).collect::<Vec<_>>().join("\n"))
+    let selected = lines[start as usize - 1..end as usize].to_vec();
+    let lo = (start - 20).max(1);
+    let hi = end.saturating_add(20).min(lines.len() as i64);
+    let surrounding = (lo..=hi).map(|n| format!("{n}\t{}", lines[n as usize - 1])).collect::<Vec<_>>().join("\n");
+    Ok((anchor, sha, selected, surrounding))
 }
 
 pub fn clean_draft(s: &str) -> String {
