@@ -1,0 +1,203 @@
+use std::sync::atomic::Ordering;
+
+use gpui::{Modifiers, Render, TestAppContext, VisualTestContext};
+
+use crate::tests::support::{Harness, Opts};
+
+use super::*;
+
+struct ReviewHarness {
+    root: Entity<ReviewBuddyWindow>,
+    view: ViewState,
+    block: InlineBlockRef,
+    _observe: Subscription,
+    _wake: async_channel::Sender<()>,
+}
+
+impl Render for ReviewHarness {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.root.update(cx, |root, cx| {
+            if root.state.ui.show_submit_review {
+                render(&mut self.view, &mut root.state, window, cx)
+            } else {
+                render_inline_block(
+                    &mut self.view,
+                    &self.block,
+                    root.state.current_pr().unwrap(),
+                    window,
+                    cx,
+                )
+            }
+        })
+    }
+}
+
+fn draw(cx: &mut VisualTestContext) {
+    cx.update(|window, app| {
+        window.draw(app).clear();
+    });
+}
+
+fn click(cx: &mut VisualTestContext, button: &'static str) {
+    draw(cx);
+    let bounds = cx.debug_bounds(button).unwrap_or_else(|| panic!("missing button {button}"));
+    cx.simulate_mouse_move(bounds.center(), None, Modifiers::none());
+    cx.simulate_click(bounds.center(), Modifiers::none());
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn review_widgets_save_rejected_drafts_and_control_github_mutations(cx: &mut TestAppContext) {
+    cx.update(TextEditor::bind_keys);
+    let prompts = cx.clone();
+    let mut fixture = Harness::with(Opts { flaky: true, ..Default::default() });
+    fixture.load();
+    let path = fixture.path(0);
+    let deletion = fixture.s().files()[0]
+        .lines
+        .iter()
+        .find(|line| line.kind == review_buddy_core::LineKind::Deletion)
+        .unwrap()
+        .old_line;
+    let anchor = CodeAnchor::new(path, DiffSide::Left, i64::from(deletion), i64::from(deletion));
+    fixture.s().start_comment(Some(anchor.clone()), "first", None);
+    let id = fixture.s().composers.keys().next().unwrap().clone();
+    let block =
+        InlineBlockRef::new(id.clone(), InlineBlockKind::Composer, anchor.side, anchor.end_line);
+    let flaky = fixture.flaky.clone().unwrap();
+    let demo = fixture.demo.clone();
+    let spare = AppState::new(fixture.services.clone(), fixture.app.spawner.clone());
+    let app = std::mem::replace(&mut fixture.app, spare);
+    let jobs = &fixture.rx;
+    let (wrapper, cx) = cx.add_window_view(move |window, cx| {
+        let (wake, idle) = async_channel::bounded(1);
+        let (_, unused_jobs) = crate::rt::Spawner::inline();
+        let root = cx.new(|cx| ReviewBuddyWindow::new(app, unused_jobs, idle, false, window, cx));
+        let observe = cx.observe(&root, |_, _, cx| cx.notify());
+        ReviewHarness { root, view: ViewState::default(), block, _observe: observe, _wake: wake }
+    });
+    let root = wrapper.read_with(cx, |wrapper, _| wrapper.root.clone());
+    let drain = |cx: &mut VisualTestContext| {
+        root.update(cx, |root, cx| {
+            while let Ok(job) = jobs.try_recv() {
+                job(&mut root.state);
+            }
+            cx.notify();
+        });
+        cx.run_until_parked();
+    };
+    draw(cx);
+    cx.run_until_parked();
+    draw(cx);
+    cx.simulate_keystrokes("enter s e c o n d");
+    let with_newline = "first\nsecond";
+    root.read_with(cx, |root, _| {
+        assert_eq!(root.state.current_pr().unwrap().composers[&id].text, with_newline);
+    });
+    click(cx, "insert-suggestion");
+    let with_suggestion = root.read_with(cx, |root, _| {
+        let draft = &root.state.current_pr().unwrap().composers[&id];
+        let expected =
+            format!("{with_newline}\n{}", MarkdownParser::suggestion_template(&draft.anchor_lines));
+        assert_eq!(draft.text, expected);
+        expected
+    });
+    flaky.fail_review_comment.store(true, Ordering::SeqCst);
+    click(cx, "submit-composer");
+    drain(cx);
+    root.read_with(cx, |root, _| {
+        let store = root.state.current_pr().unwrap();
+        assert_eq!(store.composers[&id].text, with_suggestion);
+        assert!(store.composers[&id].error.as_ref().unwrap().contains("adding thread failed"));
+        assert!(store.pending_review_id.is_some());
+    });
+    assert_eq!(demo.calls().iter().filter(|call| *call == "startReview").count(), 1);
+    flaky.fail_review_comment.store(false, Ordering::SeqCst);
+    click(cx, "review-text-editor");
+    draw(cx);
+    let submit_key = if cfg!(target_os = "macos") { "cmd-enter" } else { "ctrl-enter" };
+    cx.simulate_keystrokes(submit_key);
+    drain(cx);
+    root.update(cx, |root, cx| {
+        let store = root.state.current_pr_mut().unwrap();
+        assert!(!store.composers.contains_key(&id));
+        assert!(store.threads.values().any(|thread| thread.path == anchor.path
+            && thread.side == anchor.side
+            && thread.line == Some(anchor.end_line)
+            && thread.comments.iter().any(|c| c.body == with_suggestion && c.is_pending)));
+        store.update_review_body("Summary stays until published".into());
+        root.state.ui.show_submit_review = true;
+        cx.notify();
+    });
+    click(cx, "discard-review");
+    prompts.simulate_prompt_answer("Cancel");
+    cx.run_until_parked();
+    drain(cx);
+    assert!(!demo.calls().iter().any(|call| call == "deleteReview"));
+    root.read_with(cx, |root, _| {
+        assert_eq!(root.state.current_pr().unwrap().pending_comment_count(), 1)
+    });
+
+    click(cx, "APPROVE");
+    root.read_with(cx, |root, _| {
+        assert_eq!(root.state.current_pr().unwrap().review_event, Some(ReviewEvent::Approve))
+    });
+    click(cx, "submit-review");
+    drain(cx);
+    root.read_with(cx, |root, _| {
+        let store = root.state.current_pr().unwrap();
+        assert!(
+            store.review_body.is_empty(),
+            "state: {:?}, calls: {:?}",
+            store.submit_state,
+            demo.calls()
+        );
+        assert_eq!(store.banner.as_deref(), Some("Approved ✓"));
+    });
+    assert!(demo.calls().iter().any(|call| call == "submitReview:APPROVE"));
+
+    let open_draft = |cx: &mut VisualTestContext, text: &str| {
+        let id = root.update(cx, |root, cx| {
+            root.state.ui.show_submit_review = false;
+            let store = root.state.current_pr_mut().unwrap();
+            store.start_comment(Some(anchor.clone()), text, None);
+            cx.notify();
+            store.composers.keys().next().unwrap().clone()
+        });
+        wrapper.update(cx, |wrapper, cx| {
+            wrapper.block.id = id;
+            cx.notify();
+        });
+    };
+    open_draft(cx, "Public immediately");
+    click(cx, "publish-single");
+    drain(cx);
+    root.read_with(cx, |root, _| {
+        let store = root.state.current_pr().unwrap();
+        assert!(store.pending_review_id.is_none());
+        assert!(store
+            .threads
+            .values()
+            .flat_map(|t| &t.comments)
+            .any(|c| c.body == "Public immediately" && !c.is_pending));
+    });
+
+    open_draft(cx, "To be discarded");
+    click(cx, "submit-composer");
+    drain(cx);
+    root.update(cx, |root, cx| {
+        root.state.current_pr_mut().unwrap().update_review_body("Keep local summary".into());
+        root.state.ui.show_submit_review = true;
+        cx.notify();
+    });
+    click(cx, "discard-review");
+    prompts.simulate_prompt_answer("Discard pending review");
+    cx.run_until_parked();
+    drain(cx);
+    root.read_with(cx, |root, _| {
+        let store = root.state.current_pr().unwrap();
+        assert_eq!(store.pending_comment_count(), 0);
+        assert_eq!(store.review_body, "Keep local summary");
+    });
+    assert!(demo.calls().iter().any(|call| call == "deleteReview"));
+}

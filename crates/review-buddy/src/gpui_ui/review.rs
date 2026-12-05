@@ -1,0 +1,787 @@
+use std::collections::HashMap;
+
+use gpui::{
+    div, prelude::*, AnyElement, ClipboardItem, Context, Div, Entity, FontWeight, PromptLevel,
+    SharedString, Stateful, Subscription, Window,
+};
+use review_buddy_core::{
+    diff::layout::{InlineBlockKind, InlineBlockRef},
+    review::markdown::MarkdownParser,
+    CodeAnchor, DiffSide, PRRef, ReviewEvent, ReviewThread,
+};
+
+use crate::{
+    app::AppState,
+    pr_store::{Composer, ComposerKind, PRStore, TaskState},
+};
+
+use super::{
+    controls::{button, ButtonKind, Palette},
+    settings::font::CodeTypography,
+    shell::ReviewBuddyWindow,
+    text_editor::{TextEditor, TextEditorEvent},
+};
+
+#[path = "review_markdown.rs"]
+pub(crate) mod markdown;
+
+#[cfg(all(test, feature = "gpui-test-support"))]
+#[path = "review_tests.rs"]
+mod tests;
+
+#[derive(Default)]
+pub(crate) struct ViewState {
+    pr: Option<PRRef>,
+    body: Option<EditorSlot>,
+    composers: HashMap<String, EditorSlot>,
+}
+
+struct EditorSlot {
+    editor: Entity<TextEditor>,
+    _subscription: Subscription,
+}
+
+impl ViewState {
+    fn sync_pr(&mut self, store: &PRStore) {
+        if self.pr.as_ref() != Some(&store.pr_ref) {
+            self.pr = Some(store.pr_ref.clone());
+            self.body = None;
+            self.composers.clear();
+        }
+    }
+}
+
+fn action(
+    id: &'static str,
+    label: &'static str,
+    kind: ButtonKind,
+    p: Palette,
+    store: &PRStore,
+    cx: &Context<ReviewBuddyWindow>,
+    on_click: impl Fn(&mut PRStore) + 'static,
+) -> Stateful<Div> {
+    let pr = store.pr_ref.clone();
+    button(id, label, kind, p).debug_selector(|| id.to_owned()).on_click(cx.listener(
+        move |root, _, _, cx| {
+            if let Some(store) = active_store(&mut root.state, &pr) {
+                on_click(store);
+                cx.notify();
+            }
+        },
+    ))
+}
+
+fn active_store<'a>(app: &'a mut AppState, pr: &PRRef) -> Option<&'a mut PRStore> {
+    (app.current.as_ref() == Some(pr)).then(|| app.prs.get_mut(pr)).flatten()
+}
+
+fn stack() -> Div {
+    div().w_full().min_w_0().flex().flex_col().gap_2()
+}
+
+fn bar() -> Div {
+    div().flex().flex_wrap().items_center().gap_2()
+}
+
+fn submit_hint(p: Palette) -> Div {
+    div().text_color(p.muted).child(if cfg!(target_os = "macos") { "⌘↵" } else { "Ctrl+Enter" })
+}
+
+fn card(p: Palette) -> Div {
+    stack().p_3().border_1().border_color(p.border).rounded_md().bg(p.panel).text_color(p.text)
+}
+
+fn copy_button(id: &'static str, label: &'static str, value: &str, p: Palette) -> Stateful<Div> {
+    let value = value.to_owned();
+    button(id, label, ButtonKind::Normal, p).on_click(move |_, _, cx| {
+        cx.write_to_clipboard(ClipboardItem::new_string(value.clone()));
+    })
+}
+
+fn thread_anchor(thread: &ReviewThread) -> Option<CodeAnchor> {
+    let line = thread.line.or(thread.original_line)?;
+    Some(CodeAnchor::new(thread.path.clone(), thread.side, thread.start_line.unwrap_or(line), line))
+}
+
+fn location(anchor: &CodeAnchor) -> String {
+    let side = if anchor.side == DiffSide::Left { "base" } else { "head" };
+    if anchor.is_multiline() {
+        format!("{} · {side} {}–{}", anchor.path, anchor.start_line, anchor.end_line)
+    } else {
+        format!("{} · {side} {}", anchor.path, anchor.start_line)
+    }
+}
+
+pub(crate) fn render_inline_block(
+    view: &mut ViewState,
+    block: &InlineBlockRef,
+    store: &PRStore,
+    window: &mut Window,
+    cx: &mut Context<ReviewBuddyWindow>,
+) -> AnyElement {
+    view.sync_pr(store);
+    let p = Palette::for_window(window);
+    match block.kind {
+        InlineBlockKind::Composer => {
+            let Some(draft) = store.composers.get(&block.id) else {
+                return div().into_any_element();
+            };
+            card(p).child(composer(view, store, draft, p, window, cx)).into_any_element()
+        }
+        InlineBlockKind::ReviewThread => {
+            let Some(thread) = store.threads.get(&block.id) else {
+                return div().into_any_element();
+            };
+            thread_card(view, store, thread, p, window, cx)
+        }
+        _ => div().into_any_element(),
+    }
+}
+
+fn thread_card(
+    view: &mut ViewState,
+    store: &PRStore,
+    thread: &ReviewThread,
+    p: Palette,
+    window: &mut Window,
+    cx: &mut Context<ReviewBuddyWindow>,
+) -> AnyElement {
+    let code = CodeTypography::from_settings(&store.services.settings(), window);
+    let status = match (thread.is_outdated, thread.is_resolved) {
+        (true, true) => "Outdated · Resolved",
+        (true, false) => "Outdated",
+        (false, true) => "Resolved",
+        _ => "Open conversation",
+    };
+    let mut panel = card(p).child(div().text_color(p.muted).child(status));
+    for comment in &thread.comments {
+        let mut tools = bar()
+            .child(div().font_weight(FontWeight::SEMIBOLD).child(format!("@{}", comment.author)))
+            .child(
+                div()
+                    .text_color(if comment.is_pending { p.accent } else { p.muted })
+                    .child(if comment.is_pending { "Pending review" } else { "Published" }),
+            );
+        let edit = store.composer_for_edit(&comment.id);
+        if comment.viewer_did_author && edit.is_none() {
+            let (thread_id, comment_id) = (thread.id.clone(), comment.id.clone());
+            tools = tools.child(action(
+                "edit-comment",
+                "Edit",
+                ButtonKind::Normal,
+                p,
+                store,
+                cx,
+                move |store| {
+                    if let Some(comment) = store
+                        .threads
+                        .get(&thread_id)
+                        .and_then(|thread| {
+                            thread
+                                .comments
+                                .iter()
+                                .find(|c| c.id == comment_id && c.viewer_did_author)
+                        })
+                        .cloned()
+                    {
+                        if store.composer_for_edit(&comment.id).is_none() {
+                            store.start_edit(&thread_id, &comment);
+                        }
+                    }
+                },
+            ));
+        }
+        if comment.viewer_did_author && !store.review_mutation_running() {
+            let (thread_id, comment_id) = (thread.id.clone(), comment.id.clone());
+            tools = tools.child(action(
+                "delete-comment",
+                "Delete comment",
+                ButtonKind::Normal,
+                p,
+                store,
+                cx,
+                move |store| {
+                    if !store.review_mutation_running()
+                        && store.threads.get(&thread_id).is_some_and(|thread| {
+                            thread
+                                .comments
+                                .iter()
+                                .any(|c| c.id == comment_id && c.viewer_did_author)
+                        })
+                    {
+                        store.delete_comment(&thread_id, &comment_id);
+                    }
+                },
+            ));
+        }
+        if let Some(url) = &comment.url {
+            tools = tools.child(copy_button("copy-comment-link", "Copy link", url, p));
+        }
+        let body = if let Some(edit) = edit {
+            composer(view, store, edit, p, window, cx)
+        } else {
+            markdown::render(&comment.body, p, &code, window)
+        };
+        panel = panel.child(
+            stack()
+                .id(SharedString::from(comment.id.clone()))
+                .border_b_1()
+                .border_color(p.border)
+                .pb_2()
+                .child(tools)
+                .child(body),
+        );
+    }
+    if let Some(reply) = store.composer_for_reply(&thread.id) {
+        panel = panel.child(composer(view, store, reply, p, window, cx));
+    } else {
+        let id = thread.id.clone();
+        panel = panel.child(
+            bar()
+                .child(action("reply", "Reply", ButtonKind::Normal, p, store, cx, move |store| {
+                    if store.threads.contains_key(&id) {
+                        store.start_reply(&id);
+                    }
+                }))
+                .when(!thread.is_pending(), |bar| {
+                    let id = thread.id.clone();
+                    let title = if thread.is_resolved {
+                        "Reopen conversation"
+                    } else {
+                        "Resolve conversation"
+                    };
+                    bar.child(action(
+                        "resolve",
+                        title,
+                        ButtonKind::Normal,
+                        p,
+                        store,
+                        cx,
+                        move |store| {
+                            if let Some(thread) = store.threads.get(&id) {
+                                store.set_resolved(&id, !thread.is_resolved);
+                            }
+                        },
+                    ))
+                }),
+        );
+    }
+    panel.into_any_element()
+}
+
+fn composer(
+    view: &mut ViewState,
+    store: &PRStore,
+    draft: &Composer,
+    p: Palette,
+    window: &mut Window,
+    cx: &mut Context<ReviewBuddyWindow>,
+) -> AnyElement {
+    // Drop editor entities for drafts that were published, discarded, or evicted.
+    view.composers.retain(|id, _| store.composers.contains_key(id));
+    let pr = store.pr_ref.clone();
+    let id = draft.id.clone();
+    let slot = view.composers.entry(id.clone()).or_insert_with(|| {
+        let editor = cx.new(|cx| TextEditor::new(draft.text.clone(), cx));
+        let target = id.clone();
+        let subscription = cx.subscribe(&editor, move |root, editor, event, cx| {
+            match event {
+                TextEditorEvent::Changed => {
+                    if let Some(store) = root.state.prs.get_mut(&pr) {
+                        store.update_composer(&target, editor.read(cx).value().to_owned());
+                    }
+                }
+                TextEditorEvent::Submit => {
+                    if let Some(store) = active_store(&mut root.state, &pr) {
+                        store.submit_composer(&target, false);
+                    }
+                }
+            }
+            cx.notify();
+        });
+        EditorSlot { editor, _subscription: subscription }
+    });
+    let editor = slot.editor.clone();
+    let stale = store.detached_draft(draft);
+    let can_submit = !stale && !draft.text.trim().is_empty() && !store.review_mutation_running();
+    editor.update(cx, |editor, cx| {
+        if editor.value() != draft.text {
+            editor.set_value(draft.text.clone(), cx);
+        }
+        editor.set_submit_enabled(can_submit, cx);
+        editor.set_read_only(draft.is_submitting, cx);
+    });
+    if draft.wants_focus {
+        let pr = store.pr_ref.clone();
+        let id = id.clone();
+        let focus = editor.clone();
+        cx.defer_in(window, move |root, window, cx| {
+            if let Some(c) =
+                active_store(&mut root.state, &pr).and_then(|store| store.composers.get_mut(&id))
+            {
+                c.wants_focus = false;
+                focus.read(cx).focus(window, cx);
+            }
+        });
+    }
+
+    let edit = matches!(draft.kind, ComposerKind::Edit { .. });
+    let pending = store.pending_review_id.is_some();
+    let primary_label = if edit {
+        "Update comment"
+    } else if pending {
+        "Add to pending review"
+    } else {
+        "Start pending review"
+    };
+    let label = match &draft.kind {
+        ComposerKind::NewThread(anchor) => location(anchor),
+        ComposerKind::Reply { .. } => "Reply".into(),
+        ComposerKind::Edit { .. } => "Edit comment".into(),
+    };
+    let mut tools = bar();
+    if can_submit {
+        let target = id.clone();
+        tools = tools
+            .child(action(
+                "submit-composer",
+                primary_label,
+                ButtonKind::Primary,
+                p,
+                store,
+                cx,
+                move |store| store.submit_composer(&target, false),
+            ))
+            .child(submit_hint(p));
+        if !edit && !pending {
+            let target = id.clone();
+            tools = tools.child(action(
+                "publish-single",
+                "Publish comment now",
+                ButtonKind::Normal,
+                p,
+                store,
+                cx,
+                move |store| {
+                    if store.pending_review_id.is_none() {
+                        store.submit_composer(&target, true);
+                    }
+                },
+            ));
+        }
+    }
+    if !draft.is_submitting {
+        if draft.anchor().is_some() && !draft.anchor_lines.is_empty() && !stale {
+            let suggestion = MarkdownParser::suggestion_template(&draft.anchor_lines);
+            let editor = editor.clone();
+            tools = tools.child(
+                button("insert-suggestion", "Insert suggestion", ButtonKind::Normal, p)
+                    .debug_selector(|| "insert-suggestion".into())
+                    .on_click(move |_, window, cx| {
+                        editor.update(cx, |editor, cx| {
+                            // A fenced block must start on its own line. Preserve the existing draft and anchor text verbatim.
+                            let mut value = editor.value().to_owned();
+                            if !value.is_empty() && !value.ends_with('\n') {
+                                value.push('\n');
+                            }
+                            editor.set_value("", cx);
+                            editor.insert(&(value + &suggestion), window, cx);
+                            editor.focus(window, cx);
+                        })
+                    }),
+            );
+        }
+        tools = tools.child(action(
+            "cancel-composer",
+            "Discard draft",
+            ButtonKind::Normal,
+            p,
+            store,
+            cx,
+            move |store| store.cancel_composer(&id),
+        ));
+    }
+    stack()
+        .id(SharedString::from(draft.id.clone()))
+        .child(div().text_color(p.muted).child(format!("Local draft · {label}")))
+        .when_some(draft.origin.clone(), |panel, origin| {
+            panel.child(div().text_color(p.muted).child(origin))
+        })
+        .when(stale, |panel| {
+            panel.child(
+                div()
+                    .text_color(p.danger)
+                    .child("Stale draft. Copy its text to a new draft after checking the diff."),
+            )
+        })
+        .child(editor)
+        .when(draft.is_submitting, |panel| {
+            panel.child(div().text_color(p.accent).child("Sending to GitHub…"))
+        })
+        .when_some(draft.error.clone(), |panel, error| {
+            panel.child(div().text_color(p.danger).child(error))
+        })
+        .child(tools)
+        .into_any_element()
+}
+
+fn selected_event(store: &PRStore) -> ReviewEvent {
+    let own = store.detail.as_ref().is_some_and(|d| d.author == d.viewer_login);
+    if own {
+        ReviewEvent::Comment
+    } else {
+        store.review_event.unwrap_or(ReviewEvent::Comment)
+    }
+}
+
+fn can_submit_review(store: &PRStore) -> bool {
+    !store.review_mutation_running()
+        && store.review_publish_problem().is_none()
+        && (selected_event(store) != ReviewEvent::Comment
+            || !store.review_body.trim().is_empty()
+            || store.pending_comment_count() > 0)
+}
+
+fn submit_review(store: &mut PRStore) {
+    if can_submit_review(store) {
+        store.submit_review(selected_event(store), |_, _| {});
+    }
+}
+
+pub(crate) fn render(
+    view: &mut ViewState,
+    app: &mut AppState,
+    window: &mut Window,
+    cx: &mut Context<ReviewBuddyWindow>,
+) -> AnyElement {
+    let Some(store) = app.current_pr().filter(|_| app.ui.show_submit_review) else {
+        return div().into_any_element();
+    };
+    view.sync_pr(store);
+    let p = Palette::for_window(window);
+    let pr = store.pr_ref.clone();
+    let first_open = view.body.is_none();
+    let slot = view.body.get_or_insert_with(|| {
+        let editor = cx.new(|cx| TextEditor::new(store.review_body.clone(), cx));
+        let subscription = cx.subscribe(&editor, move |root, editor, event, cx| {
+            match event {
+                TextEditorEvent::Changed => {
+                    if let Some(store) = root.state.prs.get_mut(&pr) {
+                        store.update_review_body(editor.read(cx).value().to_owned());
+                    }
+                }
+                TextEditorEvent::Submit => {
+                    if root.state.ui.show_submit_review {
+                        if let Some(store) = active_store(&mut root.state, &pr) {
+                            submit_review(store);
+                        }
+                    }
+                }
+            }
+            cx.notify();
+        });
+        EditorSlot { editor, _subscription: subscription }
+    });
+    let ready = can_submit_review(store);
+    slot.editor.update(cx, |editor, cx| {
+        if editor.value() != store.review_body {
+            editor.set_value(store.review_body.clone(), cx);
+        }
+        editor.set_read_only(store.review_mutation_running(), cx);
+        editor.set_submit_enabled(ready, cx);
+    });
+    if first_open {
+        let editor = slot.editor.clone();
+        cx.defer_in(window, move |root, window, cx| {
+            if root.state.ui.show_submit_review {
+                editor.read(cx).focus(window, cx);
+            }
+        });
+    }
+
+    let own = store.detail.as_ref().is_some_and(|d| d.author == d.viewer_login);
+    let mut choices = bar();
+    if store.review_mutation_running() {
+        choices = choices.child(div().text_color(p.muted).child(selected_event(store).title()));
+    } else {
+        for event in ReviewEvent::ALL {
+            if event != ReviewEvent::Comment && own {
+                continue;
+            }
+            let kind = if event == selected_event(store) {
+                ButtonKind::Selected
+            } else {
+                ButtonKind::Normal
+            };
+            choices = choices.child(action(
+                event.as_str(),
+                event.title(),
+                kind,
+                p,
+                store,
+                cx,
+                move |store| {
+                    if !store.review_mutation_running() {
+                        store.review_event = Some(event);
+                        store.persist();
+                    }
+                },
+            ));
+        }
+    }
+    let mut controls =
+        bar().child(button("close-review", "Close", ButtonKind::Normal, p).on_click(cx.listener(
+            |root, _, _, cx| {
+                root.state.ui.show_submit_review = false;
+                cx.notify();
+            },
+        )));
+    if ready {
+        controls = controls
+            .child(action(
+                "submit-review",
+                "Publish review",
+                ButtonKind::Primary,
+                p,
+                store,
+                cx,
+                submit_review,
+            ))
+            .child(submit_hint(p));
+    }
+    if !store.review_mutation_running()
+        && (store.pending_review_id.is_some() || !store.review_body.is_empty())
+    {
+        controls = controls.child(discard_button(store, p, cx));
+    }
+    let count = store.pending_comment_count();
+    let mut panel = card(p)
+        .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child("Finish your review"))
+        .child(div().text_color(p.muted).child(format!(
+            "{count} pending on GitHub · {} local drafts not included",
+            store.composers.len()
+        )))
+        .child(div().text_color(p.muted).child("Review summary (Markdown)"))
+        .child(slot.editor.clone())
+        .child(choices)
+        .when_some(store.review_publish_problem(), |panel, error| {
+            panel.child(div().text_color(p.danger).child(error))
+        });
+    panel = match &store.submit_state {
+        TaskState::Running(reason) => panel.child(div().text_color(p.accent).child(reason.clone())),
+        TaskState::Failed(error) => panel.child(div().text_color(p.danger).child(error.clone())),
+        _ => panel,
+    };
+    if let Some(banner) = &store.banner {
+        panel = panel.child(div().text_color(p.muted).child(banner.clone()));
+    }
+    div()
+        .id("finish-review")
+        .size_full()
+        .overflow_y_scroll()
+        .p_3()
+        .child(panel.child(controls).child(draft_list(store, p, window, cx)))
+        .into_any_element()
+}
+
+fn discard_button(store: &PRStore, p: Palette, cx: &Context<ReviewBuddyWindow>) -> Stateful<Div> {
+    let pr = store.pr_ref.clone();
+    let pending = store.pending_review_id.clone();
+    let saved_body = store.review_body.clone();
+    let (label, detail) = if pending.is_some() {
+        ("Discard pending review", "This deletes the pending comments on GitHub. Your local text and unsent drafts stay here.")
+    } else {
+        (
+            "Discard review summary",
+            "This deletes the local review summary. Your unsent inline drafts stay here.",
+        )
+    };
+    button("discard-review", label, ButtonKind::Normal, p)
+        .debug_selector(|| "discard-review".into())
+        .on_click(cx.listener(move |_, _, window, cx| {
+            let answer =
+                window.prompt(PromptLevel::Warning, label, Some(detail), &["Cancel", label], cx);
+            let (pr, pending, saved_body) = (pr.clone(), pending.clone(), saved_body.clone());
+            cx.spawn(async move |root, cx| {
+                if !matches!(answer.await, Ok(1)) {
+                    return;
+                }
+                let _ = root.update(cx, |root, cx| {
+                    if let Some(store) = active_store(&mut root.state, &pr) {
+                        if !store.review_mutation_running() && store.pending_review_id == pending {
+                            if pending.is_some() {
+                                store.discard_pending_review();
+                            } else if store.review_body == saved_body {
+                                store.update_review_body(String::new());
+                                store.review_event = None;
+                                store.persist();
+                            }
+                            cx.notify();
+                        }
+                    }
+                });
+            })
+            .detach();
+        }))
+}
+
+fn draft_list(
+    store: &PRStore,
+    p: Palette,
+    window: &Window,
+    cx: &Context<ReviewBuddyWindow>,
+) -> Div {
+    let typography = CodeTypography::from_settings(&store.services.settings(), window);
+    let mut rows = stack();
+    let mut pending: Vec<_> =
+        store.threads.values().filter(|t| t.comments.iter().any(|c| c.is_pending)).collect();
+    pending.sort_by_key(|t| (&t.path, t.anchor_line(), &t.id));
+    for thread in pending {
+        let anchor = thread_anchor(thread);
+        for comment in thread.comments.iter().filter(|c| c.is_pending) {
+            let has_location =
+                store.diff.as_ref().is_some_and(|diff| diff.file_index(&thread.path).is_some());
+            let row =
+                draft_row(p, "Pending on GitHub", &thread.path, anchor.as_ref(), &comment.body);
+            let row = row.id(SharedString::from(comment.id.clone())).child(
+                bar()
+                    .when(has_location, |tools| {
+                        tools.child(jump_button(
+                            store,
+                            anchor.clone(),
+                            thread.id.clone(),
+                            false,
+                            p,
+                            cx,
+                        ))
+                    })
+                    .child(copy_button("copy-pending", "Copy comment", &comment.body, p)),
+            );
+            rows = rows.child(row);
+        }
+    }
+
+    let mut local: Vec<_> = store.composers.values().collect();
+    local.sort_by_key(|draft| {
+        (draft.anchor().map(|anchor| (&anchor.path, anchor.start_line)), &draft.id)
+    });
+    for draft in local {
+        let (thread_id, kind) = match &draft.kind {
+            ComposerKind::NewThread(_) => (&draft.id, "Local comment"),
+            ComposerKind::Reply { thread_id } => (thread_id, "Local reply"),
+            ComposerKind::Edit { thread_id, .. } => (thread_id, "Local edit"),
+        };
+        let thread = store.threads.get(thread_id);
+        let anchor = draft.anchor().cloned().or_else(|| thread.and_then(thread_anchor));
+        let detached = store.detached_draft(draft);
+        let status = if store.draft_is_stale(draft) {
+            "Stale draft · older or unknown revision"
+        } else if detached {
+            "Detached draft · no current location"
+        } else {
+            kind
+        };
+        let target = draft.id.clone();
+        let path = thread.map_or("Location unavailable", |thread| thread.path.as_str());
+        let mut row = draft_row(p, status, path, anchor.as_ref(), &draft.text)
+            .id(SharedString::from(draft.id.clone()));
+        if let Some(first) = draft.anchor_lines.first() {
+            row = row.child(
+                div()
+                    .bg(p.bg)
+                    .p_1()
+                    .font(typography.font.clone())
+                    .text_size(typography.size)
+                    .child(first.clone()),
+            );
+        }
+        if detached {
+            if let Some(rev) = &draft.revision {
+                row = row.child(
+                    div()
+                        .text_color(p.muted)
+                        .child(format!("{:.7} → {:.7}", rev.base_oid, rev.head_oid)),
+                );
+            }
+        }
+        if let Some(error) = &draft.error {
+            row = row.child(div().text_color(p.danger).child(error.clone()));
+        }
+        let jumpable = !detached
+            && anchor.as_ref().is_some_and(|a| {
+                store.diff.as_ref().is_some_and(|d| d.file_index(&a.path).is_some())
+            });
+        row = row.child(
+            bar()
+                .when(jumpable, |tools| {
+                    tools.child(jump_button(store, anchor, thread_id.clone(), true, p, cx))
+                })
+                .child(copy_button("copy-local", "Copy draft", &draft.text, p))
+                .when(!draft.is_submitting, |tools| {
+                    tools.child(action(
+                        "discard-local",
+                        "Discard draft",
+                        ButtonKind::Normal,
+                        p,
+                        store,
+                        cx,
+                        move |store| store.cancel_composer(&target),
+                    ))
+                }),
+        );
+        rows = rows.child(row);
+    }
+    rows
+}
+
+fn draft_row(
+    p: Palette,
+    status: &str,
+    fallback_path: &str,
+    anchor: Option<&CodeAnchor>,
+    text: &str,
+) -> Div {
+    stack()
+        .p_2()
+        .border_t_1()
+        .border_color(p.border)
+        .child(
+            div()
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(anchor.map_or_else(|| fallback_path.to_owned(), location)),
+        )
+        .child(div().text_color(p.muted).child(status.to_owned()))
+        .child(div().child(if text.is_empty() {
+            "Empty draft".to_owned()
+        } else {
+            text.to_owned()
+        }))
+}
+
+fn jump_button(
+    store: &PRStore,
+    anchor: Option<CodeAnchor>,
+    id: String,
+    draft: bool,
+    p: Palette,
+    cx: &Context<ReviewBuddyWindow>,
+) -> Stateful<Div> {
+    let pr = store.pr_ref.clone();
+    button("review-jump", "Go to diff", ButtonKind::Normal, p).on_click(cx.listener(
+        move |root, _, _, cx| {
+            if let Some(store) = active_store(&mut root.state, &pr) {
+                if let Some(anchor) = &anchor {
+                    store.scroll_to_anchor(anchor);
+                }
+                store.scroll_to_block(&id);
+                if draft {
+                    if let Some(composer) = store.composers.get_mut(&id) {
+                        composer.wants_focus = true;
+                    }
+                }
+                root.state.ui.show_submit_review = false;
+                cx.notify();
+            }
+        },
+    ))
+}
