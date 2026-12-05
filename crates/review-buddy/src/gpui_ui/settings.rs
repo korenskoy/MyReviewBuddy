@@ -2,7 +2,7 @@ use gpui::prelude::FluentBuilder;
 use std::{
     collections::{BTreeSet, HashMap},
     path::Path,
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 
 use gpui::{
@@ -49,7 +49,6 @@ impl Tab {
     }
 }
 
-#[derive(Default)]
 pub(crate) struct SettingsView {
     tab: Tab,
     focus: HashMap<SharedString, FocusHandle>,
@@ -61,7 +60,36 @@ pub(crate) struct SettingsView {
     clone_edit: Option<CloneEdit>,
 }
 
+impl Default for SettingsView {
+    fn default() -> Self {
+        Self::new(Arc::new(OsAccounts))
+    }
+}
+
 impl SettingsView {
+    pub(crate) fn synthetic() -> Self {
+        Self::new(Arc::new(SyntheticAccounts::default()))
+    }
+
+    fn new(backend: Arc<dyn AccountStore>) -> Self {
+        Self {
+            tab: Tab::default(),
+            focus: HashMap::new(),
+            scroll: ScrollHandle::new(),
+            open_choice: None,
+            accounts: Accounts {
+                backend,
+                field: None,
+                status: None,
+                saving: false,
+                result: None,
+            },
+            new_repo: None,
+            repo_error: None,
+            clone_edit: None,
+        }
+    }
+
     pub(crate) fn select_ai_tab(&mut self) {
         self.select_tab(Tab::Ai);
     }
@@ -545,6 +573,33 @@ struct AccountStatus {
 trait AccountStore: Send + Sync {
     fn inspect(&self) -> AccountStatus;
     fn save(&self, value: &str) -> bool;
+
+    fn is_synthetic(&self) -> bool {
+        false
+    }
+}
+
+#[derive(Default)]
+struct SyntheticAccounts {
+    token: Mutex<String>,
+}
+
+impl AccountStore for SyntheticAccounts {
+    fn inspect(&self) -> AccountStatus {
+        AccountStatus {
+            cli: "Not used in synthetic mode".into(),
+            token_stored: !self.token.lock().unwrap().is_empty(),
+        }
+    }
+
+    fn save(&self, value: &str) -> bool {
+        *self.token.lock().unwrap() = value.to_owned();
+        true
+    }
+
+    fn is_synthetic(&self) -> bool {
+        true
+    }
 }
 
 struct OsAccounts;
@@ -611,18 +666,6 @@ struct Accounts {
     result: Option<bool>,
 }
 
-impl Default for Accounts {
-    fn default() -> Self {
-        Self {
-            backend: Arc::new(OsAccounts),
-            field: None,
-            status: None,
-            saving: false,
-            result: None,
-        }
-    }
-}
-
 fn accounts_tab(view: &mut SettingsView, p: Palette, cx: &mut Cx<'_>) -> Div {
     let accounts = &mut view.accounts;
     let field = accounts
@@ -664,6 +707,7 @@ fn accounts_tab(view: &mut SettingsView, p: Palette, cx: &mut Cx<'_>) -> Div {
         .as_ref()
         .is_some_and(|status| status.token_stored);
     let status = accounts.status.as_ref().map(|status| status.cli.clone());
+    let synthetic = accounts.backend.is_synthetic();
     let result = accounts.result;
     let saving = accounts.saving;
     buttons = buttons.child(if enabled {
@@ -700,6 +744,10 @@ fn accounts_tab(view: &mut SettingsView, p: Palette, cx: &mut Cx<'_>) -> Div {
         ));
     }
     let message = match result {
+        Some(true) if synthetic && stored => Some("Token saved for this session."),
+        Some(true) if synthetic => Some("Session token removed."),
+        Some(false) if synthetic => Some("Couldn't update the session token."),
+        None if synthetic && stored => Some("A token is stored for this session."),
         Some(true) if stored => Some("Token saved to Keychain."),
         Some(true) => Some("Token removed. Review Buddy now uses GitHub CLI."),
         Some(false) => Some("Couldn't update the Keychain."),
@@ -718,7 +766,11 @@ fn accounts_tab(view: &mut SettingsView, p: Palette, cx: &mut Cx<'_>) -> Div {
         )
         .into_any_element(),
         note(
-            "A saved token takes priority for the GitHub API and HTTPS Git.",
+            if synthetic {
+                "The token stays in memory. It is not sent to GitHub."
+            } else {
+                "A saved token takes priority for the GitHub API and HTTPS Git."
+            },
             p,
         )
         .into_any_element(),
@@ -1357,6 +1409,28 @@ fn edit_profile(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn synthetic_accounts_start_empty_and_store_tokens_only_for_the_view() {
+        let view = SettingsView::synthetic();
+        let backend = &view.accounts.backend;
+        assert!(backend.is_synthetic());
+        let status = backend.inspect();
+        assert_eq!(status.cli, "Not used in synthetic mode");
+        assert!(!status.token_stored);
+
+        assert!(backend.save("synthetic-token"));
+        assert!(backend.inspect().token_stored);
+        assert!(
+            !SettingsView::synthetic()
+                .accounts
+                .backend
+                .inspect()
+                .token_stored
+        );
+        assert!(backend.save(""));
+        assert!(!backend.inspect().token_stored);
+    }
 
     #[test]
     fn validates_pinned_repository_as_owner_and_name() {
