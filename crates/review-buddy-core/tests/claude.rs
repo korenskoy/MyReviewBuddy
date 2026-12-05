@@ -5,6 +5,8 @@ use review_buddy_core::claude::session::*;
 use review_buddy_core::claude::stream_events::*;
 use review_buddy_core::claude::transcript::*;
 use review_buddy_core::models::*;
+use serde_json::{json, Value};
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -444,19 +446,68 @@ fn other_prompts() {
     assert!(prompts::summary(&pr).contains("PR description:\nSpeeds up lookups.\n\nReturn:"));
 }
 
-#[test]
-fn schemas_are_valid_json() {
-    for schema in [prompts::SUMMARY_SCHEMA, prompts::PRE_REVIEW_SCHEMA] {
-        let v: serde_json::Value = serde_json::from_str(schema).unwrap();
-        assert_eq!(v["type"], "object");
+fn assert_strict_schema(schema: &Value) {
+    match schema["type"].as_str() {
+        Some("object") => {
+            assert_eq!(schema["additionalProperties"], false);
+            let properties = schema["properties"].as_object().unwrap();
+            let required = schema["required"].as_array().unwrap();
+            assert_eq!(required.len(), properties.len());
+            assert_eq!(
+                required.iter().map(|name| name.as_str().unwrap()).collect::<BTreeSet<_>>(),
+                properties.keys().map(String::as_str).collect::<BTreeSet<_>>()
+            );
+            properties.values().for_each(assert_strict_schema);
+        }
+        Some("array") => assert_strict_schema(schema.get("items").unwrap()),
+        _ => {}
     }
 }
 
 #[test]
-fn summary_schema_decodes_into_model() {
-    let s: AISummary =
-        serde_json::from_str(r#"{"summary":"S","readingOrder":[{"path":"a","reason":"r"}],"risks":[{"description":"d"}]}"#).unwrap();
-    assert!(s.summary == "S" && s.reading_order[0].path == "a" && s.risks[0].path.is_none());
+fn summary_schema_is_strict_and_preserves_optional_risk_paths() {
+    let schema: Value = serde_json::from_str(prompts::SUMMARY_SCHEMA).unwrap();
+    assert_eq!(schema["type"], "object");
+    assert_strict_schema(&schema);
+    assert_eq!(schema["properties"]["readingOrder"]["items"]["properties"]["path"]["type"], "string");
+    assert_eq!(schema["properties"]["risks"]["items"]["properties"]["path"]["type"], json!(["string", "null"]));
+    let result = ClaudeResult {
+        structured_output: Some(json!({
+            "summary": "S",
+            "readingOrder": [{"path": "a", "reason": "r"}],
+            "risks": [{"path": null, "description": "d"}, {"path": "a", "description": "e"}]
+        })),
+        ..Default::default()
+    };
+    let summary: AISummary = result.decode_output().unwrap();
+    assert_eq!(summary.reading_order[0].path, "a");
+    assert_eq!(summary.risks[0].path, None);
+    assert_eq!(summary.risks[1].path.as_deref(), Some("a"));
+}
+
+#[test]
+fn pre_review_schema_is_strict_and_preserves_optional_suggestions() {
+    let schema: Value = serde_json::from_str(prompts::PRE_REVIEW_SCHEMA).unwrap();
+    assert_eq!(schema["type"], "object");
+    assert_strict_schema(&schema);
+    let finding = &schema["properties"]["findings"]["items"]["properties"];
+    assert_eq!(finding["path"]["type"], "string");
+    assert_eq!(finding["suggestion"]["type"], json!(["string", "null"]));
+    let result = ClaudeResult {
+        structured_output: Some(json!({
+            "findings": [
+                {"path": "a", "side": "RIGHT", "startLine": 1, "endLine": 1, "severity": "low",
+                 "title": "T", "body": "B", "suggestion": null},
+                {"path": "a", "side": "RIGHT", "startLine": 2, "endLine": 2, "severity": "low",
+                 "title": "T", "body": "B", "suggestion": "replacement"}
+            ]
+        })),
+        ..Default::default()
+    };
+    let pre_review: PreReviewResult = result.decode_output().unwrap();
+    assert_eq!(pre_review.findings[0].path, "a");
+    assert_eq!(pre_review.findings[0].suggestion, None);
+    assert_eq!(pre_review.findings[1].suggestion.as_deref(), Some("replacement"));
 }
 
 // MARK: - AI models

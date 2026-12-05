@@ -1,4 +1,6 @@
 use super::*;
+use crate::claude::prompts::{PRE_REVIEW_SCHEMA, SUMMARY_SCHEMA};
+use crate::models::{AISummary, PreReviewResult};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 
@@ -27,7 +29,11 @@ impl Fixture {
             resume_session_id: None,
             fork_session: false,
             system_prompt: Some("synthetic instructions".into()),
-            json_schema: matches!(action, Action::Summary | Action::PreReview).then(|| r#"{"type":"object"}"#.into()),
+            json_schema: match action {
+                Action::Summary => Some(SUMMARY_SCHEMA.into()),
+                Action::PreReview => Some(PRE_REVIEW_SCHEMA.into()),
+                _ => None,
+            },
         }
     }
 
@@ -85,14 +91,19 @@ fn every_action_uses_its_scope_and_the_final_answer() {
         let result = fixture.run(action).unwrap();
         assert_eq!(result.effective_model.as_deref(), Some("effective-model"));
         assert_eq!(result.effective_effort, None);
-        if matches!(action, Action::Summary | Action::PreReview) {
-            assert_eq!(result.structured_output, Some(json!({"answer": "final"})));
-        } else {
-            assert_eq!(result.text.as_deref(), Some("Final answer."));
-            assert!(result.structured_output.is_none());
+        match action {
+            Action::Summary => assert_eq!(result.decode_output::<AISummary>().unwrap().risks[0].path, None),
+            Action::PreReview => assert_eq!(result.decode_output::<PreReviewResult>().unwrap().findings[0].suggestion, None),
+            _ => {
+                assert_eq!(result.text.as_deref(), Some("Final answer."));
+                assert!(result.structured_output.is_none());
+            }
         }
         let requests = fixture.requests();
         let thread = requests.iter().find(|frame| frame["method"] == "thread/start").unwrap();
+        let turn = requests.iter().find(|frame| frame["method"] == "turn/start").unwrap();
+        let schema = fixture.request(action).json_schema.map(|schema| serde_json::from_str::<Value>(&schema).unwrap());
+        assert_eq!(turn["params"]["outputSchema"], schema.unwrap_or(Value::Null));
         assert_eq!(thread["params"]["ephemeral"], action != Action::Discuss);
         assert_eq!(thread["params"]["developerInstructions"], "synthetic instructions");
         assert!(requests.iter().any(|frame| frame["id"] == "server-auth" && frame["error"]["code"] == -32601));
