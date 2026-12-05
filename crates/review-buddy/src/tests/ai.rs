@@ -184,6 +184,57 @@ fn summarize_falls_back_to_text_and_failures() {
 }
 
 #[test]
+fn large_pinned_diff_reaches_both_actions_in_full_and_provider_limits_preserve_results() {
+    let mut h = Harness::new();
+    h.load();
+    let lines = 24_000;
+    let mut diff = format!(
+        "diff --git a/large.txt b/large.txt\nnew file mode 100644\n--- /dev/null\n+++ b/large.txt\n@@ -0,0 +1,{lines} @@\n"
+    );
+    diff.push_str(&format!("+{}\n", "x".repeat(90)).repeat(lines - 1));
+    diff.push_str("+This last line must reach the provider.\n");
+    assert!(diff.len() > 2 * 1024 * 1024);
+    *h.worktrees.compare_diff.lock().unwrap() = diff.as_bytes().to_vec();
+    h.one_shot.set_structured(r#"{"summary":"original","readingOrder":[],"risks":[],"findings":[]}"#);
+
+    for (action, start) in [
+        (Action::Summary, crate::pr_store::PRStore::start_summarize as fn(&mut crate::pr_store::PRStore)),
+        (Action::PreReview, crate::pr_store::PRStore::start_pre_review),
+    ] {
+        h.act(start);
+        let prompt = h.one_shot.last_prompt();
+        let sent = prompt.split_once("<pr_diff>\n").unwrap().1.strip_suffix("\n</pr_diff>").unwrap();
+        assert!(sent == diff, "the provider did not receive the exact pinned diff");
+        let state = match action {
+            Action::Summary => &h.s().summary_state,
+            _ => &h.s().pre_review_state,
+        };
+        assert_eq!(*state, TaskState::Idle);
+    }
+
+    let summary = h.s().summary.clone();
+    let findings_run = h.s().findings_run.clone();
+    h.one_shot.set_error(Some("Prompt is too long for the provider's context window."));
+    h.act(|s| {
+        s.start_summarize();
+        s.start_pre_review();
+    });
+    for (action, state) in [
+        (Action::Summary, h.s().summary_state.clone()),
+        (Action::PreReview, h.s().pre_review_state.clone()),
+    ] {
+        let TaskState::AiFailed(failure) = state else { panic!("expected provider error, got {state:?}") };
+        assert_eq!(failure.action, action);
+        assert_eq!(failure.stage, "provider");
+        assert!(failure.message().contains("exceeds the provider's input limit"));
+        assert!(failure.diagnostic().contains("exceeds the provider's input limit"));
+    }
+    assert_eq!(h.one_shot.configs().len(), 4);
+    assert_eq!(h.s().summary, summary);
+    assert_eq!(h.s().findings_run, findings_run);
+}
+
+#[test]
 fn missing_claude_fails() {
     let mut h = Harness::with(Opts { claude_path: None, ..Default::default() });
     h.load();

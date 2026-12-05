@@ -573,6 +573,8 @@ fn process_error(diagnostics: &str) -> ProviderError {
         failed("the CLI rejected the requested model or effort")
     } else if lower.contains("conversation") && (lower.contains("not found") || lower.contains("does not exist")) {
         failed("the requested conversation is no longer available to the CLI")
+    } else if super::input_is_too_large(&lower) {
+        failed("the request exceeds the Antigravity context window")
     } else {
         // Do not surface arbitrary provider stderr, which can include paths, prompts, or credentials.
         failed("the CLI did not complete successfully")
