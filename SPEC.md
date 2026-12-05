@@ -45,6 +45,7 @@ A native desktop app for reviewing GitHub pull requests on macOS. Select lines i
 ### 2.2 PR view
 - **Header:** title, `head → base`, author, PR description (collapsible, rendered Markdown), and the **AI summary card** (see §6.1).
 - **File tree:** grouped into folders, with +/- counts, a "Viewed" checkbox that syncs to GitHub (`markFileAsViewed` / `unmarkFileAsViewed`), and a filter box.
+- **Code owner filter:** select a declared owner or files without an owner. The tree and diff show matching changes. Path search further narrows the tree. Renames include owners of both paths. The rules come from the PR's base commit, including for PRs from forks.
 - **Diff:** see §3.
 - **Review button:** shows how many comments are pending and opens the submit popover (body, plus Approve / Request changes / Comment).
 

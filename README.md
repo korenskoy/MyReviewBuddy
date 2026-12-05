@@ -23,6 +23,9 @@ selected lines. Use **Fix it** when you want a local change to inspect.
 
 - Unified and split views, syntax highlighting, and expandable context.
 - A file tree, "Viewed" checkboxes that sync with GitHub, and collapsible files.
+- Filter changed files by a user, team, or email declared in the base branch's
+  `CODEOWNERS`. The filter covers the file tree and diff. For a rename, either
+  the old or the new path can match the selected owner.
 - Diffs with thousands of files scroll smoothly: the diff is drawn natively, not in a web view
   (see [PERF.md](PERF.md)).
 - Large PRs that GitHub won't send as one diff are built from a local checkout instead.
