@@ -6,7 +6,7 @@
 
 <p align="center">
   A desktop app for reviewing GitHub pull requests with your choice of AI provider.<br>
-  <a href="https://github.com/dvlkv/review-buddy/releases/latest"><b>Download the latest release</b></a>
+  <a href="#install"><b>Install Review Buddy</b></a>
 </p>
 
 <p align="center">
@@ -87,8 +87,8 @@ The **Summary** row above the file tree opens the PR's overview, like GitHub's C
 
 ## Install
 
-1. Download `ReviewBuddy-<version>.zip` from the
-   [latest release](https://github.com/dvlkv/review-buddy/releases/latest) and unzip it.
+1. Unzip the Review Buddy archive supplied with your build, or run `Scripts/bundle.sh release`
+   to create `build/ReviewBuddy.app` from this checkout.
 2. Move **ReviewBuddy.app** to Applications.
 3. Use a Developer ID–signed, notarized build for a clean-Mac pilot. Older release
    archives may not meet that requirement. An ad hoc build is for local testing.
