@@ -1,14 +1,18 @@
 //! The UI and stores deal in AI actions, not executable flags or wire messages.
 
-mod events;
 pub mod claude;
 pub mod codex;
+mod events;
+pub mod opencode;
 pub mod transport;
 
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 
 pub use events::{ContentBlock, Event, RunResult, ToolResult};
 
@@ -78,8 +82,12 @@ pub struct Profile {
 
 impl Profile {
     pub fn label(&self) -> String {
-        format!("{} · {} · {}", self.provider.label(), self.model.as_deref().unwrap_or("Default model"),
-            self.effort.as_deref().unwrap_or("Default effort"))
+        format!(
+            "{} · {} · {}",
+            self.provider.label(),
+            self.model.as_deref().unwrap_or("Default model"),
+            self.effort.as_deref().unwrap_or("Default effort")
+        )
     }
 }
 
@@ -131,9 +139,12 @@ impl RunStamp {
         if self.effective_model.is_none() && self.effective_effort.is_none() {
             return format!("{} (requested)", self.key.profile.label());
         }
-        format!("{} (requested) → {} · {} (reported)", self.key.profile.label(),
+        format!(
+            "{} (requested) → {} · {} (reported)",
+            self.key.profile.label(),
             self.effective_model.as_deref().unwrap_or("Model unconfirmed"),
-            self.effective_effort.as_deref().unwrap_or("Effort unconfirmed"))
+            self.effective_effort.as_deref().unwrap_or("Effort unconfirmed")
+        )
     }
 }
 
@@ -205,9 +216,14 @@ impl Failure {
         fn identifier(value: Option<&str>) -> &str {
             match value {
                 None => "provider default",
-                Some(s) if (1..=90).contains(&s.len()) &&
-                    !s.starts_with(['/', '.']) && !s.contains("//") &&
-                    s.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.:/#".contains(&b)) => s,
+                Some(s)
+                    if (1..=90).contains(&s.len())
+                        && !s.starts_with(['/', '.'])
+                        && !s.contains("//")
+                        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.:/#".contains(&b)) =>
+                {
+                    s
+                }
                 _ => "(omitted)",
             }
         }
@@ -227,15 +243,23 @@ impl Failure {
                 } else {
                     "Provider operation failed"
                 };
-                let code = lower.split_once("exit code ").and_then(|(_, tail)|
-                    tail.split(|c: char| !c.is_ascii_digit() && c != '-').next()?.parse::<i32>().ok());
+                let code = lower
+                    .split_once("exit code ")
+                    .and_then(|(_, tail)| tail.split(|c: char| !c.is_ascii_digit() && c != '-').next()?.parse::<i32>().ok());
                 (reason, code)
             }
         };
         let code = code.map(|code| format!("\nExit code: {code}")).unwrap_or_default();
-        format!("Provider: {}\nAction: {}\nModel: {}\nEffort: {}\nStage: {}\nCause: {}{}",
-            self.profile.provider.label(), self.action.label(), identifier(self.profile.model.as_deref()),
-            identifier(self.profile.effort.as_deref()), self.stage, reason, code)
+        format!(
+            "Provider: {}\nAction: {}\nModel: {}\nEffort: {}\nStage: {}\nCause: {}{}",
+            self.profile.provider.label(),
+            self.action.label(),
+            identifier(self.profile.model.as_deref()),
+            identifier(self.profile.effort.as_deref()),
+            self.stage,
+            reason,
+            code
+        )
     }
 }
 
@@ -256,7 +280,10 @@ impl Cancellation {
 pub enum SessionOutput {
     Event(Event),
     /// Delivered after the final output event and after the provider has stopped work.
-    Exited { status: i32, stderr: String },
+    Exited {
+        status: i32,
+        stderr: String,
+    },
 }
 
 pub type OutputSink = Box<dyn Fn(SessionOutput) + Send + Sync>;
@@ -274,4 +301,37 @@ pub trait ProviderAdapter: Send + Sync {
     fn supports(&self, action: Action) -> Result<(), ProviderError>;
     fn session(&self, request: RunRequest, sink: OutputSink) -> Result<Box<dyn Session>, ProviderError>;
     fn run(&self, request: RunRequest, prompt: &str, cancel: &Cancellation) -> Result<RunResult, ProviderError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::persistence::AppSettings;
+
+    #[test]
+    fn legacy_model_migrates_with_default_effort_and_override_precedence() {
+        let mut settings: AppSettings = serde_json::from_str(r#"{"claudeModel":" opus ","autoSummarize":true}"#).unwrap();
+        assert_eq!(settings.global_ai_profile(), Profile { model: Some("opus".into()), ..Default::default() });
+        assert!(settings.auto_summarize);
+        let action = Profile { provider: Provider::Codex, model: Some("gpt-test".into()), effort: Some("xhigh".into()) };
+        let invocation = Profile { provider: Provider::OpenCode, ..Default::default() };
+        settings.ai_actions.insert(Action::Summary, action.clone());
+        assert_eq!(settings.profile(Action::Summary, Some(&invocation)), invocation);
+        let round_trip: AppSettings = serde_json::from_value(serde_json::to_value(settings).unwrap()).unwrap();
+        assert_eq!(round_trip.profile(Action::Summary, None), action);
+        assert_eq!(round_trip.profile(Action::PreReview, None).model.as_deref(), Some("opus"));
+    }
+
+    #[test]
+    fn diagnostic_does_not_copy_provider_output() {
+        let failure = Failure::new(
+            Action::Summary,
+            Profile::default(),
+            "provider",
+            ProviderError::Failed("Rate limited. Secret token in /private/repo. Exit code 9.".into()),
+        );
+        let text = failure.diagnostic();
+        assert!(text.contains("Rate limit") && text.contains("Exit code: 9"));
+        assert!(!text.contains("Secret") && !text.contains("/private/repo"));
+    }
 }

@@ -3,6 +3,7 @@
 
 use std::sync::atomic::Ordering;
 
+use review_buddy_core::ai::{Action, Profile, Provider};
 use review_buddy_core::claude::prompts;
 use review_buddy_core::claude::session::{ClaudeError, SessionOutput};
 use review_buddy_core::claude::stream_events::{ClaudeEvent, ContentBlock, ToolResult};
@@ -509,7 +510,7 @@ fn fix_it_without_commit_fails() {
 }
 
 #[test]
-fn second_fix_is_queued_until_first_finishes() {
+fn queued_fix_from_an_old_revision_does_not_run() {
     let (mut h, id1) = setup();
     let a = h.anchor(1, 13);
     let id2 = h.act(|s| s.start_discuss(Some(a), None)).unwrap();
@@ -534,8 +535,134 @@ fn second_fix_is_queued_until_first_finishes() {
     h.worktrees.set_commits(vec![commit("x1", "fix")]);
     h.sessions.get(2).reply("done", "fix1");
     h.drain();
-    assert!(h.sessions.get(3).sent()[0].ends_with(prompts::FIX_INSTRUCTION));
+    assert_eq!(h.sessions.count(), 3);
+    assert_eq!(h.worktrees.count("commitFix"), 0);
+    assert_eq!(h.s().fix_status(&id1).unwrap().status, FixStatus::Failed);
+    assert_eq!(h.s().fix_status(&id2).unwrap().status, FixStatus::Failed);
+}
+
+#[test]
+fn queued_fix_pins_profile_and_context_even_when_settings_change() {
+    let (mut h, id1) = setup();
+    let a = h.anchor(1, 13);
+    let id2 = h.act(|s| s.start_discuss(Some(a), None)).unwrap();
+    send(&mut h, &id1, "first");
+    h.sessions.get(0).reply("Answer 1", "s1");
+    send(&mut h, &id2, "second");
+    h.sessions.get(1).reply("Answer 2", "s2");
+    h.drain();
+    h.ctl(&id1, |c, s| c.fix_it(s));
+    h.ctl(&id2, |c, s| {
+        c.profiles.insert(Action::Fix, Profile { model: Some("opus".into()), effort: Some("high".into()), ..Default::default() });
+        c.fix_it(s);
+        c.profiles.remove(&Action::Fix);
+    });
+    h.services.update_settings(|s| s.claude_model = "haiku".into());
+    h.worktrees.set_head("fix1");
+    h.sessions.get(2).reply("done", "writer1");
+    h.drain();
+    let writer = h.sessions.get(3);
+    assert_eq!(writer.config.model.as_deref(), Some("opus"));
+    assert_eq!(writer.config.effort.as_deref(), Some("high"));
+    assert!(writer.sent()[0].contains("Answer 2"));
     assert_eq!(h.s().fix_status(&id2).unwrap().status, FixStatus::Running);
+}
+
+#[test]
+fn cross_provider_transcript_stays_local_until_confirmed() {
+    let (mut h, id) = setup();
+    send(&mut h, &id, "private question");
+    h.sessions.get(0).reply("private answer", "claude-thread");
+    h.drain();
+    h.ctl(&id, |c, s| {
+        c.profiles.insert(Action::Discuss, Profile { provider: Provider::Codex, ..Default::default() });
+        c.send(s, "continue");
+    });
+    assert_eq!(h.sessions.count(), 1);
+    assert!(h.controller(&id).transfer.as_ref().unwrap().transcript.contains("private answer"));
+    h.ctl(&id, |c, s| c.confirm_transfer(s, Some(true)));
+    let reader = h.sessions.get(1);
+    assert!(reader.config.resume_session_id.is_none());
+    assert!(reader.sent()[0].contains("private answer"));
+    reader.reply("new answer", "codex-thread");
+    h.drain();
+    let t = &h.s().discuss_threads[&id];
+    assert_eq!(t.messages.iter().filter(|m| m.role == Role::Assistant).count(), 2);
+    assert_eq!(t.session_run.as_ref().unwrap().key.profile.provider, Provider::Codex);
+    assert_eq!(t.session_run.as_ref().unwrap().effective_model.as_deref(), Some("test"));
+}
+
+#[test]
+fn changed_model_restarts_native_session_without_discarding_history() {
+    let (mut h, id) = setup();
+    send(&mut h, &id, "question");
+    h.sessions.get(0).reply("old answer", "existing-claude");
+    h.drain();
+    h.ctl(&id, |c, s| {
+        c.profiles.insert(Action::Discuss, Profile { model: Some("opus".into()), effort: Some("high".into()), ..Default::default() });
+        c.send(s, "follow-up");
+    });
+    let reader = h.sessions.get(1);
+    assert_eq!(reader.config.resume_session_id.as_deref(), Some("existing-claude"));
+    assert_eq!(reader.config.effort.as_deref(), Some("high"));
+    assert!(h.controller(&id).messages().iter().any(|m| m.text == "old answer"));
+}
+
+#[test]
+fn zero_findings_are_cached_and_profile_change_does_not_trigger_paid_work() {
+    let settings = AppSettings { auto_pre_review_max_lines: 100_000, ..Default::default() };
+    let mut h = Harness::with(Opts { settings, ..Default::default() });
+    h.one_shot.set_structured(r#"{"findings":[]}"#);
+    h.load();
+    assert!(h.s().findings.is_empty());
+    assert!(h.s().findings_run.is_some());
+    assert_eq!(h.one_shot.configs().len(), 1);
+    let state = h.services.store.load(&pr_ref());
+    h.services.update_settings(|settings| settings.ai_profile = Some(Profile { provider: Provider::Codex, ..Default::default() }));
+    h.act(|s| {
+        s.apply_local(state);
+        s.auto_run_ai();
+    });
+    assert_eq!(h.one_shot.configs().len(), 1);
+    assert_eq!(h.s().findings_run.as_ref().unwrap().key.profile.provider, Provider::Claude);
+    h.act(|s| s.start_pre_review());
+    assert_eq!(h.one_shot.configs().len(), 2);
+    assert_eq!(h.s().findings_run.as_ref().unwrap().key.profile.provider, Provider::Codex);
+}
+
+#[test]
+fn cancelled_or_old_base_summary_does_not_overwrite_the_last_result() {
+    let mut h = Harness::new();
+    h.load();
+    h.ensure_worktree().unwrap();
+    h.one_shot.set_structured(r#"{"summary":"original","readingOrder":[],"risks":[]}"#);
+    h.act(|s| s.start_summarize());
+    h.one_shot.set_structured(r#"{"summary":"late","readingOrder":[],"risks":[]}"#);
+    h.s().start_summarize();
+    h.s().cancel_summarize();
+    h.drain();
+    assert_eq!(h.s().summary_state, TaskState::Cancelled);
+    h.s().start_summarize();
+    h.s().detail.as_mut().unwrap().base_oid = "c".repeat(40);
+    h.drain();
+    assert_eq!(h.s().summary.as_ref().unwrap().summary, "original");
+}
+
+#[test]
+fn failed_fix_keeps_partial_changes_and_does_not_commit_them_on_retry() {
+    let (mut h, id) = setup();
+    send(&mut h, &id, "question");
+    h.sessions.get(0).reply("answer", "s1");
+    h.drain();
+    h.ctl(&id, |c, s| c.fix_it(s));
+    *h.worktrees.dirty.lock().unwrap() = " M src/lib.rs\n+partial change".into();
+    h.sessions.get(1).emit(SessionOutput::Exited { status: 1, stderr: "unsuccessful".into() });
+    h.drain();
+    assert!(h.controller(&id).fix_preview.as_ref().unwrap().contains("+partial change"));
+    h.ctl(&id, |c, s| c.fix_it(s));
+    assert_eq!(h.sessions.count(), 2);
+    assert_eq!(h.worktrees.count("commitFix"), 0);
+    assert!(h.controller(&id).fix_preview.as_ref().unwrap().contains("+partial change"));
 }
 
 #[test]

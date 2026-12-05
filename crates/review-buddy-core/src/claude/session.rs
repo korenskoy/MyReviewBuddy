@@ -6,9 +6,9 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
-use std::process::{ChildStdin, Stdio};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -139,7 +139,7 @@ pub type OutputCallback = Arc<dyn Fn(SessionOutput) + Send + Sync + 'static>;
 /// The currently running process.
 struct Proc {
     pid: u32,
-    stdin: Option<ChildStdin>,
+    stdin: Sender<Vec<u8>>,
     alive: Arc<AtomicBool>,
 }
 
@@ -213,11 +213,9 @@ impl ClaudeSession {
     pub fn send(&self, text: &str) -> Result<(), ClaudeError> {
         let mut guard = self.shared.proc.lock().unwrap();
         self.ensure_process(&mut guard)?;
-        let stdin = guard.as_mut().and_then(|p| p.stdin.as_mut()).ok_or(ClaudeError::Failed("Claude is not running.".into()))?;
-        stdin
-            .write_all(&StreamJson::user_message(text))
-            .and_then(|_| stdin.flush())
-            .map_err(|e| ClaudeError::Failed(format!("Couldn't write to claude: {e}")))
+        let process = guard.as_ref().unwrap();
+        process.stdin.send(StreamJson::user_message(text))
+            .map_err(|_| ClaudeError::Failed("Claude Code closed its input before receiving the prompt.".into()))
     }
 
     /// Asks Claude to stop the current turn; kills the process group after 2 s if the
@@ -227,9 +225,7 @@ impl ClaudeSession {
         let (pid, alive) = {
             let mut guard = self.shared.proc.lock().unwrap();
             let Some(p) = guard.as_mut().filter(|p| p.alive.load(Ordering::SeqCst)) else { return };
-            if let Some(stdin) = p.stdin.as_mut() {
-                let _ = stdin.write_all(&StreamJson::interrupt_request()).and_then(|_| stdin.flush());
-            }
+            let _ = p.stdin.send(StreamJson::interrupt_request());
             (p.pid, p.alive.clone())
         };
         let shared = Arc::downgrade(&self.shared);
@@ -260,8 +256,7 @@ impl ClaudeSession {
 
     /// Closes stdin and kills the process group. `Exited` is delivered after reaping.
     pub fn terminate(&self) {
-        if let Some(mut p) = self.shared.proc.lock().unwrap().take() {
-            drop(p.stdin.take());
+        if let Some(p) = self.shared.proc.lock().unwrap().take() {
             if p.alive.load(Ordering::SeqCst) {
                 transport::kill_group(p.pid);
             }
@@ -295,7 +290,16 @@ impl ClaudeSession {
         let stdout = child.stdout.take().expect("piped stdout");
         let mut stderr = child.stderr.take().expect("piped stderr");
         let alive = Arc::new(AtomicBool::new(true));
-        *slot = Some(Proc { pid: child.id(), stdin: child.stdin.take(), alive: alive.clone() });
+        let (send, receive) = mpsc::channel::<Vec<u8>>();
+        let mut stdin = child.stdin.take().expect("piped stdin");
+        std::thread::spawn(move || {
+            for input in receive {
+                if stdin.write_all(&input).and_then(|_| stdin.flush()).is_err() {
+                    break;
+                }
+            }
+        });
+        *slot = Some(Proc { pid: child.id(), stdin: send, alive: alive.clone() });
 
         let err_thread = std::thread::spawn(move || {
             let mut buf = Vec::new();

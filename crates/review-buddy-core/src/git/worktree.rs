@@ -338,7 +338,7 @@ impl WorktreeManager {
 
     pub fn pending_fix_changes(&self, wt: &Worktree) -> Result<String> {
         let dir = path_str(&wt.path);
-        let status = self.check(args!["-C", &dir, "status", "--porcelain", "--untracked-files=all"])?;
+        let status = self.check(args!["-C", &dir, "-c", "core.fsmonitor=false", "status", "--porcelain", "--untracked-files=all"])?;
         if status.stdout.is_empty() {
             return Ok(String::new());
         }
@@ -360,10 +360,19 @@ impl WorktreeManager {
         if !self.is_dirty(wt)? {
             return Ok(None);
         }
-        let git = || args!["-C", &dir, "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false"];
+        let git = || args!["-C", &dir, "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "commit.gpgsign=false"];
         self.check(concat(&git(), args!["add", "-A", "--", "."]))?;
         self.check(concat(&git(), args!["commit", "-m", "Apply local Review Buddy fix"]))?;
         self.head_sha(wt).map(Some)
+    }
+
+    pub fn checkout_contains(&self, wt: &Worktree, head: &str) -> Result<bool> {
+        let out = self.run(args!["--no-replace-objects", "-C", path_str(&wt.path), "merge-base", "--is-ancestor", head, "HEAD"])?;
+        match out.status {
+            0 => Ok(true),
+            1 => Ok(false),
+            _ => Err(WorktreeError::Command("Could not verify the pinned PR head in the local checkout.".into())),
+        }
     }
 
     /// Commits on the worktree branch that are not in the PR head on GitHub.

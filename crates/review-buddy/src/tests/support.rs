@@ -181,6 +181,7 @@ impl WorktreeProviding for FakeWorktrees {
     fn pending_fix_changes(&self, _wt: &Worktree) -> GitResult<String> {
         Ok(lock(&self.dirty).clone())
     }
+    fn checkout_contains(&self, _wt: &Worktree, _head: &str) -> GitResult<bool> { Ok(true) }
     fn commit_fix(&self, _wt: &Worktree, before: &str) -> GitResult<Option<String>> {
         self.record("commitFix");
         let head = lock(&self.head).clone();

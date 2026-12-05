@@ -34,8 +34,14 @@ impl ProviderAdapter for Adapter {
         let mut cfg = ClaudeConfig::discuss(self.executable.clone(), std::env::temp_dir(), false);
         cfg.extra_args.push("--no-session-persistence".into());
         let cmd = base_command(&cfg.executable, &cfg.streaming_args(), Some(&cfg.cwd), None);
-        let result = transport::capture(cmd, br#"{"type":"control_request","request_id":"catalog","request":{"subtype":"initialize"}}
-"#.to_vec(), &Cancellation::default(), Some(Duration::from_secs(12)))?;
+        let result = transport::capture(
+            cmd,
+            br#"{"type":"control_request","request_id":"catalog","request":{"subtype":"initialize"}}
+"#
+            .to_vec(),
+            &Cancellation::default(),
+            Some(Duration::from_secs(12)),
+        )?;
         if result.status != 0 {
             return Err(process_error(result.status, &result.stderr_string()));
         }
@@ -70,7 +76,9 @@ impl ProviderAdapter for Adapter {
             }
         }
         if result.status != 0 {
-            return Err(process_error(result.status, &result.stderr_string()));
+            let stderr = result.stderr_string();
+            let reason = final_result.as_ref().filter(|r| r.is_error).and_then(|r| r.text.as_deref());
+            return Err(process_error(result.status, reason.unwrap_or(&stderr)));
         }
         let mut result = final_result.ok_or(ProviderError::BadOutput)?;
         if result.is_error {
@@ -101,7 +109,8 @@ fn process_error(status: i32, text: &str) -> ProviderError {
 }
 
 fn parse_catalog(data: &[u8]) -> Result<Vec<Model>, ProviderError> {
-    let value = data.split(|&ch| ch == b'\n')
+    let value = data
+        .split(|&ch| ch == b'\n')
         .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
         .find(|v| v["type"] == "control_response" && v["response"]["request_id"] == "catalog")
         .ok_or(ProviderError::BadOutput)?;
@@ -115,9 +124,9 @@ fn parse_catalog(data: &[u8]) -> Result<Vec<Model>, ProviderError> {
         let label = model["displayName"].as_str().unwrap_or(id).to_string();
         let effort = match (model["supportsEffort"].as_bool(), model["supportedEffortLevels"].as_array()) {
             (Some(false), _) => Effort::Fixed,
-            (_, Some(levels)) if !levels.is_empty() => Effort::Levels(
-                levels.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()
-            ),
+            (_, Some(levels)) if !levels.is_empty() => {
+                Effort::Levels(levels.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+            }
             (_, _) => Effort::Unknown,
         };
         models.push(Model { id: id.into(), label: label.clone(), effort: effort.clone() });
@@ -133,6 +142,7 @@ fn parse_catalog(data: &[u8]) -> Result<Vec<Model>, ProviderError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn catalog_uses_cli_capabilities_and_keeps_aliases() {
@@ -140,5 +150,48 @@ mod tests {
         assert_eq!(models[0].effort, Effort::Levels(vec!["low".into(), "max".into()]));
         assert_eq!(models[1].id, "claude-new");
         assert_eq!(models[2].effort, Effort::Fixed);
+    }
+
+    #[test]
+    fn one_shot_launches_with_the_selected_model_effort_and_action_rights() {
+        let cwd = std::env::temp_dir().join(format!("rb-claude-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&cwd).unwrap();
+        let script = cwd.join("fake-claude");
+        std::fs::write(
+            &script,
+            r#"#!/bin/sh
+printf '%s\n' "$@" > argv
+/bin/cat > input
+printf '%s\n' '{"type":"system","subtype":"init","session_id":"local","model":"reported-model"}'
+printf '%s\n' '{"type":"result","subtype":"success","result":"finished","effort":"medium"}'
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let adapter = Adapter::new(script.to_str().unwrap().into());
+        for action in Action::ALL {
+            let request = RunRequest {
+                action,
+                profile: Profile { model: Some("opus".into()), effort: Some("high".into()), ..Default::default() },
+                cwd: cwd.clone(),
+                resume_session_id: None,
+                fork_session: false,
+                system_prompt: None,
+                json_schema: None,
+            };
+            let result = adapter.run(request, "synthetic input", &Cancellation::default()).unwrap();
+            let args = std::fs::read_to_string(cwd.join("argv")).unwrap();
+            assert!(args.contains("--restricted\n") && args.contains("--model\nopus\n") && args.contains("--effort\nhigh\n"));
+            if action == Action::Fix {
+                assert!(args.contains("--tools\nRead,Glob,Grep,Edit,Write\n"));
+            } else {
+                assert!(args.contains("--tools\nRead,Glob,Grep\n"));
+            }
+            assert!(!args.contains("Bash") && !args.contains("synthetic input"));
+            assert!(std::fs::read_to_string(cwd.join("input")).unwrap().contains("synthetic input"));
+            assert_eq!(result.effective_model.as_deref(), Some("reported-model"));
+            assert_eq!(result.effective_effort.as_deref(), Some("medium"));
+        }
+        std::fs::remove_dir_all(cwd).unwrap();
     }
 }

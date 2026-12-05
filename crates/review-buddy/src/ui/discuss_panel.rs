@@ -26,6 +26,7 @@ pub struct DiscussPanelState {
 enum Intent {
     Transfer(Option<bool>),
     StopDraft,
+    NewSession,
     Send(String),
     Stop,
     FixIt,
@@ -222,6 +223,7 @@ fn conversation(ui: &mut Ui, store: &mut PRStore, state: &mut DiscussPanelState,
         }
         Some(Intent::Transfer(include)) => { store.with_controller(id, |c, s| c.confirm_transfer(s, include)); }
         Some(Intent::StopDraft) => { store.with_controller(id, |c, _| c.cancel_draft()); }
+        Some(Intent::NewSession) => { store.with_controller(id, |c, s| c.start_new_session(s)); }
         Some(Intent::Delete) => store.delete_discuss(id),
         None => {}
     }
@@ -344,7 +346,7 @@ fn bottom_area(ui: &mut Ui, store: &mut PRStore, state: &mut DiscussPanelState, 
             let inherited = settings.profile(action, None);
             let mut profile = c.profiles.get(&action).cloned();
             super::ai_profiles::menu(ui, &services, &cwd, action, &inherited, &mut profile);
-            let why = super::ai_profiles::unavailable(&services, &cwd, action, profile.as_ref().unwrap_or(&inherited));
+            let why = super::ai_profiles::unavailable(ui.ctx(), &services, &cwd, action, profile.as_ref().unwrap_or(&inherited));
             match profile {
                 Some(profile) => { c.profiles.insert(action, profile); }
                 None => { c.profiles.remove(&action); }
@@ -375,7 +377,12 @@ fn bottom_area(ui: &mut Ui, store: &mut PRStore, state: &mut DiscussPanelState, 
             ui.label("Discuss profile");
             why = menu(ui, AiAction::Discuss);
         });
-        if let Some(error) = &c.failure { super::ai_profiles::failure(ui, error); }
+        if let Some(error) = &c.failure {
+            super::ai_profiles::failure(ui, error);
+            if error.action == AiAction::Discuss && t.session_id.is_some() && !running && ui.button("Start new session").clicked() {
+                *intent = Some(Intent::NewSession);
+            }
+        }
         super::ai_profiles::task_notice(ui, &c.draft_state);
         if let Some(preview) = &c.fix_preview {
             ui.collapsing("Review uncommitted Fix it changes", |ui| {

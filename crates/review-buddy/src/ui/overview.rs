@@ -297,7 +297,7 @@ fn pre_review_card(ui: &mut Ui, store: &mut PRStore, p: &Palette, actions: &mut 
                         let title = if !matches!(store.pre_review_state, TaskState::Idle) { "Retry pre-review" }
                             else if store.findings_run.is_none() { "✨ Run pre-review" } else { "✨ Run again" };
                         let cwd = store.worktree().map_or_else(std::env::temp_dir, |w| w.path);
-                        let why = super::ai_profiles::unavailable(&store.services, &cwd, AiAction::PreReview, &store.ai_profile(AiAction::PreReview));
+                        let why = super::ai_profiles::unavailable(ui.ctx(), &store.services, &cwd, AiAction::PreReview, &store.ai_profile(AiAction::PreReview));
                         if gh_button(ui, title, BtnKind::Ai, why.is_none())
                             .on_disabled_hover_text(why.unwrap_or_default())
                             .on_hover_text("Review the whole PR and leave private suggested comments")

@@ -211,7 +211,7 @@ fn errors_and_exit() {
 
     r.user_sent("z", None);
     r.process_exited(2, "");
-    assert_eq!(r.messages().last().unwrap().text, "Claude exited (2).");
+    assert_eq!(r.messages().last().unwrap().text, "Provider exited (2).");
 
     r.user_sent("w", None);
     r.interrupted();
@@ -424,16 +424,16 @@ fn discuss_context_contains_everything() {
 fn other_prompts() {
     let pr = pr();
     let sys = prompts::system_prompt(&pr);
-    assert!(sys.contains("refs/review-buddy/base-42"));
+    let revision = format!("{}...{}", pr.base_oid, pr.head_oid);
+    assert!(sys.contains(&revision));
     assert!(sys.contains("Do not push"));
-    assert!(sys.contains("refs/review-buddy/head-42"));
     assert!(prompts::FIX_INSTRUCTION.contains("commit") && prompts::FIX_INSTRUCTION.contains("Do not push"));
     let d = prompts::draft_comment(&CodeAnchor::new("a.swift", DiffSide::Right, 3, 5));
     assert!(d.contains("a.swift lines 3-5") && d.contains("```suggestion"));
     assert!(prompts::summary(&pr).contains("Speeds up lookups."));
     // Summaries and pre-reviews read the PR as published, never local fix commits.
-    assert!(prompts::pre_review(&pr).contains("base-42...refs/review-buddy/head-42"));
-    assert!(prompts::summary(&pr).contains("base-42...refs/review-buddy/head-42"));
+    assert!(prompts::pre_review(&pr).contains(&revision));
+    assert!(prompts::summary(&pr).contains(&revision));
     assert!(!prompts::pre_review(&pr).contains("...HEAD"));
     assert!(prompts::summary(&pr).contains("PR description:\nSpeeds up lookups.\n\nReturn:"));
 }

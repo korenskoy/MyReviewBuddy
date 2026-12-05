@@ -2095,7 +2095,8 @@ impl PRStore {
     // MARK: - Persistence
 
     pub fn is_busy(&self) -> bool {
-        self.spawner.is_busy() || self.controllers.values().any(|c| c.is_running() || c.draft_state.is_running())
+        self.spawner.is_busy() || !self.ai_cancellations.is_empty()
+            || self.controllers.values().any(|c| c.is_running() || c.draft_state.is_running())
     }
 
     pub fn save_review_draft(&self) -> Result<(), String> {

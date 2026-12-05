@@ -8,7 +8,11 @@ pub enum ContentBlock {
     Text(String),
     Thinking(String),
     /// `input` is the tool input as compact JSON with sorted keys.
-    ToolUse { id: String, name: String, input: String },
+    ToolUse {
+        id: String,
+        name: String,
+        input: String,
+    },
 }
 
 /// A tool result reported back to the model.
@@ -56,11 +60,20 @@ impl RunResult {
 /// A decoded line of `claude --output-format stream-json`.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
-    Initialized { session_id: String, model: Option<String> },
+    Initialized {
+        session_id: String,
+        model: Option<String>,
+    },
     /// Streaming text chunk (`--include-partial-messages`).
-    TextDelta { message_id: Option<String>, text: String },
+    TextDelta {
+        message_id: Option<String>,
+        text: String,
+    },
     /// A complete assistant message.
-    Assistant { message_id: String, blocks: Vec<ContentBlock> },
+    Assistant {
+        message_id: String,
+        blocks: Vec<ContentBlock>,
+    },
     /// Tool results reported back to the model.
     ToolResults(Vec<ToolResult>),
     Result(RunResult),

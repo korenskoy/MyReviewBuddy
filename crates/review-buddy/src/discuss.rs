@@ -1,8 +1,8 @@
 //! One persisted local transcript and a replaceable provider session.
 
 use review_buddy_core::ai::{
-    Action, Cancellation, Event, Failure, OutputSink, Profile, Provider, ProviderError, RunKey, RunRequest, RunStamp,
-    Session, SessionOutput,
+    Action, Cancellation, Event, Failure, OutputSink, Profile, Provider, ProviderError, RunKey, RunRequest, RunStamp, Session,
+    SessionOutput,
 };
 use review_buddy_core::claude::prompts;
 use review_buddy_core::claude::transcript::{DiscussMessage, Role, TranscriptReducer};
@@ -104,7 +104,7 @@ impl DiscussController {
         }
         let (Some(thread), Some(detail)) = (pr.discuss_threads.get(&self.thread_id), pr.detail.as_ref()) else { return };
         let run = RunKey::new(detail, action, self.profile(pr, action));
-        if let Err(e) = pr.services.adapter(action, &run.profile) {
+        if let Err(e) = pr.services.adapter(run.profile.provider) {
             self.failure = Some(Failure::new(action, run.profile, "prepare", e));
             if action == Action::Discuss {
                 self.input = question;
@@ -175,13 +175,12 @@ impl DiscussController {
 
     pub fn run_fix(&mut self, pr: &mut PRStore, request_id: &str) {
         let Some(request) = pr.fix_requests.iter().find(|r| r.id == request_id).cloned() else { return };
-        let (Some(thread), Some(detail), Some(run)) = (
-            pr.discuss_threads.get(&self.thread_id).cloned(), pr.detail.clone(), request.run,
-        ) else {
+        let (Some(thread), Some(detail), Some(run)) = (pr.discuss_threads.get(&self.thread_id).cloned(), pr.detail.clone(), request.run)
+        else {
             pr.mark_fix(request_id, FixStatus::Failed, vec![], Some("This queued fix has no pinned revision or profile.".into()));
             return;
         };
-        if !run.key.matches_revision(&detail) || thread.anchor != request.anchor {
+        if !run.key.matches_revision(&detail) || thread.anchor != request.anchor || !anchor_matches(&thread, &detail) {
             pr.mark_fix(request_id, FixStatus::Failed, vec![], Some(revision_changed().to_string()));
             pr.run_next_queued_fix();
             return;
@@ -211,6 +210,7 @@ impl DiscussController {
                 let mut preview = None;
                 let prep = (|| {
                     let wt = wt.map_err(ProviderError::Failed)?;
+                    services.check_action(run.profile.provider, run.action)?;
                     services.validate_selection(&run.profile, &wt.path)?;
                     let mut before = None;
                     if fixing {
@@ -218,16 +218,28 @@ impl DiscussController {
                         let dirty = git.pending_fix_changes(&wt).map_err(ProviderError::Failed)?;
                         if !dirty.is_empty() {
                             preview = Some(dirty);
-                            return Err(ProviderError::Unsupported("Review or discard the existing local changes before retrying Fix it.".into()));
+                            return Err(ProviderError::Unsupported(
+                                "Review or discard the existing local changes before retrying Fix it.".into(),
+                            ));
                         }
-                        if git.remote_ahead(&wt).map_err(ProviderError::Failed)? != 0 {
+                        if !git.checkout_contains(&wt, &run.head_oid).map_err(ProviderError::Failed)? {
                             return Err(revision_changed());
                         }
                         before = Some(git.head_sha(&wt).map_err(ProviderError::Failed)?);
                     }
                     let prompt = if first {
                         let (anchor, sha, selected, surrounding) = anchored_context(&env, &wt, &thread).map_err(ProviderError::Failed)?;
-                        prompts::discuss_context(&detail, &anchor, &sha, &selected, Some(&surrounding), &on_file, &others, &prompt_text)
+                        let context = before.as_ref().and_then(|head| {
+                            let git = env.worktrees.as_ref()?;
+                            let data = git.file_contents(&wt.repo_dir, head, &thread.anchor.path).ok()?;
+                            if data.len() > 64 * 1024 {
+                                return None;
+                            }
+                            let text = String::from_utf8(data).ok()?;
+                            Some(format!("<local_file path={:?}>\n{text}\n</local_file>\n\n", thread.anchor.path))
+                        });
+                        let text = context.map_or_else(|| prompt_text.clone(), |current| format!("{current}{prompt_text}"));
+                        prompts::discuss_context(&detail, &anchor, &sha, &selected, Some(&surrounding), &on_file, &others, &text)
                     } else {
                         prompt_text
                     };
@@ -278,10 +290,7 @@ impl DiscussController {
 
     fn draft(&mut self, pr: &mut PRStore, thread: DiscussThread, detail: PRDetail, run: RunKey, question: String, transcript: String) {
         let resume_session_id = resume_id(&thread, &run);
-        let revision = match thread.anchor.side {
-            DiffSide::Left => thread.commit_sha == detail.base_oid && thread.left_head_sha.as_ref() == Some(&detail.head_oid),
-            DiffSide::Right => thread.commit_sha == detail.head_oid && thread.status == DiscussStatus::Active,
-        }.then(|| detail.revision());
+        let revision = anchor_matches(&thread, &detail).then(|| detail.revision());
         let cancel = Cancellation::default();
         self.draft_cancel = Some(cancel.clone());
         self.draft_state = TaskState::Running("Drafting comment…".into());
@@ -291,18 +300,27 @@ impl DiscussController {
             let env = s.env();
             s.spawner.spawn(move || {
                 let result = (|| {
-                    if cancel.is_cancelled() { return Err(ProviderError::Cancelled); }
+                    if cancel.is_cancelled() {
+                        return Err(ProviderError::Cancelled);
+                    }
                     let wt = wt.map_err(ProviderError::Failed)?;
+                    services.check_action(run.profile.provider, run.action)?;
                     services.validate_selection(&run.profile, &wt.path)?;
-                    let adapter = services.adapter(run.action, &run.profile)?;
+                    let adapter = services.adapter(run.profile.provider)?;
                     let request = RunRequest {
-                        action: run.action, profile: run.profile.clone(), cwd: wt.path,
-                        fork_session: resume_session_id.is_some(), resume_session_id,
-                        system_prompt: Some(prompts::system_prompt(&detail)), json_schema: None,
+                        action: run.action,
+                        profile: run.profile.clone(),
+                        cwd: wt.path,
+                        fork_session: resume_session_id.is_some(),
+                        resume_session_id,
+                        system_prompt: Some(prompts::system_prompt(&detail)),
+                        json_schema: None,
                     };
                     let result = adapter.run(request, &with_transcript(&transcript, &question), &cancel)?;
                     let body = clean_draft(result.text.as_deref().unwrap_or(""));
-                    if body.is_empty() { return Err(ProviderError::BadOutput); }
+                    if body.is_empty() {
+                        return Err(ProviderError::BadOutput);
+                    }
                     let mut stamp = RunStamp::requested(run.clone());
                     stamp.confirm(&result);
                     Ok((body, stamp))
@@ -322,9 +340,16 @@ impl DiscussController {
                                 if revision.is_some() && revision == s.detail.as_ref().map(PRDetail::revision) {
                                     s.scroll_to_anchor(&thread.anchor);
                                 } else {
-                                    s.banner = Some("The draft belongs to an older or unknown PR revision. Its text is available in Review.".into());
+                                    s.banner = Some(
+                                        "The draft belongs to an older or unknown PR revision. Its text is available in Review.".into(),
+                                    );
                                 }
-                                s.start_comment_at(Some(thread.anchor.clone()), &body, Some(&format!("Drafted from Discuss · {label}")), revision);
+                                s.start_comment_at(
+                                    Some(thread.anchor.clone()),
+                                    &body,
+                                    Some(&format!("Drafted from Discuss · {label}")),
+                                    revision,
+                                );
                             }
                             Err(e) => c.draft_state = TaskState::AiFailed(Failure::new(run.action, run.profile, "draft", e)),
                         }
@@ -341,17 +366,28 @@ impl DiscussController {
         }
     }
 
-    fn start_session(&mut self, pr: &PRStore, wt: &Worktree, detail: &PRDetail, run: RunKey, resume: Option<String>) -> Result<(), ProviderError> {
+    fn start_session(
+        &mut self,
+        pr: &PRStore,
+        wt: &Worktree,
+        detail: &PRDetail,
+        run: RunKey,
+        resume: Option<String>,
+    ) -> Result<(), ProviderError> {
         if self.session.as_ref().is_some_and(|(_, key, _)| *key == run) {
             return Ok(());
         }
         self.reset_session();
         self.reducer.clear_session_id();
-        let adapter = pr.services.adapter(run.action, &run.profile)?;
+        let adapter = pr.services.adapter(run.profile.provider)?;
         let request = RunRequest {
-            action: run.action, profile: run.profile.clone(), cwd: wt.path.clone(),
-            resume_session_id: resume, fork_session: false,
-            system_prompt: Some(prompts::system_prompt(detail)), json_schema: None,
+            action: run.action,
+            profile: run.profile.clone(),
+            cwd: wt.path.clone(),
+            resume_session_id: resume,
+            fork_session: false,
+            system_prompt: Some(prompts::system_prompt(detail)),
+            json_schema: None,
         };
         let spawner = pr.spawner.clone();
         let r = pr.pr_ref.clone();
@@ -372,18 +408,30 @@ impl DiscussController {
             return;
         }
         let Some(turn) = &mut self.turn else {
-            if matches!(out, SessionOutput::Exited { .. }) { self.session = None; }
+            if matches!(out, SessionOutput::Exited { .. }) {
+                self.session = None;
+            }
             return;
         };
         match out {
             SessionOutput::Event(Event::Result(result)) => {
-                if let Some((_, _, s)) = &self.session { s.set_turn_active(false); }
+                if let Some((_, _, s)) = &self.session {
+                    s.set_turn_active(false);
+                }
                 turn.stamp.confirm(&result);
                 if turn.stopping || result.subtype == "cancelled" {
                     self.complete_turn(pr, Err(ProviderError::Cancelled));
                 } else if result.is_error {
                     self.complete_turn(pr, Err(ProviderError::Failed(result.text.unwrap_or(result.subtype))));
                 } else {
+                    if let Some(text) = &result.text {
+                        if !text.is_empty() && !self.reducer.messages()[turn.first_message..].iter().any(|m| m.role == Role::Assistant) {
+                            self.reducer.apply(&Event::Assistant {
+                                message_id: new_id(),
+                                blocks: vec![review_buddy_core::ai::ContentBlock::Text(text.clone())],
+                            });
+                        }
+                    }
                     self.reducer.apply(&Event::Result(result));
                     self.complete_turn(pr, Ok(()));
                 }
@@ -399,7 +447,9 @@ impl DiscussController {
             }
             SessionOutput::Event(_) => {}
             SessionOutput::Exited { status, stderr } => {
-                let e = if turn.stopping { ProviderError::Cancelled } else {
+                let e = if turn.stopping {
+                    ProviderError::Cancelled
+                } else {
                     let cause = if stderr.trim().is_empty() { "The provider exited before finishing the turn." } else { stderr.trim() };
                     ProviderError::Failed(format!("{cause} Exit code {status}."))
                 };
@@ -418,7 +468,9 @@ impl DiscussController {
                 let failure = Failure::new(turn.stamp.key.action, turn.stamp.key.profile.clone(), "turn", error.clone());
                 self.reducer.process_exited(-1, &failure.message());
                 self.failure = Some(failure);
-                if !fixing && self.input.is_empty() { self.input = turn.question.clone(); }
+                if !fixing && self.input.is_empty() {
+                    self.input = turn.question.clone();
+                }
             }
             self.reset_session();
         }
@@ -450,7 +502,11 @@ impl DiscussController {
         let wt = pr.worktree();
         let env = pr.env();
         let result = result.and_then(|()| {
-            if pr.detail.as_ref().is_some_and(|d| stamp.key.matches_revision(d)) { Ok(()) } else { Err(revision_changed()) }
+            if pr.detail.as_ref().is_some_and(|d| stamp.key.matches_revision(d)) {
+                Ok(())
+            } else {
+                Err(revision_changed())
+            }
         });
         let stamp = stamp.clone();
         pr.spawner.spawn(move || {
@@ -460,7 +516,8 @@ impl DiscussController {
                     let (Some(git), Some(wt), Some(before)) = (&env.worktrees, &wt, &before) else {
                         return Err(ProviderError::Failed("The Fix it checkout is no longer available.".into()));
                     };
-                    git.commit_fix(wt, before).map_err(ProviderError::Failed)?
+                    git.commit_fix(wt, before)
+                        .map_err(ProviderError::Failed)?
                         .ok_or_else(|| ProviderError::Failed("No local changes were produced.".into()))
                 });
                 if out.is_err() && before.is_some() {
@@ -488,8 +545,12 @@ impl DiscussController {
                 }
                 s.with_controller(&tid, |c, _| {
                     c.status = None;
-                    if let Some(failure) = failure { c.failure = Some(failure); }
-                    if let Some(preview) = preview { c.fix_preview = Some(preview); }
+                    if let Some(failure) = failure {
+                        c.failure = Some(failure);
+                    }
+                    if let Some(preview) = preview {
+                        c.fix_preview = Some(preview);
+                    }
                 });
                 s.refresh_git_state(false);
                 s.run_next_queued_fix();
@@ -513,8 +574,11 @@ impl DiscussController {
     }
 
     pub fn start_new_session(&mut self, pr: &mut PRStore) {
-        if self.is_running() { return; }
+        if self.is_running() {
+            return;
+        }
         self.reset_session();
+        self.failure = None;
         if let Some(mut thread) = pr.discuss_threads.get(&self.thread_id).cloned() {
             thread.session_id = None;
             pr.update_discuss_thread(thread);
@@ -522,8 +586,12 @@ impl DiscussController {
     }
 
     pub fn shutdown(&self) {
-        if let Some((_, _, session)) = &self.session { session.terminate(); }
-        if let Some(cancel) = &self.draft_cancel { cancel.cancel(); }
+        if let Some((_, _, session)) = &self.session {
+            session.terminate();
+        }
+        if let Some(cancel) = &self.draft_cancel {
+            cancel.cancel();
+        }
     }
 }
 
@@ -531,9 +599,12 @@ fn resume_id(thread: &DiscussThread, run: &RunKey) -> Option<String> {
     if run.action == Action::Fix {
         return None;
     }
-    let compatible = thread.session_run.as_ref().map_or(run.profile.provider == Provider::Claude, |stamp|
-        stamp.key.profile.provider == run.profile.provider && stamp.key.base_oid == run.base_oid
-            && stamp.key.head_oid == run.head_oid && stamp.key.prompt_format == run.prompt_format);
+    let compatible = thread.session_run.as_ref().map_or(run.profile.provider == Provider::Claude, |stamp| {
+        stamp.key.profile.provider == run.profile.provider
+            && stamp.key.base_oid == run.base_oid
+            && stamp.key.head_oid == run.head_oid
+            && stamp.key.prompt_format == run.prompt_format
+    });
     compatible.then(|| thread.session_id.clone()).flatten()
 }
 
@@ -549,9 +620,19 @@ fn revision_changed() -> ProviderError {
     ProviderError::Failed("The PR revision changed. Review the current diff before retrying.".into())
 }
 
+fn anchor_matches(thread: &DiscussThread, detail: &PRDetail) -> bool {
+    thread.status == DiscussStatus::Active
+        && match thread.anchor.side {
+            DiffSide::Left => thread.commit_sha == detail.base_oid && thread.left_head_sha.as_ref() == Some(&detail.head_oid),
+            DiffSide::Right => thread.commit_sha == detail.head_oid,
+        }
+}
+
 /// Read the pinned blob, never a path in the checkout (which could be a symlink).
 fn anchored_context(
-    env: &crate::pr_store::Env, wt: &Worktree, thread: &DiscussThread,
+    env: &crate::pr_store::Env,
+    wt: &Worktree,
+    thread: &DiscussThread,
 ) -> Result<(CodeAnchor, String, Vec<String>, String), String> {
     let git = env.worktrees.as_ref().ok_or("git was not found")?;
     let mut anchor = thread.anchor.clone();

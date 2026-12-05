@@ -266,7 +266,7 @@ impl PRStore {
         let run = RunKey::new(&detail, action, profile.clone());
         self.auto_ai_attempted.insert((action, run.base_oid.clone(), run.head_oid.clone()));
         let fail = move |stage, error| TaskState::AiFailed(Failure::new(action, profile.clone(), stage, error));
-        let adapter = match self.services.adapter(action, &run.profile) {
+        let adapter = match self.services.adapter(run.profile.provider) {
             Ok(adapter) => adapter,
             Err(e) => {
                 self.set_ai_state(action, fail("prepare", e));
@@ -292,6 +292,7 @@ impl PRStore {
             let services = s.services.clone();
             s.spawner.spawn(move || {
                 let result = (|| {
+                    services.check_action(run.profile.provider, action).map_err(|e| fail("capabilities", e))?;
                     services.validate_selection(&run.profile, &wt.path).map_err(|e| fail("selection", e))?;
                     let git = env.worktrees.as_ref().unwrap();
                     // A reused worktree might predate this PR revision. Fetch only if the pinned objects are missing.
@@ -351,6 +352,13 @@ impl PRStore {
                                 let (Some(start), Some(end)) = (v["startLine"].as_i64(), v["endLine"].as_i64()) else {
                                     return Err(bad_output(ProviderError::BadOutput));
                                 };
+                                if v["side"].as_str().and_then(DiffSide::parse).is_none()
+                                    || !matches!(v["severity"].as_str(), Some("high" | "medium" | "low" | "nit"))
+                                    || !v["body"].is_string()
+                                    || !(v["suggestion"].is_string() || v["suggestion"].is_null())
+                                {
+                                    return Err(bad_output(ProviderError::BadOutput));
+                                }
                                 let mut f: AIFinding = serde_json::from_value(v.clone()).map_err(|_| bad_output(ProviderError::BadOutput))?;
                                 if start >= 1 && end >= start && valid_finding(&parsed, &f) {
                                     f.id = new_id();
@@ -443,6 +451,17 @@ impl PRStore {
         let f = self.findings.get_mut(id)?;
         f.state = state;
         let f = f.clone();
+        if let Some(run) = &self.findings_run {
+            for entry in &mut self.ai_cache {
+                if let CachedAiResult::PreReview(cached) = entry {
+                    if cached.run.as_ref().is_some_and(|stamp| stamp.key == run.key) {
+                        if let Some(f) = cached.findings.iter_mut().find(|f| f.id == id) {
+                            f.state = state;
+                        }
+                    }
+                }
+            }
+        }
         self.persist();
         Some(f)
     }

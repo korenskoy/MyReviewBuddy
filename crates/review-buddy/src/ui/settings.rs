@@ -302,7 +302,7 @@ fn ai_tab(ui: &mut Ui, state: &AppState, edited: &mut AppSettings) {
                 }
                 if let Some(profile) = edited.ai_actions.get_mut(&action) {
                     super::ai_profiles::editor(ui, &state.services, &cwd, profile);
-                    if let Some(reason) = super::ai_profiles::unavailable(&state.services, &cwd, action, profile) {
+                    if let Some(reason) = super::ai_profiles::unavailable(ui.ctx(), &state.services, &cwd, action, profile) {
                         ui.label(reason);
                     }
                 }

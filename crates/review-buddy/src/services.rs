@@ -28,6 +28,7 @@ pub trait WorktreeProviding: Send + Sync {
     fn merge_base(&self, repo_dir: &Path, base: &str, head: &str) -> GitResult<String>;
     fn file_contents(&self, repo_dir: &Path, sha: &str, path: &str) -> GitResult<Vec<u8>>;
     fn pending_fix_changes(&self, wt: &Worktree) -> GitResult<String>;
+    fn checkout_contains(&self, wt: &Worktree, head: &str) -> GitResult<bool>;
     fn commit_fix(&self, wt: &Worktree, before: &str) -> GitResult<Option<String>>;
     fn head_sha(&self, wt: &Worktree) -> GitResult<String>;
     fn commit_diff(&self, wt: &Worktree, sha: &str) -> GitResult<Vec<u8>>;
@@ -77,6 +78,9 @@ impl WorktreeProviding for WorktreeManager {
     fn pending_fix_changes(&self, wt: &Worktree) -> GitResult<String> {
         s(WorktreeManager::pending_fix_changes(self, wt))
     }
+    fn checkout_contains(&self, wt: &Worktree, head: &str) -> GitResult<bool> {
+        s(WorktreeManager::checkout_contains(self, wt, head))
+    }
     fn commit_fix(&self, wt: &Worktree, before: &str) -> GitResult<Option<String>> {
         s(WorktreeManager::commit_fix(self, wt, before))
     }
@@ -109,6 +113,7 @@ pub struct Services {
     pub worktrees: Option<Arc<dyn WorktreeProviding>>,
     pub adapters: HashMap<Provider, Arc<dyn ProviderAdapter>>,
     catalogs: Arc<RwLock<HashMap<(Provider, PathBuf), Catalog>>>,
+    capabilities: Arc<RwLock<HashMap<(Provider, Action), Option<Result<(), ProviderError>>>>>,
 }
 
 impl Services {
@@ -129,6 +134,7 @@ impl Services {
                 (Provider::Claude, Arc::new(ai::claude::Adapter::new(path)) as Arc<dyn ProviderAdapter>)
             }).collect(),
             catalogs: Arc::default(),
+            capabilities: Arc::default(),
         }
     }
 
@@ -143,6 +149,9 @@ impl Services {
         let mut services = Services::new(Arc::new(GitHubClient::with_tokens(auth)), store, settings, worktrees, ToolLocator::find("claude"));
         if let Some(path) = ToolLocator::find("codex") {
             services.adapters.insert(Provider::Codex, Arc::new(ai::codex::Adapter::new(path)));
+        }
+        if let Some(path) = ToolLocator::find("opencode") {
+            services.adapters.insert(Provider::OpenCode, Arc::new(ai::opencode::Adapter::new(path)));
         }
         services
     }
@@ -198,10 +207,40 @@ impl Services {
         });
     }
 
-    pub fn adapter(&self, action: Action, profile: &Profile) -> Result<Arc<dyn ProviderAdapter>, ProviderError> {
-        let adapter = self.adapters.get(&profile.provider).ok_or(ProviderError::NotInstalled)?;
-        adapter.supports(action)?;
-        Ok(adapter.clone())
+    pub fn adapter(&self, provider: Provider) -> Result<Arc<dyn ProviderAdapter>, ProviderError> {
+        self.adapters.get(&provider).cloned().ok_or(ProviderError::NotInstalled)
+    }
+
+    pub fn check_action(&self, provider: Provider, action: Action) -> Result<(), ProviderError> {
+        let result = self.adapter(provider)?.supports(action);
+        self.capabilities.write().unwrap().insert((provider, action), Some(result.clone()));
+        result
+    }
+
+    /// Capability probes can start a local service. Never run one on the UI thread.
+    pub fn action_error(&self, ctx: &egui::Context, provider: Provider, action: Action, refresh: bool) -> Option<ProviderError> {
+        let adapter = match self.adapter(provider) {
+            Ok(adapter) => adapter,
+            Err(error) => return Some(error),
+        };
+        let key = (provider, action);
+        {
+            let mut capabilities = self.capabilities.write().unwrap();
+            if let Some(status) = capabilities.get(&key) {
+                if status.is_none() || !refresh {
+                    return status.as_ref().and_then(|r| r.as_ref().err()).cloned();
+                }
+            }
+            capabilities.insert(key, None);
+        }
+        let capabilities = self.capabilities.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let status = adapter.supports(action);
+            capabilities.write().unwrap().insert(key, Some(status));
+            ctx.request_repaint();
+        });
+        None
     }
 
     pub fn validate_selection(&self, profile: &Profile, cwd: &Path) -> Result<(), ProviderError> {

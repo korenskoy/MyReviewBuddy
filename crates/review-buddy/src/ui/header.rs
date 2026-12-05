@@ -56,7 +56,7 @@ pub fn pr_header(ui: &mut Ui, store: &mut PRStore) -> bool {
         ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 24.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
             super::ai_profiles::invocation(ui, store, AiAction::Summary);
             let cwd = store.worktree().map_or_else(std::env::temp_dir, |w| w.path);
-            let unavailable = super::ai_profiles::unavailable(&store.services, &cwd, AiAction::Summary, &store.ai_profile(AiAction::Summary));
+            let unavailable = super::ai_profiles::unavailable(ui.ctx(), &store.services, &cwd, AiAction::Summary, &store.ai_profile(AiAction::Summary));
             // Always here: shows/hides the summary, or generates one if there is none.
             let has_summary = store.summary.is_some() || store.summary_state.is_running();
             let shown = has_summary && !mem.summary_collapsed;
@@ -160,7 +160,7 @@ fn summary_card(ui: &mut Ui, store: &mut PRStore, mem: &mut HeaderMem, p: &Palet
                 }
                 if !store.summary_state.is_running() && (store.summary.is_some() || !matches!(store.summary_state, TaskState::Idle)) {
                     let cwd = store.worktree().map_or_else(std::env::temp_dir, |w| w.path);
-                    let why = super::ai_profiles::unavailable(&store.services, &cwd, AiAction::Summary, &store.ai_profile(AiAction::Summary));
+                    let why = super::ai_profiles::unavailable(ui.ctx(), &store.services, &cwd, AiAction::Summary, &store.ai_profile(AiAction::Summary));
                     let title = if matches!(store.summary_state, TaskState::Idle) { "Regenerate" } else { "Retry summary" };
                     if ui.add_enabled(why.is_none(), egui::Button::new(title)).on_disabled_hover_text(why.unwrap_or_default()).clicked() {
                         store.start_summarize();

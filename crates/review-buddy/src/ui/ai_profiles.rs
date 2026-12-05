@@ -11,8 +11,12 @@ pub fn invocation(ui: &mut egui::Ui, store: &mut PRStore, action: Action) {
     let mut profile = store.ai_overrides.get(&action).cloned();
     menu(ui, &store.services, &cwd, action, &inherited, &mut profile);
     match profile {
-        Some(profile) => { store.ai_overrides.insert(action, profile); }
-        None => { store.ai_overrides.remove(&action); }
+        Some(profile) => {
+            store.ai_overrides.insert(action, profile);
+        }
+        None => {
+            store.ai_overrides.remove(&action);
+        }
     }
 }
 
@@ -31,15 +35,22 @@ pub fn menu(ui: &mut egui::Ui, services: &Services, cwd: &Path, action: Action, 
             } else {
                 ui.label(inherited.label());
             }
-            if let Some(why) = unavailable(services, cwd, action, override_.as_ref().unwrap_or(inherited)) {
+            if let Some(why) = unavailable(ui.ctx(), services, cwd, action, override_.as_ref().unwrap_or(inherited)) {
                 ui.label(why);
+                if ui.button("Recheck access").clicked() {
+                    services.action_error(ui.ctx(), override_.as_ref().unwrap_or(inherited).provider, action, true);
+                }
             }
-        }).response.on_hover_text(label);
+        })
+        .response
+        .on_hover_text(label);
     });
 }
 
-pub fn unavailable(services: &Services, cwd: &Path, action: Action, profile: &Profile) -> Option<String> {
-    services.adapter(action, profile).map(|_| ()).and_then(|_| services.validate_selection(profile, cwd)).err()
+pub fn unavailable(ctx: &egui::Context, services: &Services, cwd: &Path, action: Action, profile: &Profile) -> Option<String> {
+    services
+        .action_error(ctx, profile.provider, action, false)
+        .or_else(|| services.validate_selection(profile, cwd).err())
         .map(|error| error.to_string())
 }
 
@@ -47,8 +58,11 @@ pub fn editor(ui: &mut egui::Ui, services: &Services, cwd: &Path, profile: &mut 
     let last = profile.provider;
     egui::ComboBox::from_id_salt("provider").selected_text(last.label()).show_ui(ui, |ui| {
         for provider in Provider::ALL {
-            let label: String = if services.adapters.contains_key(&provider) { provider.label().into() }
-                else { format!("{} · unavailable", provider.label()) };
+            let label: String = if services.adapters.contains_key(&provider) {
+                provider.label().into()
+            } else {
+                format!("{} · unavailable", provider.label())
+            };
             ui.selectable_value(&mut profile.provider, provider, label);
         }
     });
@@ -107,7 +121,10 @@ pub fn editor(ui: &mut egui::Ui, services: &Services, cwd: &Path, profile: &mut 
     if let Some(Effort::Fixed) = selected_model.map(|m| &m.effort) {
         ui.label("The model sets its own effort.");
     }
-    let selected_levels = selected_model.and_then(|m| match &m.effort { Effort::Levels(levels) => Some(levels), _ => None });
+    let selected_levels = selected_model.and_then(|m| match &m.effort {
+        Effort::Levels(levels) => Some(levels),
+        _ => None,
+    });
     egui::ComboBox::from_id_salt("effort").selected_text(profile.effort.as_deref().unwrap_or("Default effort")).show_ui(ui, |ui| {
         ui.selectable_value(&mut profile.effort, None, "Default effort");
         if let Some(levels) = selected_levels {
@@ -133,8 +150,12 @@ pub fn failure(ui: &mut egui::Ui, failure: &Failure) {
 pub fn task_notice(ui: &mut egui::Ui, task: &TaskState) {
     match task {
         TaskState::AiFailed(err) => failure(ui, err),
-        TaskState::Failed(err) => { ui.label(err); }
-        TaskState::Cancelled => { ui.label("Cancelled"); }
+        TaskState::Failed(err) => {
+            ui.label(err);
+        }
+        TaskState::Cancelled => {
+            ui.label("Cancelled");
+        }
         _ => {}
     }
 }
