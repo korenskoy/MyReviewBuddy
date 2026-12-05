@@ -37,10 +37,38 @@ impl ClaudeConfig {
             fork_session: false,
             append_system_prompt: None,
             model: None,
-            permission_mode: "bypassPermissions".into(),
+            permission_mode: "plan".into(),
             json_schema: None,
             extra_args: vec![],
         }
+    }
+
+    pub fn discuss(executable: String, cwd: PathBuf, fix: bool) -> Self {
+        let mut cfg = Self::new(executable, cwd);
+        cfg.extra_args = [
+            "--restricted",
+            "--strict-mcp-config",
+            "--no-chrome",
+            "--disable-slash-commands",
+            "--tools",
+            if fix { "Read,Glob,Grep,Bash" } else { "Read,Glob,Grep" },
+            "--disallowedTools",
+            "mcp__*",
+            "--settings",
+            if fix {
+                r#"{"disableAllHooks":true,"sandbox":{
+                    "enabled":true,"failIfUnavailable":true,"allowUnsandboxedCommands":false,
+                    "excludedCommands":[],"autoAllowBashIfSandboxed":true,
+                    "network":{"strictAllowlist":true,"allowedDomains":[],"allowAllUnixSockets":false,"allowLocalBinding":false}
+                }}"#
+            } else {
+                r#"{"disableAllHooks":true}"#
+            },
+        ].into_iter().map(str::to_string).collect();
+        if fix {
+            cfg.permission_mode = "dontAsk".into();
+        }
+        cfg
     }
 
     /// Arguments for a long-lived streaming session.

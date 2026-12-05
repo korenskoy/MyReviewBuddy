@@ -50,9 +50,11 @@ can read the rest of the codebase, answer questions, and fix the code for you.
 
 - A private conversation about the selected code, shown in a side panel and marked inline in
   the diff. Nothing is posted to GitHub.
-- Claude runs in a git worktree of the PR, so it can search and read the whole repository.
-- **Fix it** has Claude change the code and commit to a local branch. You review the commits,
-  then push them to the PR branch. Review Buddy never force-pushes.
+- Discuss lets Claude search and read the local PR checkout without shell or write tools.
+  Review Buddy reads the selected lines and surrounding context from the anchored Git commit.
+- **Fix it** starts a separate session that can edit and commit locally through a sandboxed
+  shell with no network access. If the sandbox is unavailable, Fix it cannot run.
+  You review the commits before confirming **Push** in the app.
 - **Comment** turns the conclusion into a draft GitHub comment that you can edit before posting.
 
 ### AI summary and reading order
@@ -82,6 +84,8 @@ The **Summary** row above the file tree opens the PR's overview, like GitHub's C
 - When someone pushes to the open PR, a bar offers **Refresh**. Refresh reloads the diff and
   fast-forwards the local checkout, as long as that doesn't discard your local commits or
   uncommitted changes.
+- On reopening a closed or merged PR, Review Buddy only removes its checkout if Git verifies
+  that it has no local changes or commits absent from the PR head. It leaves the branch intact.
 
 ## Install
 
@@ -99,7 +103,9 @@ The **Summary** row above the file tree opens the PR's overview, like GitHub's C
 - [GitHub CLI](https://cli.github.com), signed in with `gh auth login`. Alternatively, enter a
   personal access token in Settings.
 - [Claude Code](https://claude.com/claude-code) (`claude`) for Discuss, the AI summary and the
-  pre-review. The rest of the app works without it.
+  pre-review. Discuss and Fix it use the restricted mode and strict sandbox settings available
+  in Claude Code 2.1.337. Update Claude Code if it rejects these options.
+  The rest of the app works without it.
 
 Claude Code runs locally under your own account. Review Buddy has no server, and talks only to
 GitHub and to the `claude` process on your Mac.

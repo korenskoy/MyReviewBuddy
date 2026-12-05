@@ -217,33 +217,20 @@ fn start_discuss_on_file0(h: &mut Harness) -> String {
     h.act(|s| s.start_discuss(Some(a), None)).unwrap()
 }
 
-/// A Discuss agent that ran `git push` itself: the turn's end reloads the PR.
 #[test]
-fn discuss_turn_that_pushed_reloads_the_diff() {
-    let mut h = Harness::new();
-    h.load();
-    let id = start_discuss_on_file0(&mut h);
-    h.ctl(&id, |c, s| c.send(s, "push it"));
-    let new_head = "c".repeat(40);
-    h.worktrees.set_head(&new_head);
-    h.demo.simulate_push(&new_head, Some(new_diff()));
-    h.sessions.get(0).reply("Pushed.", "sess-1");
-    h.drain();
-    assert_eq!(h.s().detail.as_ref().unwrap().head_oid, new_head);
-    assert_eq!(h.s().files()[0].hunks.len(), 3);
-}
-
-/// Someone else pushed: don't reload under the user, just flag it as outdated.
-#[test]
-fn discuss_turn_does_not_reload_for_others_pushes() {
+fn discuss_does_not_reload_and_polling_flags_a_remote_push() {
     let mut h = Harness::new();
     h.load();
     let id = start_discuss_on_file0(&mut h);
     h.ctl(&id, |c, s| c.send(s, "hi"));
     let old_head = h.s().detail.as_ref().unwrap().head_oid.clone();
-    h.demo.simulate_push(&"d".repeat(40), None);
+    let new_head = "c".repeat(40);
+    h.worktrees.set_head(&new_head);
+    h.demo.simulate_push(&new_head, Some(new_diff()));
     h.sessions.get(0).reply("Hello.", "sess-1");
     h.drain();
+    assert_eq!(h.demo_count("push"), 0);
+    h.act(|s| s.check_for_updates(true));
     assert!(h.s().is_outdated());
     assert_eq!(h.s().detail.as_ref().unwrap().head_oid, old_head);
 }

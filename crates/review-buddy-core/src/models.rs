@@ -819,9 +819,15 @@ pub struct DiscussThread {
     #[serde(rename = "ref")]
     pub pr_ref: PRRef,
     pub anchor: CodeAnchor,
-    /// Head commit the anchor's line numbers refer to.
+    /// Head for a right-side anchor, base tip for a left-side anchor.
     #[serde(rename = "commitSHA")]
     pub commit_sha: String,
+    /// The other tip needed to resolve the left side to the Git merge base.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left_head_sha: Option<String>,
+    /// Left-side path when GitHub addresses a rename by its new path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_path: Option<String>,
     /// Hash of the anchored lines' text, used to detect edits on remap.
     pub anchor_text_hash: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -843,6 +849,8 @@ impl DiscussThread {
             pr_ref,
             anchor,
             commit_sha: commit_sha.into(),
+            left_head_sha: None,
+            old_path: None,
             anchor_text_hash,
             session_id: None,
             messages: vec![],

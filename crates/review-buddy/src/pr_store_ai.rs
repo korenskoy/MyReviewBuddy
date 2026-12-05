@@ -19,19 +19,14 @@ impl PRStore {
     pub fn start_discuss(&mut self, anchor: Option<CodeAnchor>, seed: Option<String>) -> Option<String> {
         let anchor = anchor.or_else(|| self.selection.as_ref().map(|s| s.anchor()))?;
         let detail = self.detail.clone()?;
-        let mut seed = seed;
-        // A character selection points at something specific: start the question with it.
-        if seed.is_none() {
-            if let (Some(sel), Some(text)) = (&self.selection, self.selected_text()) {
-                let t = text.trim();
-                if sel.is_partial() && !t.is_empty() && !t.contains('\n') {
-                    seed = Some(format!("`{t}` "));
-                }
-            }
-        }
         let lines = self.lines_for(&anchor);
         let sha = if anchor.side == DiffSide::Right { detail.head_oid.clone() } else { detail.base_oid.clone() };
-        let t = DiscussThread::new(self.pr_ref.clone(), anchor, sha, DiscussThread::hash_lines(&lines));
+        let mut t = DiscussThread::new(self.pr_ref.clone(), anchor, sha, DiscussThread::hash_lines(&lines));
+        if t.anchor.side == DiffSide::Left {
+            t.left_head_sha = Some(detail.head_oid);
+            t.old_path = self.files().iter().find(|f| f.path() == t.anchor.path && f.old_path != f.path())
+                .map(|f| f.old_path.clone());
+        }
         let id = t.id.clone();
         self.update_discuss_thread(t);
         self.selection = None;
@@ -116,22 +111,31 @@ impl PRStore {
             let env = self.env();
             let head = detail.head_oid.clone();
             self.spawner.spawn(move || {
-                let data = w.diff_path(&wt.repo_dir, &t.commit_sha, &head, &t.anchor.path).ok();
-                let parsed = data.map(UnifiedDiffParser::parse_bytes);
-                let fd = parsed.as_ref().and_then(|d| d.files.first());
+                let Ok(data) = w.diff_path(&wt.repo_dir, &t.commit_sha, &head, &t.anchor.path) else {
+                    return crate::rt::job(|_| {});
+                };
+                let parsed = UnifiedDiffParser::parse_bytes(data);
+                let fd = parsed.files.first();
                 let mut u = t.clone();
                 match LineMapper::new(fd).map_range(t.anchor.start_line..=t.anchor.end_line) {
                     Some(r) => {
                         u.anchor = CodeAnchor::new(t.anchor.path.clone(), DiffSide::Right, *r.start(), *r.end());
-                        u.commit_sha = head;
+                        u.commit_sha = head.clone();
                     }
                     None => u.status = DiscussStatus::Outdated,
                 }
                 with_pr(&env.pr_ref, move |s| {
-                    if s.discuss_threads.contains_key(&u.id) {
-                        s.update_discuss_thread(u);
-                        s.rebuild_layout(true);
+                    let Some(mut current) = s.discuss_threads.get(&u.id).cloned() else { return };
+                    if current.commit_sha != t.commit_sha || current.anchor != t.anchor || current.status != t.status
+                        || s.detail.as_ref().is_none_or(|d| d.head_oid != head)
+                    {
+                        return;
                     }
+                    current.anchor = u.anchor;
+                    current.commit_sha = u.commit_sha;
+                    current.status = u.status;
+                    s.update_discuss_thread(current);
+                    s.rebuild_layout(true);
                 })
             });
         }
@@ -170,7 +174,11 @@ impl PRStore {
             return;
         }
         let Some(next) = self.fix_requests.iter().find(|f| f.status == FixStatus::Queued).cloned() else { return };
-        self.with_controller(&next.thread_id, |c, s| c.run_fix(s, &next.id));
+        self.with_controller(&next.thread_id, |c, s| {
+            if !c.is_running() {
+                c.run_fix(s, &next.id);
+            }
+        });
     }
 
     pub fn fix_status(&self, thread_id: &str) -> Option<&FixRequest> {

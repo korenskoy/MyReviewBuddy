@@ -200,17 +200,21 @@ impl WorktreeManager {
                 std::fs::create_dir_all(parent)?;
             }
             let _ = self.run(args!["--git-dir", path_str(&repo_dir), "worktree", "prune"]);
-            self.check(args![
-                "--git-dir",
-                path_str(&repo_dir),
-                "worktree",
-                "add",
-                "--quiet",
-                "-B",
-                branch,
-                path_str(&path),
-                head_ref
-            ])?;
+            let repo = path_str(&repo_dir);
+            let exists = self.run(args!["--git-dir", &repo, "show-ref", "--verify", "--quiet", format!("refs/heads/{branch}")])?;
+            match exists.status {
+                0 => {
+                    // Auto-cleanup leaves the branch intact. Never reset it on reopening.
+                    self.check(args!["--git-dir", &repo, "worktree", "add", "--quiet", path_str(&path), branch])?;
+                    if self.local_commits(&wt)?.is_empty() && !self.is_dirty(&wt)? {
+                        self.run(args!["-C", path_str(&path), "merge", "--ff-only", "--quiet", head_ref])?;
+                    }
+                }
+                1 => {
+                    self.check(args!["--git-dir", &repo, "worktree", "add", "--quiet", "-b", branch, path_str(&path), head_ref])?;
+                }
+                _ => return Err(WorktreeError::Command(exists.stderr_string())),
+            }
         }
         Ok(wt)
     }
@@ -352,10 +356,33 @@ impl WorktreeManager {
         Ok(())
     }
 
-    pub fn remove(&self, wt: &Worktree) -> Result<()> {
-        let repo = path_str(&wt.repo_dir);
-        self.check(args!["--git-dir", repo.clone(), "worktree", "remove", "--force", path_str(&wt.path)])?;
-        let _ = self.run(args!["--git-dir", repo, "branch", "-D", wt.branch.clone()]);
+    /// Delete only a disposable checkout. A failed check is never permission to remove it.
+    pub fn remove_if_clean(&self, wt: &Worktree, pr_head: &str) -> Result<()> {
+        let path = path_str(&wt.path);
+        let status = self.check(args![
+            "-C", &path, "-c", "core.fsmonitor=false", "status", "--porcelain=v1",
+            "--untracked-files=all", "--ignored=matching", "--ignore-submodules=none"
+        ])?;
+        if !status.stdout.is_empty() || !status.stderr.is_empty() {
+            return Ok(());
+        }
+        let index = self.check(args!["-C", &path, "ls-files", "-v", "-z"])?;
+        // Git status can hide edits to paths marked skip-worktree or assume-unchanged.
+        if !index.stderr.is_empty() || index.stdout.split(|&b| b == 0).filter_map(|e| e.first())
+            .any(|b| *b == b'S' || b.is_ascii_lowercase())
+        {
+            return Ok(());
+        }
+        let head = self.head_sha(wt)?;
+        let ancestor = self.run(args!["--no-replace-objects", "-C", &path, "merge-base", "--is-ancestor", &head, pr_head])?;
+        if ancestor.status == 1 {
+            return Ok(());
+        }
+        if ancestor.status != 0 {
+            return Err(WorktreeError::Command(ancestor.stderr_string()));
+        }
+        self.check(args!["-c", "core.fsmonitor=false", "-c", "status.showUntrackedFiles=all",
+            "--git-dir", path_str(&wt.repo_dir), "worktree", "remove", &path])?;
         Ok(())
     }
 
@@ -394,8 +421,14 @@ impl WorktreeManager {
             .stdout)
     }
 
+    pub fn merge_base(&self, repo_dir: &Path, base: &str, head: &str) -> Result<String> {
+        Ok(trimmed(&self.check(args!["--no-replace-objects", "--git-dir", path_str(repo_dir), "merge-base", base, head])?))
+    }
+
     pub fn file_contents(&self, repo_dir: &Path, sha: &str, path: &str) -> Result<Vec<u8>> {
-        Ok(self.check(args!["--git-dir", path_str(repo_dir), "show", format!("{sha}:{path}")])?.stdout)
+        Ok(self.check(args![
+            "--no-replace-objects", "--git-dir", path_str(repo_dir), "cat-file", "blob", format!("{sha}:{path}")
+        ])?.stdout)
     }
 
     pub fn commit_diff(&self, wt: &Worktree, sha: &str) -> Result<Vec<u8>> {
@@ -563,8 +596,96 @@ mod tests {
         assert_eq!(diff_paths(&file_diff), vec!["a.txt"]);
         assert!(file_diff.contains("@@ -2 +2 @@") && file_diff.contains("\n-two\n+TWO\n"), "{file_diff}");
 
-        m.remove(&wt).unwrap();
+        m.remove_if_clean(&wt, &head).unwrap();
         assert!(!wt.path.exists());
+    }
+
+    #[test]
+    fn cleanup_preserves_worktrees_with_local_data() {
+        for case in ["unstaged", "staged", "untracked", "ignored", "assume-unchanged", "commit", "missing-head"] {
+            let sb = GitSandbox::new();
+            let m = sb.manager();
+            let head = sb.git(&sb.origin, &["rev-parse", "feature"]);
+            let wt = m.ensure_worktree(&sb.pr(&head, true), None).unwrap();
+            let file = match case {
+                "untracked" => "draft.txt",
+                "ignored" => {
+                    sb.write(&wt.repo_dir, "info/exclude", "draft.txt\n");
+                    "draft.txt"
+                }
+                "assume-unchanged" => {
+                    sb.git(&wt.path, &["update-index", "--assume-unchanged", "a.txt"]);
+                    "a.txt"
+                }
+                _ => "a.txt",
+            };
+            if case != "missing-head" {
+                sb.write(&wt.path, file, "keep this\n");
+            }
+            match case {
+                "staged" => { sb.git(&wt.path, &["add", file]); }
+                "commit" => {
+                    sb.git(&wt.path, &["commit", "-qam", "local fix"]);
+                    sb.git(&wt.path, &["update-ref", &wt.remote_head_ref, "HEAD"]);
+                }
+                _ => {}
+            }
+            let before = m.head_sha(&wt).unwrap();
+            let pr_head = if case == "missing-head" { "unknown-head" } else { &head };
+            assert_eq!(m.remove_if_clean(&wt, pr_head).is_err(), case == "missing-head", "{case}");
+            assert_eq!(m.head_sha(&wt).unwrap(), before, "{case}");
+            if case != "missing-head" {
+                assert_eq!(std::fs::read_to_string(wt.path.join(file)).unwrap(), "keep this\n", "{case}");
+            }
+        }
+    }
+
+    #[test]
+    fn reopening_a_cleaned_worktree_does_not_reset_its_branch() {
+        let sb = GitSandbox::new();
+        let m = sb.manager();
+        let head = sb.git(&sb.origin, &["rev-parse", "feature"]);
+        let pr = sb.pr(&head, true);
+        let wt = m.ensure_worktree(&pr, None).unwrap();
+        m.remove_if_clean(&wt, &head).unwrap();
+        assert!(!wt.path.exists());
+
+        let local = sb.git(&wt.repo_dir, &["commit-tree", &format!("{head}^{{tree}}"), "-p", &head, "-m", "unpublished"]);
+        sb.git(&wt.repo_dir, &["update-ref", &format!("refs/heads/{}", wt.branch), &local]);
+        let wt = m.ensure_worktree(&pr, None).unwrap();
+        assert_eq!(m.head_sha(&wt).unwrap(), local);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn pinned_blobs_read_symlink_text_on_both_sides() {
+        use std::os::unix::fs::symlink;
+
+        let sb = GitSandbox::new();
+        let secret = sb.dir.join("local-file");
+        std::fs::write(&secret, "must not be read").unwrap();
+        let m = sb.manager();
+
+        symlink("old-target", sb.origin.join("link")).unwrap();
+        sb.git(&sb.origin, &["add", "link"]);
+        sb.git(&sb.origin, &["commit", "-qm", "base link"]);
+        let common = sb.git(&sb.origin, &["rev-parse", "HEAD"]);
+        sb.git(&sb.origin, &["checkout", "-qB", "feature", &common]);
+        std::fs::remove_file(sb.origin.join("link")).unwrap();
+        symlink(&secret, sb.origin.join("link")).unwrap();
+        sb.git(&sb.origin, &["commit", "-qam", "change link"]);
+        let head = sb.git(&sb.origin, &["rev-parse", "HEAD"]);
+        sb.git(&sb.origin, &["checkout", "-q", "main"]);
+        sb.git(&sb.origin, &["rm", "-q", "link"]);
+        sb.git(&sb.origin, &["commit", "-qm", "advance base"]);
+        let base = sb.git(&sb.origin, &["rev-parse", "HEAD"]);
+
+        let wt = m.ensure_worktree(&sb.pr(&head, true), None).unwrap();
+        assert_eq!(std::fs::read_to_string(wt.path.join("link")).unwrap(), "must not be read");
+        let left = m.merge_base(&wt.repo_dir, &base, &head).unwrap();
+        assert_eq!(left, common);
+        assert_eq!(m.file_contents(&wt.repo_dir, &left, "link").unwrap(), b"old-target");
+        assert_eq!(m.file_contents(&wt.repo_dir, &head, "link").unwrap(), path_str(&secret).as_bytes());
     }
 
     #[test]
@@ -577,7 +698,7 @@ mod tests {
         assert!(!m.managed_repo_dir("o/r").exists());
         let wt = m.ensure_worktree(&sb.pr(&head, true), None).unwrap();
         assert_eq!(m.ensure_existing_worktree(&sb.pr(&head, true), None).unwrap(), Some(wt.clone()));
-        m.remove(&wt).unwrap();
+        m.remove_if_clean(&wt, &head).unwrap();
         assert_eq!(m.ensure_existing_worktree(&sb.pr(&head, true), None).unwrap(), None);
     }
 

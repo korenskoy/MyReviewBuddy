@@ -1,6 +1,7 @@
 //! Port of `Tests/ReviewBuddyUITests/PRStoreTests.swift`.
 
 use std::collections::HashSet;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use review_buddy_core::diff::layout::{DiffViewMode, InlineBlockKind, RowKind};
@@ -293,6 +294,67 @@ fn single_comment_publishes_without_review() {
     let bodies: Vec<String> = h.s().threads[&t.id].comments.iter().map(|c| c.body.clone()).collect();
     assert_eq!(bodies, ["nit", "done"]);
     assert!(h.s().pending_review_id.is_none());
+}
+
+#[test]
+fn published_single_comment_or_reply_is_not_retried_after_read_failure() {
+    let mut h = Harness::with(Opts { flaky: true, ..Default::default() });
+    h.load();
+    let anchor = h.anchor(0, 13);
+    for (reply, mutation) in [(false, "addSingleComment"), (true, "replySingle")] {
+        if reply {
+            let tid = h.s().threads.values().find(|t| t.comments[0].body == "posted").unwrap().id.clone();
+            h.s().start_reply(&tid);
+        } else {
+            h.s().start_comment(Some(anchor.clone()), "", None);
+        }
+        let id = only_composer(&mut h);
+        h.s().update_composer(&id, if reply { "reply" } else { "posted" }.into());
+        h.flaky().fail_pull_request.store(true, Ordering::SeqCst);
+        h.s().submit_composer(&id, true);
+        let receipt = h.take_jobs().pop().unwrap();
+        receipt(&mut h.app);
+        assert!(h.s().composers.is_empty(), "receipt must clear the editor before the read result");
+        h.drain();
+        assert!(h.s().banner.as_deref().is_some_and(|b| b.starts_with("Comment published.")));
+        h.act(|s| s.submit_composer(&id, true));
+
+        h.flaky().fail_pull_request.store(false, Ordering::SeqCst);
+        h.act(|s| s.refresh());
+        assert_eq!(h.demo_count(mutation), 1);
+        let body = if reply { "reply" } else { "posted" };
+        assert_eq!(h.s().threads.values().flat_map(|t| &t.comments).filter(|c| c.body == body).count(), 1);
+    }
+}
+
+#[test]
+fn retrying_a_pending_comment_or_reply_reuses_the_created_review() {
+    for reply in [false, true] {
+        let mut h = Harness::with(Opts { flaky: true, ..Default::default() });
+        h.load();
+        if reply {
+            h.s().start_reply("T0");
+        } else {
+            let anchor = h.anchor(0, 13);
+            h.s().start_comment(Some(anchor), "pending", None);
+        }
+        let id = only_composer(&mut h);
+        h.s().update_composer(&id, "pending".into());
+        h.flaky().fail_review_comment.store(true, Ordering::SeqCst);
+        h.act(|s| s.submit_composer(&id, false));
+        let review = h.s().pending_review_id.clone();
+        assert!(review.is_some());
+        let c = &h.s().composers[&id];
+        assert!(c.error.is_some() && !c.is_submitting);
+        assert_eq!(c.text, "pending");
+
+        h.flaky().fail_review_comment.store(false, Ordering::SeqCst);
+        h.act(|s| s.submit_composer(&id, false));
+        assert_eq!(h.s().pending_review_id, review);
+        assert!(h.s().composers.is_empty());
+        assert_eq!(h.demo_count("startReview"), 1);
+        assert_eq!(h.demo_count(if reply { "reply" } else { "addThread" }), 1);
+    }
 }
 
 #[test]

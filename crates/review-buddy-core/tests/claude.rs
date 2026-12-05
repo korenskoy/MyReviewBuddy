@@ -252,7 +252,7 @@ fn config_args() {
     let s = cfg.streaming_args();
     assert_eq!(&s[..6], &["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"]);
     assert!(s.contains(&"--include-partial-messages".to_string()));
-    assert!(s.contains(&"bypassPermissions".to_string()) && s.contains(&"--fork-session".to_string()));
+    assert!(s.contains(&"plan".to_string()) && s.contains(&"--fork-session".to_string()));
     assert_eq!(s.last().unwrap(), "--x");
     assert!(has_pair(&s, "--resume", "S"));
     assert!(has_pair(&s, "--append-system-prompt", "SYS"));
@@ -268,6 +268,34 @@ fn config_args() {
     let b = bare.streaming_args();
     assert!(!b.contains(&"--model".to_string()) && !b.contains(&"--append-system-prompt".to_string()));
     assert!(!b.contains(&"--resume".to_string()));
+}
+
+#[test]
+fn discuss_cli_enforces_permissions_before_any_prompt() {
+    let args = ClaudeConfig::discuss("claude".into(), "/repo".into(), false).streaming_args();
+    assert!(has_pair(&args, "--permission-mode", "plan"));
+    assert!(has_pair(&args, "--tools", "Read,Glob,Grep"));
+    assert!(has_pair(&args, "--disallowedTools", "mcp__*"));
+    for flag in ["--restricted", "--no-chrome", "--strict-mcp-config", "--disable-slash-commands"] {
+        assert!(args.iter().any(|a| a == flag));
+    }
+
+    let args = ClaudeConfig::discuss("claude".into(), "/repo".into(), true).streaming_args();
+    assert!(has_pair(&args, "--permission-mode", "dontAsk"));
+    assert!(has_pair(&args, "--tools", "Read,Glob,Grep,Bash"));
+    assert!(has_pair(&args, "--disallowedTools", "mcp__*"));
+    let idx = args.iter().position(|a| a == "--settings").unwrap() + 1;
+    let settings: serde_json::Value = serde_json::from_str(&args[idx]).unwrap();
+    let sandbox = &settings["sandbox"];
+    assert_eq!(settings["disableAllHooks"], true);
+    assert_eq!(sandbox["enabled"], true);
+    assert_eq!(sandbox["failIfUnavailable"], true);
+    assert_eq!(sandbox["allowUnsandboxedCommands"], false);
+    assert_eq!(sandbox["excludedCommands"], serde_json::json!([]));
+    let network = &sandbox["network"];
+    assert_eq!(network["strictAllowlist"], true);
+    assert_eq!(network["allowedDomains"], serde_json::json!([]));
+    assert_eq!(network["allowAllUnixSockets"], false);
 }
 
 #[test]
@@ -377,6 +405,7 @@ fn discuss_context_contains_everything() {
     let s = prompts::discuss_context(
         &pr,
         &anchor,
+        "exact-commit",
         &["let a = 1".into(), "let b = 2".into()],
         Some("// around"),
         &[thread("src/cache.swift", 11, "why\nthis?", true)],
@@ -386,13 +415,14 @@ fn discuss_context_contains_everything() {
     assert!(s.contains("o/r#42") && s.contains("Add cache"));
     assert!(s.contains("Speeds up lookups."));
     assert!(s.contains("src/cache.swift lines 10-12 of the new (head) version"));
+    assert!(s.contains("Selected code commit: exact-commit"));
     assert!(s.contains("let a = 1\nlet b = 2"));
     assert!(s.contains("// around"));
     assert!(s.contains("L11 [resolved]: @bob: why this?"));
     assert!(s.contains("other.swift:3 @bob: nit"));
     assert!(s.ends_with("Is this thread-safe?"));
     assert!(s.contains("0123456789") && !s.contains("0123456789a"));
-    let left = prompts::discuss_context(&pr, &CodeAnchor::new("x", DiffSide::Left, 1, 1), &[], None, &[], &[], "q");
+    let left = prompts::discuss_context(&pr, &CodeAnchor::new("x", DiffSide::Left, 1, 1), "merge-base", &[], None, &[], &[], "q");
     assert!(left.contains("old (base) version") && !left.contains("Surrounding") && !left.contains("Existing review threads"));
 }
 
