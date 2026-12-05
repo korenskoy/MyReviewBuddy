@@ -13,7 +13,7 @@ use review_buddy_core::*;
 
 use super::support::*;
 use crate::file_tree::FileTreeBuilder;
-use crate::pr_store::{LoadState, TaskState, WorktreeState};
+use crate::pr_store::{ComposerKind, LoadState, TaskState, WorktreeState};
 
 // MARK: - Load
 
@@ -42,7 +42,7 @@ fn install_with_detail_marks_viewed_collapsed() {
     let mut d = h.demo.pull_request(&pr_ref()).unwrap();
     d.files[2].viewed = ViewedState::Viewed;
     d.pending_review_id = Some("R9".into());
-    let diff = UnifiedDiffParser::parse_bytes(h.demo.diff(&pr_ref()).unwrap());
+    let diff = UnifiedDiffParser::parse_bytes(h.demo.diff(&h.demo.pull_request(&pr_ref()).unwrap()).unwrap());
     let s = h.s();
     s.install(diff, Some(d));
     assert!(s.is_viewed(2));
@@ -530,7 +530,7 @@ fn submit_and_discard_review() {
     h.s().start_comment(Some(a), "c", None);
     let id = only_composer(&mut h);
     h.act(|s| s.submit_composer(&id, false));
-    h.s().review_body = "LGTM".into();
+    h.s().update_review_body("LGTM".into());
     let ok = h.await_done(|s, done| s.submit_review(ReviewEvent::Approve, done));
     assert!(ok);
     assert!(h.demo_calls().contains(&"submitReview:APPROVE".into()));
@@ -559,7 +559,7 @@ fn submitted_review_shows_in_summary_history() {
     h.s().start_comment(Some(a), "c", None);
     let id = only_composer(&mut h);
     h.act(|s| s.submit_composer(&id, false));
-    h.s().review_body = "Please fix the naming".into();
+    h.s().update_review_body("Please fix the naming".into());
     assert!(h.await_done(|s, done| s.submit_review(ReviewEvent::RequestChanges, done)));
     let last = h.s().detail.as_ref().unwrap().conversation.as_ref().unwrap().reviews.last().unwrap().clone();
     assert_eq!(last.state, "CHANGES_REQUESTED");
@@ -572,6 +572,87 @@ fn discard_without_pending_is_noop() {
     h.load();
     h.act(|s| s.discard_pending_review());
     assert!(!h.demo_calls().contains(&"deleteReview".into()));
+}
+
+#[test]
+fn stale_review_publication_stops_before_github_mutations() {
+    let mut h = Harness::new();
+    h.load();
+    let a = h.anchor(0, 13);
+    h.s().start_comment(Some(a), "inline draft", None);
+    let id = only_composer(&mut h);
+    h.s().update_review_body("review body".into());
+    // Nothing has polled yet. Even a base-only move makes left-side lines stale.
+    h.demo.set_detail(|d| d.base_oid = "c".repeat(40));
+    h.act(|s| s.submit_composer(&id, true));
+    h.act(|s| s.submit_composer(&id, false));
+    assert!(!h.await_done(|s, done| s.submit_review(ReviewEvent::Approve, done)));
+    let (tx, rx) = std::sync::mpsc::channel();
+    h.act(|s| s.add_conversation_comment("general comment", move |_, error| tx.send(error).unwrap()));
+    assert!(rx.try_recv().unwrap().is_some());
+    assert_eq!(h.demo_count("startReview"), 0);
+    assert_eq!(h.demo_count("addSingleComment"), 0);
+    assert_eq!(h.demo_count("addComment"), 0);
+    assert_eq!(h.s().composers[&id].text, "inline draft");
+    h.act(|s| s.refresh());
+    let s = h.s();
+    assert!(s.detached_draft(&s.composers[&id]));
+    assert!(!h.await_done(|s, done| s.submit_review(ReviewEvent::Approve, done)));
+}
+
+#[test]
+fn typed_drafts_and_review_body_keep_their_revision_after_restart() {
+    let mut h = Harness::new();
+    h.load();
+    let old = h.s().detail.as_ref().unwrap().revision();
+    let a = h.anchor(0, 13);
+    let comment = h.s().threads["T0"].comments[0].clone();
+    h.s().start_comment(Some(a), "unsent thread", None);
+    h.s().start_reply("T0");
+    let reply = h.s().composer_for_reply("T0").unwrap().id.clone();
+    h.s().update_composer(&reply, "unsent reply".into());
+    h.s().start_edit("T0", &comment);
+    let edit = h.s().composer_for_edit(&comment.id).unwrap().id.clone();
+    h.s().update_composer(&edit, "unsent edit".into());
+    h.s().update_review_body("unsent body".into());
+    h.s().review_event = Some(ReviewEvent::RequestChanges);
+    h.s().persist();
+    let root = h.services.store.root().to_path_buf();
+    h.services.store.flush();
+    drop(h);
+
+    let mut restarted = Harness::with(Opts { root: Some(root), ..Default::default() });
+    restarted.demo.set_detail(|d| d.head_oid = "c".repeat(40));
+    restarted.load();
+    let s = restarted.s();
+    assert_eq!(s.composers.len(), 3);
+    assert!(s.composers.values().all(|c| c.revision.as_ref() == Some(&old) && s.detached_draft(c)));
+    assert!(matches!(&s.composers[&reply].kind, ComposerKind::Reply { thread_id } if thread_id == "T0"));
+    assert!(matches!(&s.composers[&edit].kind, ComposerKind::Edit { comment_id, .. } if comment_id == &comment.id));
+    assert_eq!(s.composers[&reply].text, "unsent reply");
+    assert_eq!(s.composers[&edit].text, "unsent edit");
+    assert_eq!(s.review_body, "unsent body");
+    assert_eq!(s.review_event, Some(ReviewEvent::RequestChanges));
+    assert!(s.review_publish_problem().is_some());
+}
+
+#[test]
+fn remote_pending_review_does_not_adopt_the_refreshed_revision() {
+    let mut h = Harness::new();
+    h.load();
+    let a = h.anchor(0, 13);
+    h.s().start_comment(Some(a), "pending inline", None);
+    let id = only_composer(&mut h);
+    h.act(|s| s.submit_composer(&id, false));
+    assert_eq!(h.s().pending_comment_count(), 1);
+    h.demo.simulate_push(&"c".repeat(40), None);
+    h.act(|s| s.refresh());
+    assert!(h.s().review_publish_problem().is_some());
+    assert!(!h.await_done(|s, done| s.submit_review(ReviewEvent::Approve, done)));
+    assert_eq!(h.demo_count("submitReview:APPROVE"), 0);
+    assert_eq!(h.s().pending_comment_count(), 1);
+    h.act(|s| s.discard_pending_review());
+    assert!(h.s().review_publish_problem().is_none());
 }
 
 // MARK: - Navigation
@@ -731,17 +812,56 @@ fn push_success_and_failure() {
     let s = h.s();
     assert_eq!(s.local_commits.len(), 1);
     assert!(s.can_push() && s.push_disabled_reason().is_none());
+    h.worktrees.set_head("c1");
+    h.act(|s| s.prepare_push_review());
     assert!(h.await_done(|s, done| s.push(done)));
     let s = h.s();
     assert_eq!(s.push_state, TaskState::Idle);
     assert!(s.local_commits.is_empty());
     assert!(s.banner.as_deref().unwrap_or("").contains("Pushed 1 commit"));
     *h.worktrees.push_error.lock().unwrap() = Some("rejected".into());
+    h.worktrees.set_commits(vec![commit("c1", "fix")]);
+    h.act(|s| s.prepare_push_review());
     assert!(!h.await_done(|s, done| s.push(done)));
     match &h.s().push_state {
         TaskState::Failed(e) => assert!(e.contains("rejected")),
         other => panic!("expected failure, got {other:?}"),
     }
+}
+
+#[test]
+fn push_confirmation_expires_when_local_head_or_destination_changes() {
+    let mut h = Harness::new();
+    h.demo.set_detail(|d| {
+        d.head_repo_name_with_owner = Some("author/fork".into());
+        d.viewer_can_push_head = true;
+        d.viewer_can_push = false;
+        d.maintainer_can_modify = false;
+    });
+    h.load();
+    h.ensure_worktree().unwrap();
+    h.worktrees.set_head("c1");
+    h.worktrees.set_commits(vec![commit("c1", "first fix")]);
+    h.act(|s| s.prepare_push_review());
+    assert_eq!(h.s().push_review.as_ref().unwrap().sha, "c1");
+    h.worktrees.set_head("c2");
+    h.worktrees.set_commits(vec![commit("c2", "second fix"), commit("c1", "first fix")]);
+    assert!(!h.await_done(|s, done| s.push(done)));
+    assert_eq!(h.worktrees.count("push"), 0);
+    assert!(h.s().push_review.is_none());
+
+    h.act(|s| s.prepare_push_review());
+    h.demo.set_detail(|d| d.head_ref_name = "retargeted".into());
+    assert!(!h.await_done(|s, done| s.push(done)));
+    assert_eq!(h.worktrees.count("push"), 0);
+
+    h.act(|s| s.refresh());
+    h.act(|s| s.prepare_push_review());
+    let plan = h.s().push_review.as_ref().unwrap();
+    assert_eq!(plan.commits.len(), 2);
+    assert_eq!(plan.repository, "author/fork");
+    assert!(h.await_done(|s, done| s.push(done)));
+    assert_eq!(h.worktrees.count("push:author/fork:retargeted:c2"), 1);
 }
 
 #[test]
@@ -755,11 +875,11 @@ fn push_disabled_reason_for_fork() {
     d.viewer_login = "me".into();
     s.detail = Some(d.clone());
     assert!(!s.can_push());
-    assert!(s.push_disabled_reason().unwrap().contains("fork"));
+    assert!(s.push_disabled_reason().unwrap().contains("write access"));
     d.head_repo_name_with_owner = Some(pr_ref().name_with_owner());
     d.viewer_can_push = false;
     s.detail = Some(d);
-    assert!(s.push_disabled_reason().unwrap().contains("push access"));
+    assert!(s.push_disabled_reason().unwrap().contains("write access"));
 }
 
 #[test]

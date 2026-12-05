@@ -9,14 +9,13 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use review_buddy_core::claude::session::{ClaudeConfig, ClaudeError, ClaudeOneShotRunning, ClaudeSessionApi, SessionOutput};
 use review_buddy_core::claude::stream_events::{ClaudeEvent, ClaudeResult, ContentBlock};
 use review_buddy_core::git::worktree::{CommitInfo, Worktree};
 use review_buddy_core::github::client::{GitHubAPI, GitHubError, GitHubResult, MergeResult};
 use review_buddy_core::persistence::{AppSettings, LocalStore};
-use review_buddy_core::support::synthetic::Shape;
+use review_buddy_core::support::synthetic::{Shape, SyntheticDiff};
 use review_buddy_core::*;
 use serde_json::Value;
 
@@ -44,6 +43,7 @@ pub struct FakeWorktrees {
     pub local_commits: Mutex<Vec<CommitInfo>>,
     pub head: Mutex<String>,
     pub push_error: Mutex<Option<String>>,
+    pub push_update: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     pub ensure_error: Mutex<Option<String>>,
     /// Unified diff returned by `diff_path`.
     pub path_diff: Mutex<String>,
@@ -53,6 +53,7 @@ pub struct FakeWorktrees {
     pub file_contents_error: Mutex<Option<String>>,
     /// Heads `git diff` can't resolve (a commit not fetched).
     pub unknown_heads: Mutex<HashSet<String>>,
+    pub compare_diff: Mutex<Vec<u8>>,
     /// Whether a worktree "exists on disk" for `ensure_existing_worktree`.
     pub has_existing_worktree: AtomicBool,
 }
@@ -65,12 +66,14 @@ impl FakeWorktrees {
             local_commits: Mutex::new(vec![]),
             head: Mutex::new("base-head".into()),
             push_error: Mutex::new(None),
+            push_update: Mutex::new(None),
             ensure_error: Mutex::new(None),
             path_diff: Mutex::new(String::new()),
             path_diff_error: AtomicBool::new(false),
             file_contents_text: Mutex::new((1..=300).map(|i| format!("content line {i}")).collect::<Vec<_>>().join("\n")),
             file_contents_error: Mutex::new(None),
             unknown_heads: Mutex::new(HashSet::new()),
+            compare_diff: Mutex::new(Vec::new()),
             has_existing_worktree: AtomicBool::new(false),
         }
     }
@@ -121,6 +124,9 @@ impl WorktreeProviding for FakeWorktrees {
         self.record("localCommits");
         Ok(lock(&self.local_commits).clone())
     }
+    fn commits_between(&self, wt: &Worktree, _from: &str, _to: &str) -> GitResult<Vec<CommitInfo>> {
+        self.local_commits(wt)
+    }
     fn remote_ahead(&self, _wt: &Worktree) -> GitResult<usize> {
         self.record("remoteAhead");
         Ok(0)
@@ -129,21 +135,27 @@ impl WorktreeProviding for FakeWorktrees {
         self.record("rebase");
         Ok(())
     }
-    fn push(&self, _wt: &Worktree, _pr: &PRDetail) -> GitResult<()> {
+    fn push(&self, _wt: &Worktree, pr: &PRDetail, sha: &str) -> GitResult<()> {
         self.record("push");
+        self.record(format!("push:{}:{}:{sha}", pr.head_repo_name_with_owner.as_deref().unwrap(), pr.head_ref_name));
         if let Some(e) = lock(&self.push_error).clone() {
             return Err(e);
         }
         lock(&self.local_commits).clear();
+        if let Some(f) = lock(&self.push_update).take() {
+            f();
+        }
         Ok(())
     }
-    fn diff(&self, _repo_dir: &Path, _base: &str, head: &str) -> GitResult<Vec<u8>> {
+    fn diff(&self, _repo_dir: &Path, base: &str, head: &str) -> GitResult<Vec<u8>> {
         self.record("diff");
         self.record(format!("diff:{head}"));
-        if lock(&self.unknown_heads).contains(head) {
+        self.record(format!("compare:{base}:{head}"));
+        let missing = lock(&self.unknown_heads);
+        if missing.contains(head) || missing.contains(base) {
             return Err("bad revision".into());
         }
-        Ok(vec![])
+        Ok(lock(&self.compare_diff).clone())
     }
     fn diff_path(&self, _repo_dir: &Path, _from: &str, _to: &str, path: &str) -> GitResult<Vec<u8>> {
         self.record(format!("diffPath:{path}"));
@@ -323,6 +335,7 @@ pub struct FlakyGitHub {
     pub diff_too_large: AtomicBool,
     /// Served (in order) before the real diff, e.g. a stale one right after a push.
     pub queued_diffs: Mutex<Vec<Vec<u8>>>,
+    pub after_diff: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Replaces file contents (path, ref) -> data.
     pub contents: Mutex<Option<Box<dyn Fn(&str, &str) -> Vec<u8> + Send + Sync>>>,
     pub content_calls: AtomicUsize,
@@ -339,6 +352,7 @@ impl FlakyGitHub {
             fail_resolve: AtomicBool::new(false),
             diff_too_large: AtomicBool::new(false),
             queued_diffs: Mutex::new(vec![]),
+            after_diff: Mutex::new(None),
             contents: Mutex::new(None),
             content_calls: AtomicUsize::new(0),
         }
@@ -362,7 +376,7 @@ impl GitHubAPI for FlakyGitHub {
         }
         self.base.pull_request(pr)
     }
-    fn diff(&self, pr: &PRRef) -> GitHubResult<Vec<u8>> {
+    fn diff(&self, detail: &PRDetail) -> GitHubResult<Vec<u8>> {
         if self.diff_too_large.load(Ordering::SeqCst) {
             return Err(GitHubError::DiffTooLarge);
         }
@@ -372,10 +386,14 @@ impl GitHubAPI for FlakyGitHub {
                 return Ok(q.remove(0));
             }
         }
-        self.base.diff(pr)
+        let diff = self.base.diff(detail)?;
+        if let Some(after_diff) = lock(&self.after_diff).take() {
+            after_diff();
+        }
+        Ok(diff)
     }
-    fn head_oid(&self, pr: &PRRef) -> GitHubResult<String> {
-        self.base.head_oid(pr)
+    fn revision(&self, pr: &PRRef) -> GitHubResult<ReviewRevision> {
+        self.base.revision(pr)
     }
     fn file_contents(&self, owner: &str, repo: &str, path: &str, git_ref: &str) -> GitHubResult<Vec<u8>> {
         self.content_calls.fetch_add(1, Ordering::SeqCst);
@@ -384,8 +402,8 @@ impl GitHubAPI for FlakyGitHub {
         }
         self.base.file_contents(owner, repo, path, git_ref)
     }
-    fn start_review(&self, id: &str) -> GitHubResult<String> {
-        self.base.start_review(id)
+    fn start_review(&self, id: &str, head_oid: &str) -> GitHubResult<String> {
+        self.base.start_review(id, head_oid)
     }
     fn add_thread(&self, pr_id: &str, review_id: &str, anchor: &CodeAnchor, body: &str) -> GitHubResult<ReviewThread> {
         if self.fail_review_comment.load(Ordering::SeqCst) {
@@ -504,6 +522,7 @@ impl Harness {
         };
         let root = o.root.unwrap_or_else(|| temp_dir("rb-ui"));
         let worktrees = Arc::new(FakeWorktrees::new());
+        *lock(&worktrees.compare_diff) = SyntheticDiff::make(TEST_SHAPE).into_bytes();
         let one_shot = Arc::new(FakeOneShot::default());
         let sessions = Arc::new(Sessions::default());
         let mut services = Services::new(
@@ -530,8 +549,7 @@ impl Harness {
         let services = Arc::new(services);
         let (spawner, rx) = Spawner::inline();
         let mut app = AppState::new(services.clone(), spawner.clone());
-        let mut store = PRStore::new(pr_ref(), services.clone(), spawner);
-        store.stale_diff_retry_delay = Duration::ZERO;
+        let store = PRStore::new(pr_ref(), services.clone(), spawner);
         app.prs.insert(pr_ref(), store);
         app.current = Some(pr_ref());
         Harness { demo, flaky, services, worktrees, one_shot, sessions, app, rx }
