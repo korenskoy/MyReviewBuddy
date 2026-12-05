@@ -72,6 +72,10 @@ impl DiscussController {
         self.turn.is_some() || self.status.is_some() || self.is_fixing()
     }
 
+    pub fn can_stop(&self) -> bool {
+        self.turn.as_ref().is_some_and(|turn| !turn.stopping)
+    }
+
     pub fn is_fixing(&self) -> bool {
         self.fix_baseline.is_some()
     }
@@ -276,8 +280,10 @@ impl DiscussController {
     }
 
     pub fn stop(&mut self, pr: &mut PRStore) {
-        let Some(turn) = self.turn.as_mut().filter(|t| !t.stopping) else { return };
-        turn.stopping = true;
+        if !self.can_stop() {
+            return;
+        }
+        self.turn.as_mut().unwrap().stopping = true;
         if self.status.is_none() {
             if let Some((_, _, session)) = &self.session {
                 session.interrupt();
@@ -496,8 +502,6 @@ impl DiscussController {
 
     fn finish_fix(&mut self, pr: &mut PRStore, stamp: &RunStamp, result: Result<(), ProviderError>) {
         let Some((request_id, before)) = self.fix_baseline.take() else { return };
-        // Keep the queue locked while the app checks and commits the resulting local changes.
-        self.status = Some("Checking local changes…".into());
         let tid = self.thread_id.clone();
         let wt = pr.worktree();
         let env = pr.env();
@@ -508,6 +512,12 @@ impl DiscussController {
                 Err(revision_changed())
             }
         });
+        // The provider has stopped. Keep the queue locked until the app finishes its Git work.
+        self.status = Some(if result.is_ok() && before.is_some() && wt.is_some() {
+            "Checking changes and creating a local commit…"
+        } else {
+            "Checking local changes…"
+        }.into());
         let stamp = stamp.clone();
         pr.spawner.spawn(move || {
             let mut preview = None;
