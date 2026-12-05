@@ -35,15 +35,25 @@ impl FileTreeBuilder {
     pub fn display_order(paths: &[String], priority: &[usize]) -> Vec<usize> {
         let excl: HashSet<usize> = priority.iter().copied().collect();
         let mut out = priority.to_vec();
-        out.extend(Self::tree_rows(paths, "", &HashSet::new(), &excl).into_iter().filter_map(|r| r.file_index));
+        out.extend(Self::tree_rows(paths, &HashSet::new(), |i| !excl.contains(&i)).into_iter().filter_map(|r| r.file_index));
         out
     }
 
     /// Visible rows. `collapsed` holds folder ids; `filter` is a case-insensitive substring.
-    pub fn rows(paths: &[String], filter: &str, collapsed: &HashSet<String>, priority: &[usize]) -> Vec<FileTreeRow> {
+    pub fn rows(
+        paths: &[String],
+        filter: &str,
+        collapsed: &HashSet<String>,
+        priority: &[usize],
+        hidden: &HashSet<usize>,
+    ) -> (Vec<FileTreeRow>, usize) {
         let q = filter.to_lowercase();
+        let visible: Vec<bool> = paths.iter().enumerate()
+            .map(|(i, p)| !hidden.contains(&i) && (q.is_empty() || p.to_lowercase().contains(&q)))
+            .collect();
+        let count = visible.iter().filter(|&&v| v).count();
         if priority.is_empty() {
-            return Self::tree_rows(paths, &q, collapsed, &HashSet::new());
+            return (Self::tree_rows(paths, collapsed, |i| visible[i]), count);
         }
         let section = |id: &str, name: &str| FileTreeRow {
             id: id.into(),
@@ -54,10 +64,13 @@ impl FileTreeBuilder {
             file_index: None,
             rank: None,
         };
-        let mut out = vec![section("§first", "Review first")];
+        let mut out = vec![];
         for (n, &i) in priority.iter().enumerate() {
-            if !q.is_empty() && !paths[i].to_lowercase().contains(&q) {
+            if !visible[i] {
                 continue;
+            }
+            if out.is_empty() {
+                out.push(section("§first", "Review first"));
             }
             out.push(FileTreeRow {
                 id: format!("§first/{}", paths[i]),
@@ -69,16 +82,19 @@ impl FileTreeBuilder {
                 rank: Some(n + 1),
             });
         }
-        out.push(section("§all", "All files"));
         let excl: HashSet<usize> = priority.iter().copied().collect();
-        out.extend(Self::tree_rows(paths, &q, collapsed, &excl));
-        out
+        let rest = Self::tree_rows(paths, collapsed, |i| visible[i] && !excl.contains(&i));
+        if !rest.is_empty() {
+            out.push(section("§all", "All files"));
+            out.extend(rest);
+        }
+        (out, count)
     }
 
-    fn tree_rows(paths: &[String], q: &str, collapsed: &HashSet<String>, excluding: &HashSet<usize>) -> Vec<FileTreeRow> {
+    fn tree_rows(paths: &[String], collapsed: &HashSet<String>, include: impl Fn(usize) -> bool) -> Vec<FileTreeRow> {
         let mut root = Node::default();
         for (i, p) in paths.iter().enumerate() {
-            if excluding.contains(&i) || (!q.is_empty() && !p.to_lowercase().contains(q)) {
+            if !include(i) {
                 continue;
             }
             let parts: Vec<&str> = p.split('/').filter(|s| !s.is_empty()).collect();
@@ -150,7 +166,7 @@ mod tests {
     #[test]
     fn folders_first_and_compressed() {
         let paths = p(&["z.txt", "src/a/b/c.rs", "src/a/b/d.rs", "README.md", "lib/x.go"]);
-        let rows = FileTreeBuilder::rows(&paths, "", &HashSet::new(), &[]);
+        let rows = FileTreeBuilder::rows(&paths, "", &HashSet::new(), &[], &HashSet::new()).0;
         let names: Vec<_> = rows.iter().map(|r| (r.depth, r.name.as_str())).collect();
         assert_eq!(
             names,
@@ -165,11 +181,11 @@ mod tests {
         let paths = p(&["src/a.rs", "src/b.rs", "docs/x.md"]);
         let mut c = HashSet::new();
         c.insert("src/".to_string());
-        let rows = FileTreeBuilder::rows(&paths, "", &c, &[]);
+        let rows = FileTreeBuilder::rows(&paths, "", &c, &[], &HashSet::new()).0;
         assert_eq!(rows.len(), 3); // docs, x.md, src (collapsed)
-        let rows = FileTreeBuilder::rows(&paths, "B.RS", &HashSet::new(), &[]);
+        let rows = FileTreeBuilder::rows(&paths, "B.RS", &HashSet::new(), &[], &HashSet::new()).0;
         assert_eq!(rows.iter().filter(|r| !r.is_folder).count(), 1);
-        let rows = FileTreeBuilder::rows(&paths, "", &HashSet::new(), &[2]);
+        let rows = FileTreeBuilder::rows(&paths, "", &HashSet::new(), &[2], &HashSet::new()).0;
         assert!(rows[0].is_section);
         assert_eq!(rows[1].file_index, Some(2));
         assert_eq!(rows[1].rank, Some(1));

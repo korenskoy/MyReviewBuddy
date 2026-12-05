@@ -12,7 +12,7 @@ use review_buddy_core::FileStatus;
 
 use super::common::pal;
 use crate::file_tree::{FileTreeBuilder, FileTreeRow};
-use crate::pr_store::PRStore;
+use crate::pr_store::{OwnerFilter, OwnerLookup, PRStore};
 use crate::theme::Palette;
 
 const ROW_H: f32 = 24.0;
@@ -24,6 +24,7 @@ pub struct FileTreeState {
     /// Bumped whenever `collapsed` changes (part of the row cache key).
     collapsed_version: u64,
     rows: Vec<FileTreeRow>,
+    matching_files: usize,
     rows_key: Option<RowsKey>,
     /// The file the tree last scrolled to follow.
     followed_file: Option<usize>,
@@ -38,6 +39,7 @@ struct RowsKey {
     filter: String,
     collapsed: u64,
     priority: Vec<usize>,
+    owner_version: u64,
 }
 
 enum Action {
@@ -57,10 +59,53 @@ pub fn file_tree(ui: &mut egui::Ui, store: &mut PRStore, state: &mut FileTreeSta
         overview_row(ui, store, &p);
     });
     egui::Frame::new().inner_margin(egui::Margin::same(8)).show(ui, |ui| {
-        filter_box(ui, store, &p);
+        if ui.available_width() < 195.0 {
+            filter_box(ui, store, &p);
+            ui.add_space(4.0);
+            owner_menu(ui, store);
+        } else {
+            ui.horizontal(|ui| {
+                let search_width = ui.available_width() - 96.0;
+                ui.allocate_ui(Vec2::new(search_width, 28.0), |ui| {
+                    ui.set_width(search_width);
+                    filter_box(ui, store, &p);
+                });
+                ui.add_space(4.0);
+                owner_menu(ui, store);
+            });
+        }
     });
 
     rebuild_rows(store, state);
+    if let Some(owner) = store.owner_filter_label() {
+        let count = match store.owner_lookup {
+            OwnerLookup::Loading(_) => "Loading…".into(),
+            OwnerLookup::Failed(_) => "Unavailable".into(),
+            _ => format!("{} of {} files", state.matching_files, store.files().len()),
+        };
+        let clear = egui::Frame::new().inner_margin(egui::Margin { left: 8, right: 8, top: 0, bottom: 6 }).show(ui, |ui| {
+            ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 18.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let clear = ui.small_button("Clear").on_hover_text("Clear Code owner filter").clicked();
+                ui.add_space(6.0);
+                ui.label(RichText::new(count).small().color(p.muted_text));
+                ui.add_space(6.0);
+                ui.add(egui::Label::new(RichText::new(owner).small().strong()).truncate()).on_hover_text(owner);
+                clear
+            }).inner
+        }).inner;
+        if clear {
+            store.set_owner_filter(None);
+            rebuild_rows(store, state);
+        }
+    }
+
+    if state.rows.is_empty() && (!store.file_filter.is_empty() || store.owner_filter.is_some()) {
+        if !matches!(store.owner_lookup, OwnerLookup::Loading(_) | OwnerLookup::Failed(_)) || store.owner_filter.is_none() {
+            ui.add_space(8.0);
+            ui.centered_and_justified(|ui| { ui.label(RichText::new("No matching files").color(p.muted_text)); });
+        }
+        return;
+    }
 
     // Review progress lives in the status bar.
     let list_h = ui.available_height().max(ROW_H);
@@ -99,12 +144,18 @@ fn rebuild_rows(store: &PRStore, state: &mut FileTreeState) {
         filter: store.file_filter.clone(),
         collapsed: state.collapsed_version,
         priority,
+        owner_version: store.owner_filter_version,
     };
     if state.rows_key.as_ref() == Some(&key) {
         return;
     }
+    if state.rows_key.as_ref().is_some_and(|previous| previous.owner_version != key.owner_version) {
+        state.followed_file = None;
+    }
     let paths: Vec<String> = store.files().iter().map(|f| f.path().to_string()).collect();
-    state.rows = FileTreeBuilder::rows(&paths, &key.filter, &state.collapsed, &key.priority);
+    (state.rows, state.matching_files) = FileTreeBuilder::rows(
+        &paths, &key.filter, &state.collapsed, &key.priority, &store.options.hidden_files,
+    );
     state.rows_key = Some(key);
 }
 
@@ -185,6 +236,57 @@ fn filter_box(ui: &mut Ui, store: &mut PRStore, p: &Palette) {
                 ui.add(te);
             });
         });
+}
+
+fn owner_menu(ui: &mut Ui, store: &mut PRStore) {
+    let response = ui.add_enabled(
+        store.detail.is_some(),
+        egui::Button::new("Code owner ▾").selected(store.owner_filter.is_some()),
+    ).on_hover_text("Filter by owners declared in the base commit’s CODEOWNERS file");
+    let mut choice = None;
+    egui::Popup::menu(&response).show(|ui| {
+        ui.set_min_width(150.0);
+        ui.set_max_width(320.0);
+        if matches!(store.owner_lookup, OwnerLookup::Idle) {
+            store.request_codeowners();
+        }
+        if ui.selectable_label(store.owner_filter.is_none(), "All files").clicked() {
+            choice = Some(None);
+            ui.close();
+        }
+        match &store.owner_lookup {
+            OwnerLookup::Idle | OwnerLookup::Loading(_) => { ui.label("Loading CODEOWNERS…"); }
+            OwnerLookup::Failed(error) => {
+                ui.label("Could not load CODEOWNERS").on_hover_text(error);
+                if ui.button("Retry").clicked() {
+                    store.request_codeowners();
+                }
+            }
+            OwnerLookup::Missing | OwnerLookup::Ready(..) => {
+                if matches!(store.owner_lookup, OwnerLookup::Missing) {
+                    ui.label("No CODEOWNERS file on the base commit");
+                }
+                if ui.selectable_label(store.owner_filter == Some(OwnerFilter::Unowned), "Unowned").clicked() {
+                    choice = Some(Some(OwnerFilter::Unowned));
+                    ui.close();
+                }
+                if let OwnerLookup::Ready(_, matches) = &store.owner_lookup {
+                    egui::ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
+                        for (id, label) in &matches.choices {
+                            let selected = matches!(&store.owner_filter, Some(OwnerFilter::Owner(current)) if current == id);
+                            if ui.selectable_label(selected, label).clicked() {
+                                choice = Some(Some(OwnerFilter::Owner(id.clone())));
+                                ui.close();
+                            }
+                        }
+                    });
+                }
+            }
+        }
+    });
+    if let Some(choice) = choice {
+        store.set_owner_filter(choice);
+    }
 }
 
 // MARK: - The list

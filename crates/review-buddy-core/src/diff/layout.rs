@@ -136,6 +136,8 @@ impl PlaceholderReason {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DiffLayoutOptions {
     pub mode: DiffViewMode,
+    /// Omit these files entirely without changing their indices in the diff.
+    pub hidden_files: HashSet<usize>,
     /// Files whose body is hidden (user collapsed, or marked viewed).
     pub collapsed: HashSet<usize>,
     /// Large/generated files the user asked to render anyway.
@@ -155,6 +157,7 @@ impl Default for DiffLayoutOptions {
     fn default() -> Self {
         DiffLayoutOptions {
             mode: DiffViewMode::Unified,
+            hidden_files: HashSet::new(),
             collapsed: HashSet::new(),
             force_loaded: HashSet::new(),
             expanded_above: HashMap::new(),
@@ -212,7 +215,7 @@ pub struct DiffLayout {
     pub options: DiffLayoutOptions,
     pub rows: Vec<LayoutRow>,
     pub blocks: Vec<InlineBlockRef>,
-    /// Row index of each file header.
+    /// Start of each file's row range. Hidden files have an empty range.
     pub file_start_row: Vec<usize>,
     /// Split pairs per file (only populated in split mode), shared so a rebuild can reuse them.
     pub split_pairs: Arc<Vec<Vec<SplitPair>>>,
@@ -232,7 +235,9 @@ impl DiffLayout {
         split_cache: Option<Arc<Vec<Vec<SplitPair>>>>,
     ) -> Self {
         let files = &diff.files;
-        let mut rows: Vec<LayoutRow> = Vec::with_capacity(diff.total_lines() + files.len() * 4);
+        let capacity = files.iter().enumerate().filter(|(i, _)| !options.hidden_files.contains(i))
+            .map(|(_, f)| f.lines.len() + 4).sum();
+        let mut rows: Vec<LayoutRow> = Vec::with_capacity(capacity);
         let mut starts: Vec<usize> = Vec::with_capacity(files.len());
         let mut all_blocks: Vec<InlineBlockRef> = Vec::new();
         let split = options.mode == DiffViewMode::Split;
@@ -244,8 +249,11 @@ impl DiffLayout {
         let has_expansions = !options.expanded_above.is_empty() || !options.expanded_below.is_empty();
 
         for (fi, file) in files.iter().enumerate() {
-            let f = fi as i32;
             starts.push(rows.len());
+            if options.hidden_files.contains(&fi) {
+                continue;
+            }
+            let f = fi as i32;
             rows.push(LayoutRow::new(RowKind::FileHeader, f));
             if options.collapsed.contains(&fi) {
                 continue;
@@ -375,9 +383,14 @@ impl DiffLayout {
         self.rows.len()
     }
 
-    /// Index of the file containing `row` (binary search over file starts; 0 when empty).
+    /// Index of the file containing `row` (the last visible file past the end, 0 when empty).
     pub fn file_index_for_row(&self, row: usize) -> usize {
-        self.file_start_row.partition_point(|&s| s <= row).saturating_sub(1)
+        self.rows.get(row).or_else(|| self.rows.last()).map_or(0, |row| row.file as usize)
+    }
+
+    pub fn file_header_row(&self, file: usize) -> Option<usize> {
+        let start = *self.file_start_row.get(file)?;
+        (self.rows.get(start)?.file as usize == file).then_some(start)
     }
 
     pub fn row_range_for_file(&self, f: usize) -> Range<usize> {

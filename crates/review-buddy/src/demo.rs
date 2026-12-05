@@ -12,6 +12,7 @@ use review_buddy_core::*;
 struct Inner {
     diff: Vec<u8>,
     detail: PRDetail,
+    codeowners: GitHubResult<Option<String>>,
     next_id: i64,
     calls: Vec<String>,
 }
@@ -22,7 +23,7 @@ pub struct DemoGitHub {
 
 impl DemoGitHub {
     pub fn new(diff: Vec<u8>, detail: PRDetail) -> Self {
-        DemoGitHub { inner: Mutex::new(Inner { diff, detail, next_id: 1, calls: vec![] }) }
+        DemoGitHub { inner: Mutex::new(Inner { diff, detail, codeowners: Ok(None), next_id: 1, calls: vec![] }) }
     }
 
     /// A synthetic PR of the given shape with a sprinkling of review threads.
@@ -96,7 +97,17 @@ impl DemoGitHub {
         status.allowed_merge_methods = Some(vec![MergeMethod::Merge, MergeMethod::Squash]);
         status.default_merge_method = Some(MergeMethod::Squash);
         d.status = Some(status);
-        DemoGitHub::new(text.into_bytes(), d)
+        let demo = DemoGitHub::new(text.into_bytes(), d);
+        demo.set_codeowners(Ok(Some(concat!(
+            "*.ts @demo/platform\n",
+            "/Sources/Module0/Feature1/ @Octocat review@example.com\n",
+            "/Sources/Module0/Feature2/ @octocat\n",
+        ).into())));
+        demo
+    }
+
+    pub fn set_codeowners(&self, result: GitHubResult<Option<String>>) {
+        self.inner.lock().unwrap().codeowners = result;
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -220,7 +231,15 @@ impl GitHubAPI for DemoGitHub {
         Ok(self.inner.lock().unwrap().detail.revision())
     }
 
-    fn file_contents(&self, _owner: &str, _repo: &str, path: &str, _git_ref: &str) -> GitHubResult<Vec<u8>> {
+    fn file_contents(&self, owner: &str, repo: &str, path: &str, git_ref: &str) -> GitHubResult<Vec<u8>> {
+        if matches!(path, ".github/CODEOWNERS" | "CODEOWNERS" | "docs/CODEOWNERS") {
+            let mut g = self.inner.lock().unwrap();
+            g.calls.push(format!("codeowners:{path}"));
+            if path != ".github/CODEOWNERS" || git_ref != g.detail.base_oid || (owner, repo) != (g.detail.pr_ref.owner.as_str(), g.detail.pr_ref.repo.as_str()) {
+                return Err(GitHubError::NotFound);
+            }
+            return g.codeowners.clone()?.map(String::into_bytes).ok_or(GitHubError::NotFound);
+        }
         self.record("fileContents");
         let lines: Vec<String> = (1..=400).map(|i| format!("    // {path} line {i}")).collect();
         Ok(lines.join("\n").into_bytes())

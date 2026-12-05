@@ -193,19 +193,7 @@ impl Harness {
                     let ctx = h.ctx.clone();
                     h.app.run_command(&ctx, &mut runner, &parts, &mut next);
                 }
-                Step::Click(label) => {
-                    let snap = h.frame(vec![]);
-                    let id = snap
-                        .nodes
-                        .iter()
-                        .filter(|(_, n)| n.label == label && n.clickable)
-                        // Deterministic: real controls first, then the lowest on screen (a
-                        // sheet's tab over the title bar's button of the same name).
-                        .min_by_key(|(_, n)| (matches!(n.role, Role::Label | Role::Unknown), -n.rect[1], n.rect[0]))
-                        .map(|(id, _)| *id)
-                        .unwrap_or_else(|| panic!("no widget labeled {label:?}"));
-                    h.frame(vec![action(Action::Click, id)]);
-                }
+                Step::Click(label) => h.click(label),
                 Step::Do(f) => f(&mut h.app),
                 Step::Screen(w, hh) => h.screen = Vec2::new(w, hh),
             }
@@ -228,6 +216,19 @@ impl Harness {
 
     fn frame(&mut self, events: Vec<Event>) -> Snap {
         Snap::from_output(&self.frame_output(events))
+    }
+
+    fn click(&mut self, label: &str) {
+        let snap = self.frame(vec![]);
+        let id = snap
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.label == label && n.clickable)
+            // Real controls first, then the lowest one (the sheet over the title bar).
+            .min_by_key(|(_, n)| (matches!(n.role, Role::Label | Role::Unknown), -n.rect[1], n.rect[0]))
+            .map(|(id, _)| *id)
+            .unwrap_or_else(|| panic!("no widget labeled {label:?}"));
+        self.frame(vec![action(Action::Click, id)]);
     }
 
     fn frame_output(&mut self, events: Vec<Event>) -> egui::FullOutput {
@@ -290,6 +291,69 @@ fn action(action: Action, target: NodeId) -> Event {
 
 fn center(r: &Q) -> Pos2 {
     Pos2::new((r[0] as i64 + r[2] as i64) as f32 / 200.0, (r[1] as i64 + r[3] as i64) as f32 / 200.0)
+}
+
+#[test]
+fn codeowners_menu_filters_the_native_tree_and_diff() {
+    use review_buddy_core::diff::layout::{DiffViewMode, RowKind};
+
+    let mut h = Harness::new(&[], false);
+    let store = h.app.state.current_pr_mut().unwrap();
+    store.add_to_review_order("Sources/Module0/Feature0/File0.ts");
+    store.add_to_review_order("Sources/Module0/Feature2/File2.swift");
+    let canonical = store.diff.clone().unwrap();
+    let matching = [2, 1].map(|i| canonical.file_index(&format!("Sources/Module0/Feature{i}/File{i}.swift")).unwrap());
+    let headers = |h: &Harness| h.app.state.current_pr().unwrap().layout.as_ref().unwrap()
+        .rows.iter().filter(|r| r.kind == RowKind::FileHeader).map(|r| r.file as usize).collect::<Vec<_>>();
+
+    h.click("Code owner ▾");
+    let menu = h.settle();
+    for label in ["All files", "Unowned", "@demo/platform", "@Octocat", "review@example.com"] {
+        assert!(menu.texts.contains_key(label), "{label}");
+    }
+    assert!(!menu.texts.contains_key("@octocat"));
+    h.click("@Octocat");
+    let filtered = h.settle();
+    assert_eq!(headers(&h), matching);
+    assert!(filtered.texts.contains_key("2 of 50 files"));
+    assert!(filtered.texts.contains_key("REVIEW FIRST"));
+    assert!(!filtered.texts.contains_key("File0.ts"));
+
+    let search = center(&filtered.texts["Filter files…"][0]);
+    h.move_to(Some(search));
+    h.button(search, true);
+    h.button(search, false);
+    h.frame(vec![Event::Text("FILE1.SWIFT".into())]);
+    let intersection = h.settle();
+    assert!(intersection.texts.contains_key("1 of 50 files"));
+    assert!(intersection.texts.contains_key("File1.swift"));
+    assert!(!intersection.texts.contains_key("File2.swift"));
+    assert!(!intersection.texts.contains_key("REVIEW FIRST"));
+    assert_eq!(headers(&h), matching, "path search changes only the file tree");
+    h.frame(vec![Event::Text(" no match".into())]);
+    let empty = h.settle();
+    assert!(empty.texts.contains_key("No matching files"));
+    assert_eq!(headers(&h), matching);
+
+    h.click("Split");
+    h.settle();
+    assert_eq!(h.app.state.current_pr().unwrap().view_mode(), DiffViewMode::Split);
+    assert_eq!(headers(&h), matching);
+    h.click("Clear");
+    h.settle();
+    let store = h.app.state.current_pr().unwrap();
+    assert_eq!(store.file_filter, "FILE1.SWIFT no match");
+    assert_eq!(headers(&h).len(), 50);
+    assert!(std::sync::Arc::ptr_eq(&canonical, store.diff.as_ref().unwrap()));
+
+    h.click("Code owner ▾");
+    h.click("Unowned");
+    h.settle();
+    assert_eq!(headers(&h).len(), 31);
+    h.click("Code owner ▾");
+    h.click("All files");
+    h.settle();
+    assert_eq!(headers(&h).len(), 50);
 }
 
 fn on_screen(r: &Q, screen: Vec2) -> bool {

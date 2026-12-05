@@ -55,7 +55,7 @@ fn display_order_matches_tree() {
     let paths = p(&["b/x.go", "a.go", "a/z.go", "B.go", "f/Feature2/y.go", "f/Feature10/y.go"]);
     assert_eq!(FileTreeBuilder::display_order(&paths, &[]), [2, 0, 5, 4, 1, 3]);
     assert_eq!(FileTreeBuilder::display_order(&paths, &[3, 1]), [3, 1, 2, 0, 5, 4]);
-    let rows = FileTreeBuilder::rows(&paths, "", &HashSet::new(), &[3]);
+    let rows = FileTreeBuilder::rows(&paths, "", &HashSet::new(), &[3], &HashSet::new()).0;
     assert!(rows[0].is_section && rows[1].file_index == Some(3) && rows[1].rank == Some(1));
     assert_eq!(rows[2].name, "All files");
     assert!(!rows[3..].iter().any(|r| r.file_index == Some(3))); // listed once
@@ -64,7 +64,7 @@ fn display_order_matches_tree() {
 #[test]
 fn compression_and_ordering() {
     let paths = p(&["src/app/main.go", "src/app/main_test.go", "src/app/a/x.go", "README.md", "docs/guide/intro.md"]);
-    let rows = FileTreeBuilder::rows(&paths, "", &HashSet::new(), &[]);
+    let rows = FileTreeBuilder::rows(&paths, "", &HashSet::new(), &[], &HashSet::new()).0;
     let names: Vec<&str> = rows.iter().map(|r| r.name.as_str()).collect();
     assert_eq!(names, ["docs/guide", "intro.md", "src/app", "a", "x.go", "main.go", "main_test.go", "README.md"]);
     assert_eq!(rows.iter().map(|r| r.depth).collect::<Vec<_>>(), [0, 1, 0, 1, 2, 1, 1, 0]);
@@ -76,10 +76,10 @@ fn compression_and_ordering() {
 fn filter_and_collapse() {
     let paths = p(&["src/a.go", "src/b.go", "lib/c.go"]);
     let names = |rows: Vec<crate::file_tree::FileTreeRow>| rows.into_iter().map(|r| r.name).collect::<Vec<_>>();
-    assert_eq!(names(FileTreeBuilder::rows(&paths, "B.GO", &HashSet::new(), &[])), ["src", "b.go"]);
+    assert_eq!(names(FileTreeBuilder::rows(&paths, "B.GO", &HashSet::new(), &[], &HashSet::new()).0), ["src", "b.go"]);
     let collapsed = HashSet::from(["src/".to_string()]);
-    assert_eq!(names(FileTreeBuilder::rows(&paths, "", &collapsed, &[])), ["lib", "c.go", "src"]);
-    assert!(FileTreeBuilder::rows(&paths, "zzz", &HashSet::new(), &[]).is_empty());
+    assert_eq!(names(FileTreeBuilder::rows(&paths, "", &collapsed, &[], &HashSet::new()).0), ["lib", "c.go", "src"]);
+    assert!(FileTreeBuilder::rows(&paths, "zzz", &HashSet::new(), &[], &HashSet::new()).0.is_empty());
 }
 
 // MARK: - Inbox and app (InboxAndAppTests)

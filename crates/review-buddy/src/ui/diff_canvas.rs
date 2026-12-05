@@ -16,7 +16,7 @@ use review_buddy_core::*;
 
 use super::blocks;
 use super::markdown::syntax_color;
-use crate::pr_store::PRStore;
+use crate::pr_store::{OwnerLookup, PRStore};
 use crate::theme::{DiffMetrics, Palette};
 
 /// Per-PR canvas state kept across frames.
@@ -121,6 +121,17 @@ pub fn diff_canvas(ui: &mut Ui, store: &mut PRStore, cs: &mut CanvasState, metri
     let mut action = CanvasAction::None;
     let p = Palette::current(ui.ctx());
     let Some(layout_rows) = store.layout.as_ref().map(|l| l.row_count()) else { return action };
+    if layout_rows == 0 && store.owner_filter.is_some() {
+        cs.anchor = None;
+        store.pending_scroll = None;
+        let message = match store.owner_lookup {
+            OwnerLookup::Loading(_) => "Loading CODEOWNERS…",
+            OwnerLookup::Failed(_) => "Could not load CODEOWNERS. Open Code owner to retry.",
+            _ => "No files match the Code owner filter.",
+        };
+        ui.centered_and_justified(|ui| { ui.label(message); });
+        return action;
+    }
     let width = ui.available_width();
     let max_line = store.files().iter().flat_map(|f| f.hunks.last()).map(|h| (h.old_end().max(h.new_end())) as i64).max().unwrap_or(999);
     let geo = Geo {
@@ -143,10 +154,12 @@ pub fn diff_canvas(ui: &mut Ui, store: &mut PRStore, cs: &mut CanvasState, metri
             if let Some((path, rows_in, px)) = anchor {
                 if let (Some(l), Some(f)) = (&store.layout, store.diff.as_ref().and_then(|d| d.file_index(&path))) {
                     let r = l.row_range_for_file(f);
-                    let row = (r.start + rows_in).min(r.end.saturating_sub(1)).min(layout_rows.saturating_sub(1));
-                    let y = cs.offsets.get(row).copied().unwrap_or(0.0) + px;
-                    if (y - cs.scroll_y).abs() > 0.5 {
-                        cs.force_scroll = Some(y);
+                    if !r.is_empty() {
+                        let row = (r.start + rows_in).min(r.end - 1);
+                        let y = cs.offsets[row] + px;
+                        if (y - cs.scroll_y).abs() > 0.5 {
+                            cs.force_scroll = Some(y);
+                        }
                     }
                 }
             }
@@ -269,7 +282,7 @@ pub fn diff_canvas(ui: &mut Ui, store: &mut PRStore, cs: &mut CanvasState, metri
             let f = l.file_index_for_row(top);
             let hdr_row = l.file_start_row[f];
             if cs.offsets[hdr_row] < viewport.top() - 0.5 && l.rows[hdr_row].kind == RowKind::FileHeader {
-                let next_start = l.file_start_row.get(f + 1).map(|&r| cs.offsets[r]).unwrap_or(content_h);
+                let next_start = cs.offsets[l.row_range_for_file(f).end];
                 let y = (viewport.top()).min(next_start - metrics.file_header_height);
                 let rect = Rect::from_min_size(Pos2::new(origin.x, origin.y + y), Vec2::new(width, metrics.file_header_height));
                 file_header(ui, store, &p, metrics, f, rect);

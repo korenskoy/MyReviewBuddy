@@ -30,6 +30,10 @@ use crate::file_tree::FileTreeBuilder;
 use crate::rt::{job, Job, Spawner};
 use crate::services::{Services, WorktreeProviding};
 
+#[path = "pr_store_owners.rs"]
+mod owners;
+pub use owners::{OwnerFilter, OwnerLookup};
+
 // MARK: - Small types
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -303,6 +307,10 @@ pub struct PRStore {
     pub selection: Option<DiffSelection>,
     pub current_file: usize,
     pub file_filter: String,
+    pub owner_filter: Option<OwnerFilter>,
+    pub owner_lookup: OwnerLookup,
+    owner_base: Option<(String, String)>,
+    pub owner_filter_version: u64,
     /// The Summary screen is showing instead of the diff. Every jump to code switches back.
     pub show_overview: bool,
     /// The user's "Review first" list; None follows the AI summary's reading order.
@@ -405,6 +413,10 @@ impl PRStore {
             selection: None,
             current_file: 0,
             file_filter: String::new(),
+            owner_filter: None,
+            owner_lookup: OwnerLookup::Idle,
+            owner_base: None,
+            owner_filter_version: 0,
             show_overview: false,
             custom_review_order: None,
             banner: None,
@@ -624,8 +636,10 @@ impl PRStore {
         // Viewed files start collapsed, like GitHub.
         self.options.collapsed =
             (0..diff.files.len()).filter(|&i| self.viewed.contains(diff.files[i].path())).collect();
-        self.diff = Some(diff);
+        let previous = self.diff.replace(diff);
+        self.owners_for_new_diff(previous.as_deref());
         self.rebuild_layout(false);
+        self.report_top_row(0);
         self.load_state = LoadState::Loaded;
     }
 
@@ -673,7 +687,9 @@ impl PRStore {
             if let (Some((path, off)), Some(l), Some(d)) = (anchor, s.layout.as_ref(), s.diff.as_ref()) {
                 if let Some(f) = d.file_index(&path) {
                     let r = l.row_range_for_file(f);
-                    s.pending_scroll = Some((r.start + off).min(r.end.saturating_sub(1)));
+                    if !r.is_empty() {
+                        s.pending_scroll = Some((r.start + off).min(r.end - 1));
+                    }
                 }
             }
             s.refresh_git_state(true);
@@ -843,7 +859,7 @@ impl PRStore {
         }
         self.rebuild_layout(true);
         if now_viewed {
-            if let Some(start) = self.layout.as_ref().and_then(|l| l.file_start_row.get(file).copied()) {
+            if let Some(start) = self.layout.as_ref().and_then(|l| l.file_header_row(file)) {
                 if start < self.top_visible_row {
                     self.pending_scroll = Some(start);
                 }
@@ -1611,17 +1627,21 @@ impl PRStore {
 
     pub fn navigate(&mut self, action: ReviewAction) {
         let Some(l) = &self.layout else { return };
+        if l.rows.is_empty() {
+            return;
+        }
         let top = self.top_visible_row;
         let rows = &l.rows;
         let target: Option<usize> = match action {
             ReviewAction::NextFile => {
                 let f = l.file_index_for_row(top);
-                l.file_start_row.get(f + 1).copied()
+                let end = l.row_range_for_file(f).end;
+                (end < rows.len()).then_some(end)
             }
             ReviewAction::PreviousFile => {
                 let f = l.file_index_for_row(top);
                 let start = l.file_start_row[f];
-                if top > start { Some(start) } else if f > 0 { Some(l.file_start_row[f - 1]) } else { None }
+                if top > start { Some(start) } else { start.checked_sub(1).map(|row| l.file_start_row[l.file_index_for_row(row)]) }
             }
             ReviewAction::NextHunk => (top + 1..rows.len()).find(|&i| rows[i].kind == RowKind::HunkHeader),
             ReviewAction::PreviousHunk => (0..top.min(rows.len())).rev().find(|&i| rows[i].kind == RowKind::HunkHeader),
@@ -1742,12 +1762,14 @@ impl PRStore {
         self.selection = None;
         let new = Arc::new(DiffSet::new(old.buffer.clone(), order.iter().map(|&o| old.files[o].clone()).collect()));
         self.diff = Some(new.clone());
+        self.update_owner_visibility();
         self.layout = None; // its split pairs are in the old order
         self.rebuild_layout(false);
         let row = top_path
             .and_then(|p| new.file_index(&p))
-            .and_then(|f| self.layout.as_ref().and_then(|l| l.file_start_row.get(f).copied()))
+            .and_then(|f| self.layout.as_ref().and_then(|l| l.file_header_row(f)))
             .unwrap_or(0);
+        self.report_top_row(row);
         self.pending_scroll = Some(row);
     }
 
@@ -1831,13 +1853,19 @@ impl PRStore {
 
     pub fn scroll_to_file(&mut self, file: usize) {
         self.show_overview = false;
-        if let Some(r) = self.layout.as_ref().and_then(|l| l.file_start_row.get(file).copied()) {
+        self.reveal_filtered_file(file);
+        if let Some(r) = self.layout.as_ref().and_then(|l| l.file_header_row(file)) {
             self.pending_scroll = Some(r);
         }
     }
 
     pub fn scroll_to_block(&mut self, id: &str) {
         self.show_overview = false;
+        if self.owner_filter.is_some() && self.layout.as_ref().is_some_and(|l| !l.blocks.iter().any(|b| b.id == id)) {
+            if let Some((file, _)) = self.blocks_by_file().into_iter().find(|(_, blocks)| blocks.iter().any(|b| b.id == id)) {
+                self.reveal_filtered_file(file);
+            }
+        }
         let Some(l) = &self.layout else { return };
         let Some(bi) = l.blocks.iter().position(|b| b.id == id) else { return };
         if let Some(r) = l.rows.iter().position(|r| r.kind == RowKind::Block && r.a == bi as i32) {
@@ -1848,12 +1876,19 @@ impl PRStore {
     pub fn scroll_to_anchor(&mut self, anchor: &CodeAnchor) {
         self.show_overview = false;
         let Some(f) = self.diff.as_ref().and_then(|d| d.file_index(&anchor.path)) else { return };
+        self.reveal_filtered_file(f);
         if self.options.collapsed.remove(&f) {
             self.rebuild_layout(true);
         }
         let Some(l) = &self.layout else { return };
-        if let Some(r) = l.row(f, anchor.side, anchor.start_line).or_else(|| l.file_start_row.get(f).copied()) {
+        if let Some(r) = l.row(f, anchor.side, anchor.start_line).or_else(|| l.file_header_row(f)) {
             self.pending_scroll = Some(r.saturating_sub(4));
+        }
+    }
+
+    fn reveal_filtered_file(&mut self, file: usize) {
+        if self.options.hidden_files.contains(&file) {
+            self.set_owner_filter(None);
         }
     }
 
