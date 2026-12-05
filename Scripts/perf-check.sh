@@ -5,10 +5,12 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 SIZE="${1:-huge}"
-OUT="$(mktemp -d)/perf.json"
-APP="target/release/review-buddy"
-cargo build --release -p review-buddy >/dev/null 2>&1
-"$APP" --synthetic "$SIZE" --perf-run "$OUT" >/dev/null 2>&1
+PERF_DIR="$(mktemp -d)"
+trap 'rm -rf "$PERF_DIR"' EXIT
+OUT="$PERF_DIR/perf.json"
+APP="${CARGO_TARGET_DIR:-target}/release/review-buddy"
+cargo build --locked --release -p review-buddy
+"$APP" --synthetic "$SIZE" --perf-run "$OUT"
 python3 - "$OUT" <<'PY'
 import json, sys
 d = json.load(open(sys.argv[1]))

@@ -491,6 +491,10 @@ pub struct PRMergeStatus {
     pub review_decision: Option<String>,
     #[serde(default)]
     pub checks: Vec<MergeCheck>,
+    #[serde(default)]
+    pub check_state: CheckState,
+    #[serde(default)]
+    pub checks_total: usize,
     /// Merge methods the repository allows; None in older caches (treated as all).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allowed_merge_methods: Option<Vec<MergeMethod>>,
@@ -510,6 +514,8 @@ impl PRMergeStatus {
             merge_state_status: merge_state_status.into(),
             review_decision: None,
             checks: vec![],
+            check_state: CheckState::None,
+            checks_total: 0,
             allowed_merge_methods: None,
             default_merge_method: None,
             viewer_can_merge_as_admin: None,

@@ -16,10 +16,11 @@ pub mod overview;
 pub mod script;
 pub mod settings;
 pub mod sidebar;
+mod snapshot;
 
 use std::collections::HashMap;
 use std::sync::mpsc::Receiver;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use egui::{Key, RichText};
 use review_buddy_core::diff::layout::DiffViewMode;
@@ -46,10 +47,20 @@ pub struct ViewState {
     pub palette_query: String,
     pub palette_selected: usize,
     pub settings: settings::SettingsState,
-    pub discuss: discuss_panel::DiscussPanelState,
-    pub overview: overview::OverviewState,
+    pub discuss: HashMap<PRRef, discuss_panel::DiscussPanelState>,
+    pub overview: HashMap<PRRef, overview::OverviewState>,
+    merge_method: Option<MergeMethod>,
     close_save_error: Option<String>,
     quit_without_saving: bool,
+}
+
+impl ViewState {
+    fn retain_prs(&mut self, prs: &HashMap<PRRef, crate::pr_store::PRStore>) {
+        self.canvases.retain(|pr, _| prs.contains_key(pr));
+        self.trees.retain(|pr, _| prs.contains_key(pr));
+        self.discuss.retain(|pr, _| prs.contains_key(pr));
+        self.overview.retain(|pr, _| prs.contains_key(pr));
+    }
 }
 
 pub struct ReviewBuddyApp {
@@ -57,13 +68,14 @@ pub struct ReviewBuddyApp {
     pub view: ViewState,
     jobs: Receiver<Job>,
     metrics: Option<DiffMetrics>,
-    snapshot: Option<(String, u32)>,
+    snapshot: Option<snapshot::Snapshot>,
+    automation_error: Arc<Mutex<Option<String>>>,
     script: Option<script::ScriptRunner>,
     was_focused: bool,
 }
 
 impl ReviewBuddyApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, args: Vec<String>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, args: Vec<String>, automation_error: Arc<Mutex<Option<String>>>) -> Self {
         let ctx = cc.egui_ctx.clone();
         install_fonts(&ctx);
         install_style(&ctx);
@@ -93,7 +105,7 @@ impl ReviewBuddyApp {
             }
         }
         // `--snapshot <path>`: save a PNG of the window after it settles, then quit (for checks).
-        let snapshot = arg("--snapshot").map(|p| (p, 0));
+        let snapshot = arg("--snapshot").map(snapshot::Snapshot::new);
         let script = if let Some(out) = arg("--perf-run") {
             Some(script::ScriptRunner::perf(out.into(), arg("--perf-only").as_deref()))
         } else {
@@ -102,7 +114,7 @@ impl ReviewBuddyApp {
         if script.is_some() {
             cc.egui_ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(1600.0, 1000.0)));
         }
-        ReviewBuddyApp { state, view: ViewState::default(), jobs, metrics: None, snapshot, script, was_focused: true }
+        ReviewBuddyApp { state, view: ViewState::default(), jobs, metrics: None, snapshot, script, was_focused: true, automation_error }
     }
 
     fn drain_jobs(&mut self) {
@@ -191,7 +203,7 @@ impl eframe::App for ReviewBuddyApp {
         self.draw(ui);
     }
 
-    fn on_exit(&mut self) {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.shutdown();
     }
 }
@@ -208,7 +220,10 @@ impl ReviewBuddyApp {
         let mut state = AppState::new(Arc::new(services), spawner);
         state.refresh_inbox();
         state.open(PRRef::new("demo", "synthetic", 1));
-        ReviewBuddyApp { state, view: ViewState::default(), jobs, metrics: None, snapshot: None, script: None, was_focused: true }
+        ReviewBuddyApp {
+            state, view: ViewState::default(), jobs, metrics: None, snapshot: None, script: None, was_focused: true,
+            automation_error: Arc::new(Mutex::new(None)),
+        }
     }
 
     /// One frame of the whole window.
@@ -217,6 +232,7 @@ impl ReviewBuddyApp {
         self.drain_jobs();
         self.drive_script(&ui.ctx().clone());
         self.state.tick();
+        self.view.retain_prs(&self.state.prs);
         let ctx = ui.ctx().clone();
         let font_size = self.state.services.settings().font_size as f32;
         if self.metrics.map(|m| m.font_size != font_size).unwrap_or(true) {
@@ -224,6 +240,9 @@ impl ReviewBuddyApp {
         }
         let metrics = self.metrics.unwrap();
         if ctx.input(|i| i.viewport().close_requested()) && !self.view.quit_without_saving {
+            for s in self.state.prs.values() {
+                s.persist();
+            }
             self.state.services.store.flush();
             if let Some(error) = self.state.services.store.write_error() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -285,7 +304,7 @@ impl ReviewBuddyApp {
             let max = max_for(ui, DISCUSS, CENTRAL_MIN);
             egui::Panel::right("discuss").resizable(true).default_size(380.0f32.min(max)).size_range(DISCUSS.0..=max).show(ui, |ui| {
                 match current.as_ref().and_then(|r| self.state.prs.get_mut(r)) {
-                    Some(s) => discuss_panel::discuss_panel(ui, s, &mut self.view.discuss),
+                    Some(s) => discuss_panel::discuss_panel(ui, s, self.view.discuss.entry(s.pr_ref.clone()).or_default()),
                     None => {
                         ui.label("No pull request open.");
                     }
@@ -314,29 +333,40 @@ impl ReviewBuddyApp {
 
 impl ReviewBuddyApp {
     fn take_snapshot(&mut self, ctx: &egui::Context) {
-        let Some((path, frames)) = self.snapshot.clone() else { return };
-        let loaded = self.state.current_pr().map(|s| s.load_state == LoadState::Loaded).unwrap_or(true);
-        if frames < 30 || !loaded {
-            self.snapshot = Some((path, frames + 1));
-            ctx.request_repaint();
-            return;
-        }
-        if frames == 30 {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
-            self.snapshot = Some((path.clone(), 31));
-        }
-        let shot = ctx.input(|i| {
-            i.raw.events.iter().find_map(|e| match e {
-                egui::Event::Screenshot { image, .. } => Some(image.clone()),
-                _ => None,
-            })
-        });
-        if let Some(img) = shot {
-            let _ = save_png(&path, &img);
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        let Some(mut snapshot) = self.snapshot.take() else { return };
+        if let Some(capture) = &snapshot.capture {
+            match capture.save(ctx, &snapshot.path) {
+                Ok(true) => {
+                    println!("snapshot {}", snapshot.path);
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    return;
+                }
+                Err(e) => {
+                    self.fail_automation(ctx, e);
+                    return;
+                }
+                Ok(false) => {}
+            }
         } else {
-            ctx.request_repaint();
+            let state = self.state.current_pr().map(|s| &s.load_state);
+            if let Some(LoadState::Failed(e)) = state {
+                self.fail_automation(ctx, format!("Could not load the PR for a screenshot: {e}"));
+                return;
+            }
+            if snapshot.ready(state.is_none_or(|s| *s == LoadState::Loaded)) {
+                snapshot.capture = Some(snapshot::Capture::start(ctx));
+            } else if snapshot.expired() {
+                self.fail_automation(ctx, "Timed out waiting for the PR to load for a screenshot.".into());
+                return;
+            }
         }
+        self.snapshot = Some(snapshot);
+        ctx.request_repaint();
+    }
+
+    fn fail_automation(&self, ctx: &egui::Context, error: String) {
+        *self.automation_error.lock().unwrap() = Some(error);
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
 
     /// Zed-style title bar: what's open on the left, the review actions on the right.
@@ -390,6 +420,9 @@ impl ReviewBuddyApp {
             let on = |b: bool| if b { p.text } else { p.muted_text };
             if icons::icon_button(ui, icons::Icon::SidebarLeft, 14.0, on(self.state.ui.show_sidebar), true).on_hover_text("Toggle inbox (⌃⌘S)").clicked() {
                 self.state.ui.show_sidebar = !self.state.ui.show_sidebar;
+            }
+            if let Some(error) = &self.state.cache_error {
+                ui.label(egui::RichText::new("Draft not saved").color(p.attention)).on_hover_text(error);
             }
             if let Some(s) = self.state.current_pr() {
                 if s.diff.is_some() {
@@ -477,7 +510,10 @@ impl ReviewBuddyApp {
         }
         egui::Frame::new().inner_margin(egui::Margin { left: 12, right: 12, top: 0, bottom: 0 }).show(ui, |ui| {
             if s.show_overview {
-                overview::overview(ui, s, &mut self.view.overview);
+                let overview = self.view.overview.entry(r.clone()).or_default();
+                overview.method = self.view.merge_method;
+                overview::overview(ui, s, overview);
+                self.view.merge_method = overview.method;
                 return;
             }
             let open_discuss = header::pr_header(ui, s);
@@ -489,9 +525,14 @@ impl ReviewBuddyApp {
             }
         });
         // A new discussion opens the panel.
-        if self.state.current_pr().and_then(|s| s.active_discuss_id.clone()).is_some() && self.view.discuss.last_active != self.state.current_pr().and_then(|s| s.active_discuss_id.clone()) {
-            self.view.discuss.last_active = self.state.current_pr().and_then(|s| s.active_discuss_id.clone());
-            self.state.ui.show_discuss_panel = true;
+        if let Some((pr, active)) = self.state.current_pr().and_then(|s| {
+            s.active_discuss_id.as_ref().map(|t| (s.pr_ref.clone(), t.clone()))
+        }) {
+            let discuss = self.view.discuss.entry(pr).or_default();
+            if discuss.last_active.as_ref() != Some(&active) {
+                discuss.last_active = Some(active);
+                self.state.ui.show_discuss_panel = true;
+            }
         }
     }
 
@@ -995,11 +1036,31 @@ pub(crate) fn save_png(path: &str, img: &egui::ColorImage) -> std::io::Result<()
     let mut w = enc.write_header().map_err(std::io::Error::other)?;
     let bytes: Vec<u8> = img.pixels.iter().flat_map(|c| c.to_srgba_unmultiplied()).collect();
     w.write_image_data(&bytes).map_err(std::io::Error::other)?;
-    Ok(())
+    w.finish().map_err(std::io::Error::other)
 }
 
 #[cfg(test)]
 mod style_tests {
+    #[test]
+    fn view_caches_drop_evicted_prs() {
+        let ctx = egui::Context::default();
+        let app = super::ReviewBuddyApp::headless(&ctx, super::Shape::SMALL);
+        let kept = app.state.current.clone().unwrap();
+        let evicted = super::PRRef::new("demo", "synthetic", 999);
+        let mut view = super::ViewState::default();
+        for pr in [&kept, &evicted] {
+            view.canvases.entry(pr.clone()).or_default();
+            view.trees.entry(pr.clone()).or_default();
+            view.discuss.entry(pr.clone()).or_default();
+            view.overview.entry(pr.clone()).or_default();
+        }
+        view.retain_prs(&app.state.prs);
+        assert!(view.canvases.contains_key(&kept) && !view.canvases.contains_key(&evicted));
+        assert!(view.trees.contains_key(&kept) && !view.trees.contains_key(&evicted));
+        assert!(view.discuss.contains_key(&kept) && !view.discuss.contains_key(&evicted));
+        assert!(view.overview.contains_key(&kept) && !view.overview.contains_key(&evicted));
+    }
+
     /// A button with its own stroke keeps its size when hovered.
     #[test]
     fn buttons_do_not_shrink_on_hover() {

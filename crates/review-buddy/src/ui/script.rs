@@ -5,6 +5,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use review_buddy_core::claude::transcript::{DiscussMessage, Role};
 use review_buddy_core::diff::layout::DiffViewMode;
@@ -14,7 +15,7 @@ use review_buddy_core::support::perf::Perf;
 use review_buddy_core::support::synthetic::{Shape, SyntheticDiff};
 use review_buddy_core::*;
 
-use super::ReviewBuddyApp;
+use super::{ReviewBuddyApp, snapshot::Capture};
 use crate::pr_store::{LoadState, TaskState};
 
 pub struct ScriptRunner {
@@ -22,8 +23,9 @@ pub struct ScriptRunner {
     dir: PathBuf,
     no_pr: bool,
     started: bool,
+    start_deadline: Instant,
     wait_until: f64,
-    waiting_snap: Option<String>,
+    waiting_snap: Option<(String, Capture)>,
     /// Label the next frame's time is recorded under (perf).
     pub recording: Option<String>,
     samples: HashMap<String, Vec<f64>>,
@@ -78,6 +80,7 @@ impl ScriptRunner {
             dir,
             no_pr,
             started: false,
+            start_deadline: Instant::now() + Duration::from_secs(30),
             wait_until: 0.0,
             waiting_snap: None,
             recording: None,
@@ -109,18 +112,18 @@ impl ReviewBuddyApp {
         ctx.request_repaint();
         let now = ctx.input(|i| i.time);
         // A snapshot in flight: wait for the screenshot event.
-        if let Some(name) = r.waiting_snap.clone() {
-            let shot = ctx.input(|i| {
-                i.raw.events.iter().find_map(|e| match e {
-                    egui::Event::Screenshot { image, .. } => Some(image.clone()),
-                    _ => None,
-                })
-            });
-            if let Some(img) = shot {
-                let _ = super::save_png(&r.dir.join(format!("{name}.png")).to_string_lossy(), &img);
-                println!("snapshot {name}");
-                r.waiting_snap = None;
-                r.wait_until = now + STEP;
+        if let Some((name, capture)) = r.waiting_snap.take() {
+            let path = r.dir.join(format!("{name}.png"));
+            match capture.save(ctx, &path.to_string_lossy()) {
+                Ok(true) => {
+                    println!("snapshot {}", path.display());
+                    r.wait_until = now + STEP;
+                }
+                Ok(false) => r.waiting_snap = Some((name, capture)),
+                Err(e) => {
+                    self.fail_automation(ctx, e);
+                    return;
+                }
             }
             self.script = Some(r);
             return;
@@ -128,6 +131,14 @@ impl ReviewBuddyApp {
         if !r.started {
             let ready = r.no_pr || self.state.current_pr().map(|s| s.load_state == LoadState::Loaded && s.layout.is_some()).unwrap_or(false);
             if !ready {
+                if let Some(LoadState::Failed(e)) = self.state.current_pr().map(|s| &s.load_state) {
+                    self.fail_automation(ctx, format!("Could not load the PR for the UI script: {e}"));
+                    return;
+                }
+                if Instant::now() >= r.start_deadline {
+                    self.fail_automation(ctx, "Timed out waiting for the PR to load for the UI script.".into());
+                    return;
+                }
                 self.script = Some(r);
                 return;
             }
@@ -160,8 +171,8 @@ impl ReviewBuddyApp {
                 return;
             }
             "snap" => {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
-                r.waiting_snap = Some(parts.get(1).cloned().unwrap_or_else(|| "snap".into()));
+                let name = parts.get(1).cloned().unwrap_or_else(|| "snap".into());
+                r.waiting_snap = Some((name, Capture::start(ctx)));
                 return;
             }
             "quit" => {
@@ -256,7 +267,9 @@ impl ReviewBuddyApp {
                 r.report.insert("memoryMB".into(), memory_mb().into());
                 r.report.insert("counters".into(), Perf::shared().report().into());
                 if let Some(out) = &r.perf_out {
-                    let _ = std::fs::write(out, serde_json::to_string_pretty(&serde_json::Value::Object(r.report.clone())).unwrap());
+                    if let Err(e) = std::fs::write(out, serde_json::to_string_pretty(&r.report).unwrap()) {
+                        self.fail_automation(ctx, format!("Could not write {}: {e}", out.display()));
+                    }
                 }
                 return;
             }

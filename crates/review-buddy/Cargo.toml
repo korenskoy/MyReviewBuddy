@@ -5,7 +5,7 @@ edition.workspace = true
 
 [dependencies]
 chrono = "0.4.45"
-eframe = "0.35.0"
+eframe = { version = "0.35.0", features = ["glow"] }
 egui = "0.35.0"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 png = "0.18.1"

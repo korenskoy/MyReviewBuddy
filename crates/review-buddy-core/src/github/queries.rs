@@ -45,6 +45,12 @@ pub const SEARCH: &str = "query($q: String!) {
   }
 }";
 
+macro_rules! commit_connection {
+    () => {
+        "pageInfo { hasNextPage endCursor } nodes { commit { oid messageHeadline committedDate author { name user { login avatarUrl } } statusCheckRollup { state } } }"
+    };
+}
+
 pub const PULL_REQUEST: &str = concat!(
     "query($owner: String!, $name: String!, $number: Int!) {
   viewer { login }
@@ -62,15 +68,24 @@ pub const PULL_REQUEST: &str = concat!(
       reviews(states: [PENDING], first: 5) { nodes { id viewerDidAuthor } }
       comments(last: 100) { nodes { id body createdAt url author { login avatarUrl } } }
       allReviews: reviews(last: 100) { nodes { id state body submittedAt url author { login avatarUrl } } }
-      commits(first: 100) { nodes { commit { oid messageHeadline committedDate author { name user { login avatarUrl } } statusCheckRollup { state } } } }
+      commits(first: 100) { ", commit_connection!(), " }
       mergeable mergeStateStatus reviewDecision viewerCanMergeAsAdmin
-      headCommit: commits(last: 1) { nodes { commit { statusCheckRollup { contexts(first: 100) { nodes {
+      statusCheckRollup { state contexts(first: 100) { totalCount nodes {
         __typename
         ... on CheckRun { name conclusion status detailsUrl checkSuite { app { name } } }
         ... on StatusContext { context state targetUrl }
-      } } } } } }
+      } } }
     }
   }
+}"
+);
+
+pub const COMMITS_PAGE: &str = concat!(
+    "query($owner: String!, $name: String!, $number: Int!, $after: String!) {
+  repository(owner: $owner, name: $name) { pullRequest(number: $number) {
+    headRefOid baseRefOid
+    commits(first: 100, after: $after) { ", commit_connection!(), " }
+  } }
 }"
 );
 
@@ -437,22 +452,39 @@ pub(crate) struct CommitNodeDTO {
     pub commit: CommitDTO,
 }
 
+impl CommitNodeDTO {
+    pub fn to_commit(&self) -> ConversationCommit {
+        let c = &self.commit;
+        let user = c.author.as_ref().and_then(|a| a.user.as_ref());
+        ConversationCommit {
+            oid: c.oid.clone(),
+            headline: c.message_headline.clone(),
+            author: user
+                .map(|u| u.login.clone())
+                .or_else(|| c.author.as_ref().and_then(|a| a.name.clone()))
+                .unwrap_or_else(|| "unknown".into()),
+            author_avatar_url: user.and_then(|u| u.avatar_url.clone()),
+            date: c.committed_date,
+            checks: CheckState::parse(
+                c.status_check_rollup.as_ref().map(|r| r.state.as_str()).unwrap_or(""),
+            ),
+        }
+    }
+}
+
 // Merge status
 
 #[derive(Deserialize, Debug)]
 pub(crate) struct ContextsRollupDTO {
-    pub contexts: Nodes<CheckContextDTO>,
+    pub state: String,
+    pub contexts: CheckContextsDTO,
 }
 
 #[derive(Deserialize, Debug)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct HeadCommitInner {
-    pub status_check_rollup: Option<ContextsRollupDTO>,
-}
-
-#[derive(Deserialize, Debug)]
-pub(crate) struct HeadCommitDTO {
-    pub commit: HeadCommitInner,
+pub(crate) struct CheckContextsDTO {
+    pub total_count: usize,
+    pub nodes: Vec<CheckContextDTO>,
 }
 
 #[derive(Deserialize, Debug)]
@@ -585,28 +617,27 @@ pub(crate) struct PullRequestDTO {
     // Optional: hand-written fixtures and older responses omit them.
     pub comments: Option<Nodes<IssueCommentDTO>>,
     pub all_reviews: Option<Nodes<ReviewDTO>>,
-    pub commits: Option<Nodes<CommitNodeDTO>>,
+    pub commits: Option<Connection<CommitNodeDTO>>,
     pub mergeable: Option<String>,
     pub merge_state_status: Option<String>,
     pub review_decision: Option<String>,
     pub viewer_can_merge_as_admin: Option<bool>,
-    pub head_commit: Option<Nodes<HeadCommitDTO>>,
+    pub status_check_rollup: Option<ContextsRollupDTO>,
 }
 
 impl PullRequestDTO {
     pub fn status(&self, repo: &PRRepoDTO) -> Option<PRMergeStatus> {
         let (mergeable, merge_state_status) = (self.mergeable.as_ref()?, self.merge_state_status.as_ref()?);
-        let checks = self
-            .head_commit
-            .as_ref()
-            .and_then(|h| h.nodes.first())
-            .and_then(|n| n.commit.status_check_rollup.as_ref())
+        let rollup = self.status_check_rollup.as_ref();
+        let checks: Vec<_> = rollup
             .map(|r| r.contexts.nodes.iter().filter_map(CheckContextDTO::check).collect())
             .unwrap_or_default();
         Some(PRMergeStatus {
             mergeable: mergeable.clone(),
             merge_state_status: merge_state_status.clone(),
             review_decision: self.review_decision.clone(),
+            check_state: CheckState::parse(rollup.map(|r| r.state.as_str()).unwrap_or_default()),
+            checks_total: rollup.map_or(0, |r| r.contexts.total_count),
             checks,
             allowed_merge_methods: repo.allowed_merge_methods(),
             default_merge_method: repo.viewer_default_merge_method.as_deref().and_then(merge_method),
@@ -656,23 +687,7 @@ impl PullRequestDTO {
                 .map(|c| {
                     c.nodes
                         .iter()
-                        .map(|n| {
-                            let c = &n.commit;
-                            let user = c.author.as_ref().and_then(|a| a.user.as_ref());
-                            ConversationCommit {
-                                oid: c.oid.clone(),
-                                headline: c.message_headline.clone(),
-                                author: user
-                                    .map(|u| u.login.clone())
-                                    .or_else(|| c.author.as_ref().and_then(|a| a.name.clone()))
-                                    .unwrap_or_else(|| "unknown".into()),
-                                author_avatar_url: user.and_then(|u| u.avatar_url.clone()),
-                                date: c.committed_date,
-                                checks: CheckState::parse(
-                                    c.status_check_rollup.as_ref().map(|r| r.state.as_str()).unwrap_or(""),
-                                ),
-                            }
-                        })
+                        .map(CommitNodeDTO::to_commit)
                         .collect()
                 })
                 .unwrap_or_default(),
@@ -722,6 +737,25 @@ pub(crate) struct ThreadsRepo {
 #[derive(Deserialize, Debug)]
 pub(crate) struct PRThreadsData {
     pub repository: ThreadsRepo,
+}
+
+#[derive(Deserialize, Debug)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CommitsPR {
+    pub head_ref_oid: String,
+    pub base_ref_oid: String,
+    pub commits: Connection<CommitNodeDTO>,
+}
+
+#[derive(Deserialize, Debug)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CommitsRepo {
+    pub pull_request: CommitsPR,
+}
+
+#[derive(Deserialize, Debug)]
+pub(crate) struct PRCommitsData {
+    pub repository: CommitsRepo,
 }
 
 // Head oid

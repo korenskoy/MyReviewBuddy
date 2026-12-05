@@ -36,9 +36,14 @@ pub fn pr_header(ui: &mut Ui, store: &mut PRStore) -> bool {
         let label = |ui: &mut Ui, t: RichText| ui.add(egui::Label::new(t).extend());
         label(ui, RichText::new(&d.author).strong().size(13.0));
         label(ui, RichText::new("wants to merge into").size(13.0).color(p.muted_text));
-        branch(ui, &d.base_ref_name, &p);
+        ui.scope(|ui| branch(ui, &d.base_ref_name, &p)).response
+            .on_hover_text(format!("{} · GitHub API read access", d.pr_ref.name_with_owner()));
         super::icons::icon(ui, super::icons::Icon::ArrowLeft, 12.0, p.muted_text);
-        branch(ui, &d.head_ref_name, &p);
+        ui.scope(|ui| branch(ui, &d.head_ref_name, &p)).response.on_hover_text(match &d.head_repo_name_with_owner {
+            Some(repo) if d.can_push_fixes() => format!("{repo} · Push target. Git checks token permissions when pushing."),
+            Some(repo) => format!("{repo} · GitHub does not report push access for this account."),
+            None => "GitHub did not report a head repository.".into(),
+        });
         label(ui, RichText::new(format!("+{}", d.additions)).size(13.0).color(p.add_marker));
         label(ui, RichText::new(format!("−{}", d.deletions)).size(13.0).color(p.del_marker));
         let files = if d.changed_files == 1 { "1 file".to_string() } else { format!("{} files", d.changed_files) };

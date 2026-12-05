@@ -54,6 +54,13 @@ pub trait CommandRunning: Send + Sync {
         stdin: Option<&[u8]>,
     ) -> Result<ProcessResult, String>;
 
+    /// Runs without inheriting the caller’s environment.
+    fn run_isolated(
+        &self, _executable: &str, _args: &[String], _cwd: Option<&Path>, _env: &HashMap<String, String>,
+    ) -> Result<ProcessResult, String> {
+        Err("This runner does not support isolated commands.".into())
+    }
+
     /// Runs and fails on non-zero exit.
     fn check(
         &self,
@@ -117,34 +124,46 @@ impl CommandRunning for ProcessRunner {
         env: Option<&HashMap<String, String>>,
         stdin: Option<&[u8]>,
     ) -> Result<ProcessResult, String> {
-        let mut cmd = base_command(executable, args, cwd, env);
-        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-        cmd.stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() });
-        let mut child = cmd.spawn().map_err(|e| format!("Couldn't start {}: {}", executable, e))?;
-        // Drain both pipes concurrently so large outputs (e.g. a 50 MB diff) never deadlock.
-        let mut out = child.stdout.take().unwrap();
-        let mut err = child.stderr.take().unwrap();
-        let out_t = std::thread::spawn(move || {
-            let mut b = Vec::new();
-            let _ = out.read_to_end(&mut b);
-            b
-        });
-        let err_t = std::thread::spawn(move || {
-            let mut b = Vec::new();
-            let _ = err.read_to_end(&mut b);
-            b
-        });
-        if let (Some(data), Some(mut sin)) = (stdin, child.stdin.take()) {
-            let data = data.to_vec();
-            std::thread::spawn(move || {
-                let _ = sin.write_all(&data);
-            });
-        }
-        let status = child.wait().map_err(|e| e.to_string())?;
-        let stdout = out_t.join().unwrap_or_default();
-        let stderr = err_t.join().unwrap_or_default();
-        Ok(ProcessResult { status: status.code().unwrap_or(-1), stdout, stderr })
+        let cmd = base_command(executable, args, cwd, env);
+        run_command(cmd, executable, stdin)
     }
+
+    fn run_isolated(
+        &self, executable: &str, args: &[String], cwd: Option<&Path>, env: &HashMap<String, String>,
+    ) -> Result<ProcessResult, String> {
+        let mut cmd = base_command(executable, args, cwd, None);
+        cmd.env_clear().env("PATH", ToolLocator::search_path()).envs(env);
+        run_command(cmd, executable, None)
+    }
+}
+
+fn run_command(mut cmd: Command, executable: &str, stdin: Option<&[u8]>) -> Result<ProcessResult, String> {
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    cmd.stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() });
+    let mut child = cmd.spawn().map_err(|e| format!("Couldn't start {}: {}", executable, e))?;
+    // Drain both pipes concurrently so large outputs (e.g. a 50 MB diff) never deadlock.
+    let mut out = child.stdout.take().unwrap();
+    let mut err = child.stderr.take().unwrap();
+    let out_t = std::thread::spawn(move || {
+        let mut b = Vec::new();
+        let _ = out.read_to_end(&mut b);
+        b
+    });
+    let err_t = std::thread::spawn(move || {
+        let mut b = Vec::new();
+        let _ = err.read_to_end(&mut b);
+        b
+    });
+    if let (Some(data), Some(mut sin)) = (stdin, child.stdin.take()) {
+        let data = data.to_vec();
+        std::thread::spawn(move || {
+            let _ = sin.write_all(&data);
+        });
+    }
+    let status = child.wait().map_err(|e| e.to_string())?;
+    let stdout = out_t.join().unwrap_or_default();
+    let stderr = err_t.join().unwrap_or_default();
+    Ok(ProcessResult { status: status.code().unwrap_or(-1), stdout, stderr })
 }
 
 /// Finds CLI tools when launched from Finder (where PATH is minimal).

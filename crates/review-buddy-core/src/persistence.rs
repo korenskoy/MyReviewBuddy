@@ -126,6 +126,10 @@ pub struct PRLocalState {
     pub review_drafts: Vec<ReviewDraft>,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub review_body: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub conversation_comment: String,
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    pub discuss_inputs: HashMap<String, String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub review_body_revision: Option<ReviewRevision>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -203,11 +207,11 @@ impl Shared {
     }
 
     /// Writes the pending entries due by `now` (all of them when `None`).
-    fn write_pending(&self, now: Option<Instant>) {
+    fn write_pending(&self, now: Option<Instant>, only: Option<&str>) {
         let _w = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let batch: Vec<_> = {
             let st = self.lock();
-            st.pending.iter().filter(|(_, (due, _))| now.is_none_or(|n| *due <= n))
+            st.pending.iter().filter(|(key, (due, _))| only.is_none_or(|k| k == key.as_str()) && now.is_none_or(|n| *due <= n))
                 .map(|(key, (_, version))| (key.clone(), *version, st.cache[key].clone()))
                 .collect()
         };
@@ -219,6 +223,7 @@ impl Shared {
                 Ok(()) if still_current => {
                     st.pending.remove(&key);
                     st.errors.remove(&key);
+                    st.cache.remove(&key);
                 }
                 Ok(()) => {}
                 Err(e) => {
@@ -247,7 +252,7 @@ impl Shared {
                     }
                 }
             }
-            self.write_pending(Some(Instant::now()));
+            self.write_pending(Some(Instant::now()), None);
         }
     }
 }
@@ -309,13 +314,17 @@ impl LocalStore {
         write_atomic(&self.settings_path(), &encode_sorted(s)?)
     }
 
-    /// The PR's state: cached, else from disk, else empty.
+    /// The PR’s pending state, or its last saved copy.
     pub fn load(&self, pr: &PRRef) -> PRLocalState {
-        let key = pr.storage_key();
-        if let Some(c) = self.shared.lock().cache.get(&key) {
+        let _w = self.shared.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.load_local(&pr.storage_key())
+    }
+
+    fn load_local(&self, key: &str) -> PRLocalState {
+        if let Some(c) = self.shared.lock().cache.get(key) {
             return c.clone();
         }
-        let mut from_disk = std::fs::read(self.shared.pr_path(&key))
+        let mut from_disk = std::fs::read(self.shared.pr_path(key))
             .ok()
             .and_then(|d| serde_json::from_slice::<PRLocalState>(&d).ok())
             .unwrap_or_default();
@@ -326,7 +335,7 @@ impl LocalStore {
             }
         }
         // A save may have landed while reading; it wins.
-        self.shared.lock().cache.entry(key).or_insert(from_disk).clone()
+        self.shared.lock().cache.get(key).cloned().unwrap_or(from_disk)
     }
 
     /// Saves after [`DEFAULT_DEBOUNCE`], coalescing bursts (e.g. streaming transcript updates).
@@ -347,8 +356,9 @@ impl LocalStore {
 
     /// Loads, mutates and saves (debounced) the PR's state.
     pub fn update(&self, pr: &PRRef, body: impl FnOnce(&mut PRLocalState)) {
-        let mut s = self.load(pr);
+        let _w = self.shared.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let key = pr.storage_key();
+        let mut s = self.load_local(&key);
         let mut st = self.shared.lock();
         // Re-read under the lock so concurrent updates don't lose each other's changes.
         if let Some(c) = st.cache.get(&key) {
@@ -365,7 +375,11 @@ impl LocalStore {
 
     /// Writes every pending save now.
     pub fn flush(&self) {
-        self.shared.write_pending(None);
+        self.shared.write_pending(None, None);
+    }
+
+    pub fn flush_pr(&self, pr: &PRRef) {
+        self.shared.write_pending(None, Some(&pr.storage_key()));
     }
 
     pub fn write_status(&self, pr: &PRRef) -> (bool, Option<String>) {

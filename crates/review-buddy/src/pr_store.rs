@@ -323,6 +323,7 @@ pub struct PRStore {
     pending_review: Option<PendingReview>,
     pub viewed: HashSet<String>,
     pub review_body: String,
+    pub conversation_comment: String,
     review_body_revision: Option<ReviewRevision>,
     pub review_event: Option<ReviewEvent>,
     pub submit_state: TaskState,
@@ -393,7 +394,7 @@ impl PRStore {
         PRStore {
             pr_ref,
             services,
-            spawner,
+            spawner: spawner.tracked(),
             detail: None,
             diff: None,
             layout: None,
@@ -417,6 +418,7 @@ impl PRStore {
             pending_review: None,
             viewed: HashSet::new(),
             review_body: String::new(),
+            conversation_comment: String::new(),
             review_body_revision: None,
             review_event: None,
             submit_state: TaskState::Idle,
@@ -638,6 +640,12 @@ impl PRStore {
         self.fix_requests = local.fix_requests;
         self.pending_review = local.pending_review;
         self.review_body = local.review_body;
+        self.conversation_comment = local.conversation_comment;
+        for (id, input) in local.discuss_inputs {
+            if self.discuss_threads.contains_key(&id) {
+                self.controller(&id).input = input;
+            }
+        }
         self.review_body_revision = local.review_body_revision;
         self.review_event = local.review_event;
         self.composers = local.review_drafts.into_iter().map(|d| {
@@ -2086,6 +2094,19 @@ impl PRStore {
 
     // MARK: - Persistence
 
+    pub fn is_busy(&self) -> bool {
+        self.spawner.is_busy() || self.controllers.values().any(|c| c.is_running() || c.draft_state.is_running())
+    }
+
+    pub fn save_review_draft(&self) -> Result<(), String> {
+        if let (_, Some(e)) = self.services.store.write_status(&self.pr_ref) {
+            return Err(e);
+        }
+        self.persist();
+        self.services.store.flush_pr(&self.pr_ref);
+        self.services.store.write_status(&self.pr_ref).1.map_or(Ok(()), Err)
+    }
+
     pub fn persist(&self) {
         let mut ds: Vec<DiscussThread> = self.discuss_threads.values().cloned().collect();
         ds.sort_by_key(|d| d.created_at);
@@ -2109,6 +2130,9 @@ impl PRStore {
                 anchor_lines: c.anchor_lines.clone(), origin: c.origin.clone(),
             }).collect(),
             review_body: self.review_body.clone(),
+            conversation_comment: self.conversation_comment.clone(),
+            discuss_inputs: self.controllers.iter().filter(|(_, c)| !c.input.is_empty())
+                .map(|(id, c)| (id.clone(), c.input.clone())).collect(),
             review_body_revision: self.review_body_revision.clone(),
             review_event: self.review_event,
             pending_review: self.pending_review.clone(),

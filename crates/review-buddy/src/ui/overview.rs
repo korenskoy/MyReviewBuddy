@@ -32,20 +32,15 @@ struct Shared {
     posting: bool,
     closing: bool,
     comment_error: Option<String>,
-    /// Set when a comment was posted; the text box is cleared on the next frame.
-    clear_comment: bool,
+
 }
 
 #[derive(Default)]
 pub struct OverviewState {
     tab: Tab,
-    /// The PR the transient state below belongs to; reset when it changes.
-    pr_key: String,
     hide_checks: bool,
-    /// The merge method picked from the split button's menu (session-wide, like Swift's @AppStorage).
-    method: Option<MergeMethod>,
+    pub(super) method: Option<MergeMethod>,
     bypass: bool,
-    comment: String,
     shared: Arc<Mutex<Shared>>,
 }
 
@@ -61,14 +56,6 @@ enum Action {
 }
 
 pub fn overview(ui: &mut Ui, store: &mut PRStore, state: &mut OverviewState) {
-    let key = store.pr_ref.to_string();
-    if state.pr_key != key {
-        let method = state.method;
-        *state = OverviewState { pr_key: key, method, ..Default::default() };
-    }
-    if std::mem::take(&mut state.shared.lock().unwrap().clear_comment) {
-        state.comment.clear();
-    }
     let p = pal(ui);
     let mut actions = vec![];
     egui::ScrollArea::vertical().scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible).auto_shrink([false, false]).show(ui, |ui| {
@@ -132,10 +119,14 @@ fn apply(a: Action, store: &mut PRStore, state: &mut OverviewState) {
                 sh.comment_error = None;
             }
             let shared = state.shared.clone();
-            store.add_conversation_comment(&state.comment, move |_, err| {
+            let text = store.conversation_comment.clone();
+            let sent = text.clone();
+            store.add_conversation_comment(&text, move |s, err| {
                 let mut sh = shared.lock().unwrap();
                 sh.posting = false;
-                sh.clear_comment = err.is_none();
+                if err.is_none() && s.conversation_comment == sent {
+                    s.conversation_comment.clear();
+                }
                 sh.comment_error = err;
             });
         }
@@ -155,9 +146,11 @@ fn apply(a: Action, store: &mut PRStore, state: &mut OverviewState) {
                 });
             };
             // Like GitHub, a typed comment is posted before closing.
-            if closed && !state.comment.trim().is_empty() {
+            if closed && !store.conversation_comment.trim().is_empty() {
                 let shared = state.shared.clone();
-                store.add_conversation_comment(&state.comment, move |s, err| {
+                let text = store.conversation_comment.clone();
+                let sent = text.clone();
+                store.add_conversation_comment(&text, move |s, err| {
                     match err {
                         Some(e) => {
                             let mut sh = shared.lock().unwrap();
@@ -165,7 +158,9 @@ fn apply(a: Action, store: &mut PRStore, state: &mut OverviewState) {
                             sh.comment_error = Some(e);
                         }
                         None => {
-                            shared.lock().unwrap().clear_comment = true;
+                            if s.conversation_comment == sent {
+                                s.conversation_comment.clear();
+                            }
                             finish(s);
                         }
                     }
@@ -629,9 +624,9 @@ fn merge_box(ui: &mut Ui, store: &PRStore, state: &mut OverviewState, p: &Palett
         ui.set_width(ui.available_width());
         ui.spacing_mut().item_spacing.y = 0.0;
         review_row(ui, st, p);
-        if !st.checks.is_empty() {
+        if st.check_state != CheckState::None || st.checks_total != 0 || !st.checks.is_empty() {
             hline(ui, p.border);
-            checks_section(ui, &st.checks, &mut state.hide_checks, p);
+            checks_section(ui, st, &mut state.hide_checks, p);
         }
         hline(ui, p.border);
         merge_row(ui, st, d, p);
@@ -698,16 +693,16 @@ fn check_rank(c: &MergeCheck) -> u8 {
     }
 }
 
-fn checks_section(ui: &mut Ui, checks: &[MergeCheck], hide: &mut bool, p: &Palette) {
+fn checks_section(ui: &mut Ui, status: &PRMergeStatus, hide: &mut bool, p: &Palette) {
+    let checks = &status.checks;
     let failed = checks.iter().filter(|c| c.is_failure()).count();
     let pending = checks.iter().filter(|c| c.is_pending()).count();
     let ok = checks.len() - failed - pending;
-    let (ic, color, title) = if failed > 0 {
-        (Icon::CrossCircle, p.del_marker, "Some checks were not successful")
-    } else if pending > 0 {
-        (Icon::DotCircle, p.attention, "Some checks haven't completed yet")
-    } else {
-        (Icon::CheckCircle, p.success, "All checks have passed")
+    let (ic, color, title) = match status.check_state {
+        CheckState::Failure | CheckState::Error => (Icon::CrossCircle, p.del_marker, "Some checks were not successful"),
+        CheckState::Pending | CheckState::Expected => (Icon::DotCircle, p.attention, "Some checks haven’t completed yet"),
+        CheckState::Success => (Icon::CheckCircle, p.success, "GitHub reports checks passed"),
+        CheckState::None => (Icon::DotCircle, p.muted_text, "GitHub did not report an overall check status"),
     };
     let mut parts = vec![];
     if failed > 0 {
@@ -719,8 +714,16 @@ fn checks_section(ui: &mut Ui, checks: &[MergeCheck], hide: &mut bool, p: &Palet
     if ok > 0 {
         parts.push(format!("{ok} successful"));
     }
-    let detail = format!("{}{}", parts.join(", "), if checks.len() == 1 { " check" } else { " checks" });
-    let resp = status_row(ui, p, ic, color, title, Some(&detail));
+    let detail = if checks.len() < status.checks_total {
+        format!("Showing {} of {} checks · {}", checks.len(), status.checks_total, parts.join(", "))
+            .trim_end_matches(" · ").to_owned()
+    } else {
+        parts.join(", ")
+    };
+    let resp = status_row(ui, p, ic, color, title, (!detail.is_empty()).then_some(detail.as_str()));
+    if checks.is_empty() {
+        return;
+    }
     let chevron = if *hide { "⏷" } else { "⏶" };
     ui.painter().text(
         egui::pos2(resp.rect.right() - 16.0, resp.rect.center().y),
@@ -913,7 +916,7 @@ fn filled_button_busy(ui: &mut Ui, text: &str, color: Color32, enabled: bool, ra
 
 // MARK: - Comment box
 
-fn comment_composer(ui: &mut Ui, store: &PRStore, state: &mut OverviewState, p: &Palette, actions: &mut Vec<Action>) {
+fn comment_composer(ui: &mut Ui, store: &mut PRStore, state: &mut OverviewState, p: &Palette, actions: &mut Vec<Action>) {
     let Some(d) = &store.detail else { return };
     // GitHub lets the author and anyone with write access close or reopen.
     let can_close = d.state != "MERGED" && (d.viewer_can_push || d.author == d.viewer_login);
@@ -924,7 +927,7 @@ fn comment_composer(ui: &mut Ui, store: &PRStore, state: &mut OverviewState, p: 
     ui.vertical(|ui| {
         ui.spacing_mut().item_spacing.y = 8.0;
         ui.label(RichText::new("Add a comment").size(14.0).strong().color(p.text));
-        let edit = egui::TextEdit::multiline(&mut state.comment)
+        let edit = egui::TextEdit::multiline(&mut store.conversation_comment)
             .hint_text("Leave a comment (Markdown)")
             .font(FontId::proportional(14.0))
             .desired_width(f32::INFINITY)
@@ -938,7 +941,7 @@ fn comment_composer(ui: &mut Ui, store: &PRStore, state: &mut OverviewState, p: 
                     .inner_margin(Margin::same(6)),
             );
         let resp = ui.add(edit);
-        let has_text = !state.comment.trim().is_empty();
+        let has_text = !store.conversation_comment.trim().is_empty();
         let submit_key = resp.has_focus()
             && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter));
         if let Some(e) = error {
@@ -949,7 +952,7 @@ fn comment_composer(ui: &mut Ui, store: &PRStore, state: &mut OverviewState, p: 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 if super::common::gh_button_busy(ui, "Comment", &[], BtnKind::Primary, has_text && !closing, posting).on_hover_text("⌘↩").clicked()
-                    || (submit_key && has_text && !closing)
+                    || (submit_key && has_text && !closing && !posting)
                 {
                     actions.push(Action::Comment);
                 }
@@ -957,7 +960,7 @@ fn comment_composer(ui: &mut Ui, store: &PRStore, state: &mut OverviewState, p: 
                     let closed = d.state == "CLOSED";
                     let (title, kind) = if closed {
                         ("Reopen pull request", BtnKind::Default)
-                    } else if state.comment.is_empty() {
+                    } else if store.conversation_comment.is_empty() {
                         ("Close pull request", BtnKind::Danger)
                     } else {
                         ("Close with comment", BtnKind::Danger)

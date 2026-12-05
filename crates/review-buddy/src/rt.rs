@@ -2,6 +2,7 @@
 //! on a worker thread and hand the UI thread a closure that applies the result.
 
 use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::{Arc, atomic::{AtomicBool, AtomicUsize, Ordering}};
 
 use crate::app::AppState;
 
@@ -14,19 +15,56 @@ pub struct Spawner {
     ctx: Option<egui::Context>,
     /// Tests: run work on the calling thread so results are deterministic.
     inline: bool,
+    activity: Option<Arc<Activity>>,
+}
+
+#[derive(Default)]
+struct Activity {
+    pending: AtomicUsize,
+    closed: AtomicBool,
+}
+
+struct Pending(Arc<Activity>);
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        self.0.pending.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 impl Spawner {
     pub fn new(ctx: Option<egui::Context>) -> (Spawner, Receiver<Job>) {
         let (tx, rx) = channel();
-        (Spawner { tx, ctx, inline: false }, rx)
+        (Spawner { tx, ctx, inline: false, activity: None }, rx)
     }
 
     /// A spawner that runs work synchronously; jobs still queue until drained.
     #[allow(dead_code)]
     pub fn inline() -> (Spawner, Receiver<Job>) {
         let (tx, rx) = channel();
-        (Spawner { tx, ctx: None, inline: true }, rx)
+        (Spawner { tx, ctx: None, inline: true, activity: None }, rx)
+    }
+
+    pub fn tracked(mut self) -> Self {
+        self.activity = Some(Arc::new(Activity::default()));
+        self
+    }
+
+    pub fn is_busy(&self) -> bool {
+        self.activity.as_ref().is_some_and(|p| p.pending.load(Ordering::Acquire) > 0)
+    }
+
+    pub fn close(&self) {
+        if let Some(p) = &self.activity {
+            p.closed.store(true, Ordering::Release);
+        }
+    }
+
+    fn track(&self) -> Option<Pending> {
+        self.activity.as_ref().map(|p| {
+            p.pending.fetch_add(1, Ordering::AcqRel);
+            Pending(p.clone())
+        })
     }
 
     /// Runs `work` on a new thread; the job it returns is applied on the UI thread.
@@ -34,6 +72,14 @@ impl Spawner {
     where
         F: FnOnce() -> Job + Send + 'static,
     {
+        let pending = self.track();
+        let work = move || {
+            let apply = work();
+            job(move |app| {
+                let _pending = pending;
+                apply(app);
+            })
+        };
         if self.inline {
             let job = work();
             self.post(job);
@@ -48,7 +94,12 @@ impl Spawner {
 
     /// Queues a job for the UI thread (callable from any thread).
     pub fn post(&self, job: Job) {
-        let _ = self.tx.send(job);
+        let pending = self.track();
+        let _ = self.tx.send(Box::new(move |app| {
+            if !pending.as_ref().is_some_and(|p| p.0.closed.load(Ordering::Acquire)) {
+                job(app);
+            }
+        }));
         self.repaint();
     }
 

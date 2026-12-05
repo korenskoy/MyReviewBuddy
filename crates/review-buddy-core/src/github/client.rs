@@ -112,7 +112,7 @@ impl TokenProvider for StaticTokenProvider {
 
 type Lookup = Box<dyn Fn() -> Option<String> + Send + Sync>;
 
-/// Reads the token from `gh auth token`, falling back to a Keychain PAT (account `github-pat`).
+/// Uses a configured Keychain PAT, otherwise reads the token from `gh auth token`.
 pub struct GHTokenProvider {
     runner: Arc<dyn CommandRunning>,
     find_gh: Lookup,
@@ -123,6 +123,10 @@ pub struct GHTokenProvider {
 impl GHTokenProvider {
     pub fn new(runner: Arc<dyn CommandRunning>) -> Self {
         Self::with_sources(runner, Box::new(|| ToolLocator::find("gh")), Box::new(|| Keychain::read("github-pat")))
+    }
+
+    pub fn configured_pat(&self) -> Option<String> {
+        (self.read_pat)().filter(|p| !p.is_empty())
     }
 
     /// `find_gh` locates the `gh` binary; `read_pat` reads the stored PAT. For tests.
@@ -139,6 +143,9 @@ impl Default for GHTokenProvider {
 
 impl TokenProvider for GHTokenProvider {
     fn token(&self) -> Result<String, GitHubError> {
+        if let Some(pat) = self.configured_pat() {
+            return Ok(pat);
+        }
         if let Some(c) = self.cached.lock().unwrap().clone() {
             return Ok(c);
         }
@@ -152,10 +159,6 @@ impl TokenProvider for GHTokenProvider {
                     }
                 }
             }
-        }
-        if let Some(pat) = (self.read_pat)().filter(|p| !p.is_empty()) {
-            *self.cached.lock().unwrap() = Some(pat.clone());
-            return Ok(pat);
         }
         Err(GitHubError::NotAuthenticated)
     }
@@ -351,11 +354,11 @@ struct AsyncMerge {
 impl GitHubClient {
     /// The production client: `ureq`, `gh auth token` / Keychain, api.github.com.
     pub fn new() -> Self {
-        Self::with(
-            Arc::new(UreqTransport::new()),
-            Arc::new(GHTokenProvider::default()),
-            "https://api.github.com",
-        )
+        Self::with_tokens(Arc::new(GHTokenProvider::default()))
+    }
+
+    pub fn with_tokens(tokens: Arc<dyn TokenProvider>) -> Self {
+        Self::with(Arc::new(UreqTransport::new()), tokens, "https://api.github.com")
     }
 
     pub fn with(transport: Arc<dyn HttpTransport>, tokens: Arc<dyn TokenProvider>, api_base: &str) -> Self {
@@ -588,6 +591,27 @@ impl GitHubAPI for GitHubClient {
             threads.extend(conn.nodes.iter().map(q::ThreadDTO::to_thread));
             threads_page = conn.page_info;
         }
+        let mut conversation = pr.conversation();
+        if let Some((mut page, conversation)) =
+            pr.commits.as_ref().map(|c| c.page_info.clone()).zip(conversation.as_mut())
+        {
+            let mut cursors = std::collections::HashSet::new();
+            while page.has_next_page {
+                let after = page.end_cursor.take().ok_or(GitHubError::InvalidResponse)?;
+                if !cursors.insert(after.clone()) {
+                    return Err(GitHubError::InvalidResponse);
+                }
+                let mut v = vars.clone();
+                v.push(("after", s(&after)));
+                let next: q::PRCommitsData = self.graphql(q::COMMITS_PAGE, &v)?;
+                let next = next.repository.pull_request;
+                if next.head_ref_oid != pr.head_ref_oid || next.base_ref_oid != pr.base_ref_oid {
+                    return Err(GitHubError::GraphQL(vec!["The PR changed while loading commits. Refresh to try again.".into()]));
+                }
+                conversation.commits.extend(next.commits.nodes.iter().map(q::CommitNodeDTO::to_commit));
+                page = next.commits.page_info;
+            }
+        }
         let can_push = |permission: Option<&str>| matches!(permission, Some("ADMIN" | "MAINTAIN" | "WRITE"));
         Ok(PRDetail {
             pr_ref: pr_ref.clone(),
@@ -615,7 +639,7 @@ impl GitHubAPI for GitHubClient {
             changed_files: pr.changed_files,
             additions: pr.additions,
             deletions: pr.deletions,
-            conversation: pr.conversation(),
+            conversation,
             status: pr.status(repo),
         })
     }
@@ -974,7 +998,7 @@ mod tests {
 "allReviews":{"nodes":[
   {"id":"RV1","state":"APPROVED","body":"","submittedAt":"2026-01-04T00:00:00Z","url":null,"author":{"login":"dave","avatarUrl":null}},
   {"id":"RV2","state":"PENDING","body":"draft","submittedAt":null,"url":null,"author":{"login":"me","avatarUrl":null}}]},
-"commits":{"nodes":[
+"commits":{"pageInfo":{"hasNextPage":false},"nodes":[
   {"commit":{"oid":"abc123","messageHeadline":"Fix it","committedDate":"2026-01-01T00:00:00Z","author":{"name":"Eve","user":{"login":"eve","avatarUrl":null}},"statusCheckRollup":{"state":"FAILURE"}}},
   {"commit":{"oid":"def456","messageHeadline":"Bot commit","committedDate":"2026-01-02T00:00:00Z","author":{"name":"Some Bot","user":null},"statusCheckRollup":null}}]}
 "#;
@@ -992,25 +1016,78 @@ mod tests {
     }
 
     #[test]
+    fn pull_request_commit_pages_follow_cursor_and_reject_a_changed_head() {
+        let commit = |oid: &str| json!({"commit": {
+            "oid": oid, "messageHeadline": oid, "committedDate": "2026-01-01T00:00:00Z"
+        }});
+        for last_head in ["bbb", "changed"] {
+            let first = splice(pr_json(false, false, "WRITE", false), &format!(r#","commits":{}"#, json!({
+                "pageInfo": {"hasNextPage": true, "endCursor": "one"}, "nodes": [commit("a")]
+            })));
+            let (c, t) = make_client(move |_, q, vars| {
+                if q.contains("viewer { login }") {
+                    assert!(q.contains("commits(first: 100)"));
+                    return ok(&first);
+                }
+                assert!(q.contains("commits(first: 100, after: $after)"));
+                let first_followup = vars["after"] == "one";
+                let (oid, head) = if first_followup { ("b", "bbb") } else {
+                    assert_eq!(vars["after"], "two");
+                    ("c", last_head)
+                };
+                ok(&json!({"data": {"repository": {"pullRequest": {
+                    "headRefOid": head, "baseRefOid": "aaa", "commits": {
+                        "pageInfo": {"hasNextPage": first_followup, "endCursor": "two"},
+                        "nodes": [commit(oid)]
+                    }
+                }}}}).to_string())
+            });
+            let result = c.pull_request(&pr1());
+            if last_head == "bbb" {
+                let conv = result.unwrap().conversation.unwrap();
+                assert_eq!(conv.commits.iter().map(|c| c.oid.as_str()).collect::<Vec<_>>(), ["a", "b", "c"]);
+            } else {
+                assert!(matches!(result, Err(GitHubError::GraphQL(_))));
+            }
+            assert_eq!(t.sent().len(), 3);
+        }
+    }
+
+    #[test]
     fn pull_request_merge_status_and_checks() {
         let extra = r#"
 ,"mergeable":"MERGEABLE","mergeStateStatus":"BLOCKED","reviewDecision":"REVIEW_REQUIRED","viewerCanMergeAsAdmin":false,
-"headCommit":{"nodes":[{"commit":{"statusCheckRollup":{"contexts":{"nodes":[
+"statusCheckRollup":{"state":"FAILURE","contexts":{"totalCount":103,"nodes":[
   {"__typename":"CheckRun","name":"test","conclusion":"FAILURE","status":"COMPLETED","detailsUrl":"https://ci/1","checkSuite":{"app":{"name":"GitHub Actions"}}},
   {"__typename":"CheckRun","name":"build","conclusion":null,"status":"IN_PROGRESS","detailsUrl":null,"checkSuite":null},
-  {"__typename":"StatusContext","context":"ci/legacy","state":"EXPECTED","targetUrl":null}]}}}}]}
+  {"__typename":"StatusContext","context":"ci/legacy","state":"EXPECTED","targetUrl":null}]}}
 "#;
         let body = splice(pr_json(false, false, "WRITE", true), extra);
         let (c, _) = make_client(move |_, _, _| ok(&body));
         let st = c.pull_request(&pr1()).unwrap().status.unwrap();
         assert!(st.merge_state_status == "BLOCKED" && st.review_decision.as_deref() == Some("REVIEW_REQUIRED"));
         assert_eq!(st.checks.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["test", "build", "ci/legacy"]);
+        assert_eq!(st.check_state, CheckState::Failure);
+        assert_eq!(st.checks_total, 103);
         assert_eq!(st.viewer_can_merge_as_admin, Some(false)); // fixture viewer has WRITE, not ADMIN
         assert!(st.checks[0].is_failure() && st.checks[0].app.as_deref() == Some("GitHub Actions"));
         assert_eq!(st.checks[0].url.as_deref(), Some("https://ci/1"));
         assert!(st.checks[1].is_pending() && st.checks[2].is_pending()); // no conclusion yet; EXPECTED status
         assert_eq!(st.allowed_merge_methods, None); // fixture has no *MergeAllowed flags
         assert_eq!(st.default_merge_method, None);
+    }
+
+    #[test]
+    fn passing_visible_checks_do_not_override_a_truncated_failing_rollup() {
+        let body = splice(pr_json(false, false, "WRITE", false), r#",
+          "mergeable":"MERGEABLE","mergeStateStatus":"BLOCKED",
+          "statusCheckRollup":{"state":"FAILURE",
+            "contexts":{"totalCount":101,"nodes":[
+              {"__typename":"StatusContext","context":"ci/pass","state":"SUCCESS"}
+            ]}}"#);
+        let (c, _) = make_client(move |_, _, _| ok(&body));
+        let st = c.pull_request(&pr1()).unwrap().status.unwrap();
+        assert_eq!((st.check_state, st.checks.len(), st.checks_total), (CheckState::Failure, 1, 101));
     }
 
     #[test]
@@ -1413,12 +1490,12 @@ mod tests {
     }
 
     #[test]
-    fn gh_token_comes_first_and_is_cached() {
+    fn gh_token_is_cached_without_configured_pat() {
         let r = runner(0, "gho_abc\n");
         let p = GHTokenProvider::with_sources(
             r.clone(),
             Box::new(|| Some("/x/gh".into())),
-            Box::new(|| Some("pat".into())),
+            Box::new(|| None),
         );
         assert_eq!(p.token(), Ok("gho_abc".into()));
         assert_eq!(p.token(), Ok("gho_abc".into()));
@@ -1429,16 +1506,9 @@ mod tests {
     }
 
     #[test]
-    fn keychain_pat_is_the_fallback() {
-        // gh fails.
-        let p = GHTokenProvider::with_sources(runner(1, ""), Box::new(|| Some("/x/gh".into())), Box::new(|| Some("pat".into())));
-        assert_eq!(p.token(), Ok("pat".into()));
-        // gh prints nothing.
-        let p = GHTokenProvider::with_sources(runner(0, "  \n"), Box::new(|| Some("/x/gh".into())), Box::new(|| Some("pat".into())));
-        assert_eq!(p.token(), Ok("pat".into()));
-        // No gh at all.
-        let r = runner(0, "unused");
-        let p = GHTokenProvider::with_sources(r.clone(), Box::new(|| None), Box::new(|| Some("pat".into())));
+    fn configured_pat_takes_priority() {
+        let r = runner(0, "valid-gh-token");
+        let p = GHTokenProvider::with_sources(r.clone(), Box::new(|| Some("gh".into())), Box::new(|| Some("pat".into())));
         assert_eq!(p.token(), Ok("pat".into()));
         assert!(r.calls.lock().unwrap().is_empty());
         // Nothing anywhere.

@@ -90,16 +90,17 @@ The **Summary** row above the file tree opens the PR's overview, like GitHub's C
 1. Download `ReviewBuddy-<version>.zip` from the
    [latest release](https://github.com/dvlkv/review-buddy/releases/latest) and unzip it.
 2. Move **ReviewBuddy.app** to Applications.
-3. The app isn't notarized yet. The first time, right-click it and choose **Open**, or run:
-   ```sh
-   xattr -dr com.apple.quarantine /Applications/ReviewBuddy.app
-   ```
+3. Use a Developer ID–signed, notarized build for a clean-Mac pilot. Older release
+   archives may not meet that requirement. An ad hoc build is for local testing.
 
 ### Requirements
 
 - macOS on Apple silicon (Keychain, notifications and tool lookup are macOS-specific).
-- [GitHub CLI](https://cli.github.com), signed in with `gh auth login`. Alternatively, enter a
-  personal access token in Settings.
+- [GitHub CLI](https://cli.github.com), signed in with `gh auth login`, or a personal access
+  token saved in Settings. A saved token takes priority for the API and HTTPS Git.
+  Grant it access to the base repository and, for pushes, to the branch in the head
+  repository. That may be a fork. GitHub may also require organization approval or SSO.
+  Save an empty value to switch back to GitHub CLI.
 - For AI features, install and sign in to a local client for Claude Code (`claude`), Codex
   (`codex`), OpenCode (`opencode`) or Google Antigravity (`agy`).
 
@@ -129,6 +130,18 @@ open build/ReviewBuddy.app
 open build/ReviewBuddy.app --args --open https://github.com/owner/repo/pull/123
 cargo run --release -- --open owner/repo#123   # or straight from the workspace
 ```
+
+The bundle script verifies its signature and fails if signing or verification fails.
+It signs ad hoc by default. To prepare a distributable pilot build, set
+`REVIEW_BUDDY_SIGN_IDENTITY` to an installed **Developer ID Application** identity
+and `REVIEW_BUDDY_NOTARY_PROFILE` to a Keychain profile configured with
+`xcrun notarytool store-credentials`. Setting the profile explicitly uploads a
+temporary ZIP to Apple. The script waits for acceptance, staples and validates the
+ticket, then checks Gatekeeper. Zip the **stapled** app for distribution. Local
+builds without the profile do not submit anything to Apple.
+
+See the [volunteer pilot guide](docs/pilot.md) for the clean-Mac smoke test and
+comparison with each volunteer’s usual review workflow.
 
 Try it without a GitHub account or network, using a generated in-memory PR:
 

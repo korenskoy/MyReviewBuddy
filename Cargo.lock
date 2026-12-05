@@ -838,6 +838,7 @@ dependencies = [
  "egui-wgpu",
  "egui-winit",
  "egui_glow",
+ "glow",
  "glutin",
  "glutin-winit",
  "image",
@@ -2739,6 +2740,7 @@ dependencies = [
 name = "review_buddy_core"
 version = "0.4.0"
 dependencies = [
+ "base64",
  "chrono",
  "dirs",
  "serde",

@@ -7,6 +7,7 @@ use std::sync::atomic::Ordering;
 use review_buddy_core::diff::parser::UnifiedDiffParser;
 use review_buddy_core::persistence::AppSettings;
 use review_buddy_core::support::synthetic::{Shape, SyntheticDiff};
+use review_buddy_core::{CodeAnchor, DiffSide, PRRef};
 
 use super::support::*;
 use crate::file_tree::FileTreeBuilder;
@@ -136,6 +137,84 @@ fn app_model_caches_stores() {
     assert_eq!(h.app.current_pr().unwrap().banner.as_deref(), Some("marker")); // same store
     assert!(!h.app.open_url("not a url"));
     assert_eq!(h.app.current, Some(pr_ref()));
+}
+
+#[test]
+fn cache_evicts_the_least_recently_opened_and_restores_its_draft() {
+    let mut h = empty_app();
+    let pr = |n| PRRef::new("demo", "synthetic", n);
+    for n in 1..=6 {
+        h.app.open(pr(n));
+        h.drain();
+    }
+    let s = h.app.pr_mut(&pr(2)).unwrap();
+    s.review_body = "review draft".into();
+    s.conversation_comment = "conversation draft".into();
+    let anchor = CodeAnchor { path: s.files()[0].path().into(), side: DiffSide::Right, start_line: 1, end_line: 1 };
+    s.start_comment(Some(anchor.clone()), "line draft", None);
+    h.app.open(pr(1));
+    h.drain();
+    let evicted_spawner = h.app.prs[&pr(2)].spawner.clone();
+    h.app.open(pr(7));
+    h.drain();
+    assert_eq!(h.app.prs.len(), 6);
+    assert!(h.app.prs.contains_key(&pr(1)));
+    assert!(!h.app.prs.contains_key(&pr(2)));
+    h.app.open(pr(2));
+    evicted_spawner.post(Box::new(move |app| app.current_pr_mut().unwrap().review_body = "late result".into()));
+    h.drain();
+    let s = h.app.current_pr().unwrap();
+    assert_eq!(s.review_body, "review draft");
+    assert_eq!(s.conversation_comment, "conversation draft");
+    let c = s.composers.values().next().unwrap();
+    assert_eq!(c.anchor(), Some(&anchor));
+    assert_eq!(c.text, "line draft");
+    assert_eq!(h.app.prs.len(), 6);
+}
+
+#[test]
+fn cache_defers_eviction_until_busy_jobs_are_applied() {
+    let mut h = empty_app();
+    let pr = |n| PRRef::new("demo", "synthetic", n);
+    for n in 1..=8 {
+        h.app.open(pr(n));
+    }
+    assert_eq!(h.app.prs.len(), 8);
+    h.drain();
+    h.app.trim_pr_cache();
+    assert_eq!(h.app.prs.len(), 6);
+    assert!(!h.app.prs.contains_key(&pr(1)) && !h.app.prs.contains_key(&pr(2)));
+    assert!(h.app.prs.contains_key(&pr(3)) && h.app.current == Some(pr(8)));
+}
+
+#[test]
+fn cache_keeps_a_draft_if_the_disk_write_fails() {
+    let mut h = empty_app();
+    let pr = |n| PRRef::new("demo", "synthetic", n);
+    for n in 1..=6 {
+        h.app.open(pr(n));
+        h.drain();
+    }
+    let first = pr(1);
+    h.app.pr_mut(&first).unwrap().review_body = "keep me".into();
+    let path = h.services.store.root().join("prs");
+    let saved = path.with_extension("saved");
+    if path.exists() {
+        std::fs::rename(&path, &saved).unwrap();
+    }
+    std::fs::write(&path, "not a directory").unwrap();
+    h.app.open(pr(7));
+    h.drain();
+    assert_eq!(h.app.prs[&first].review_body, "keep me");
+    assert!(h.app.cache_error.is_some());
+    std::fs::remove_file(&path).unwrap();
+    if saved.exists() {
+        std::fs::rename(saved, path).unwrap();
+    }
+    h.services.store.flush_pr(&first);
+    h.app.trim_pr_cache();
+    assert_eq!(h.app.prs.len(), 6);
+    assert!(!h.app.prs.contains_key(&first));
 }
 
 #[test]

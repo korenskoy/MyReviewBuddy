@@ -8,7 +8,7 @@ use std::sync::{Arc, RwLock};
 use review_buddy_core::ai::{self, Action, Effort, Model, Profile, Provider, ProviderAdapter, ProviderError};
 use review_buddy_core::git::process::ToolLocator;
 use review_buddy_core::git::worktree::{CommitInfo, Worktree, WorktreeManager};
-use review_buddy_core::github::client::{GitHubAPI, GitHubClient};
+use review_buddy_core::github::client::{GHTokenProvider, GitHubAPI, GitHubClient};
 use review_buddy_core::persistence::{AppSettings, LocalStore};
 use review_buddy_core::PRDetail;
 
@@ -135,10 +135,12 @@ impl Services {
     pub fn live() -> Self {
         let store = Arc::new(LocalStore::default());
         let settings = store.load_settings();
+        let auth = Arc::new(GHTokenProvider::default());
         let worktrees = WorktreeManager::new(store.root().to_path_buf())
             .ok()
+            .map(|w| w.with_github_auth(auth.clone()))
             .map(|w| Arc::new(w) as Arc<dyn WorktreeProviding>);
-        let mut services = Services::new(Arc::new(GitHubClient::new()), store, settings, worktrees, ToolLocator::find("claude"));
+        let mut services = Services::new(Arc::new(GitHubClient::with_tokens(auth)), store, settings, worktrees, ToolLocator::find("claude"));
         if let Some(path) = ToolLocator::find("codex") {
             services.adapters.insert(Provider::Codex, Arc::new(ai::codex::Adapter::new(path)));
         }

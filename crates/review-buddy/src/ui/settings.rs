@@ -243,7 +243,7 @@ fn accounts_tab(ui: &mut Ui, s: &mut SettingsState) {
         });
         divider(ui);
         let mut save = false;
-        row(ui, "Personal access token (fallback)", |ui| {
+        row(ui, "Personal access token", |ui| {
             let r = ui.add(egui::TextEdit::singleline(&mut s.pat).password(true).desired_width(220.0).hint_text("ghp_…"));
             if r.changed() {
                 s.pat_saved = None;
@@ -254,7 +254,7 @@ fn accounts_tab(ui: &mut Ui, s: &mut SettingsState) {
         });
         caption(
             ui,
-            "Review Buddy uses `gh auth token`. Add a token only if the GitHub CLI isn't installed. It's stored in your Keychain.",
+            "A saved token takes priority for the GitHub API and HTTPS Git. Save an empty value to return to GitHub CLI sign-in.",
         );
         ui.horizontal(|ui| {
             if gh_button(ui, "Save token", BtnKind::Default, true).clicked() {
