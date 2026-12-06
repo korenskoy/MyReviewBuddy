@@ -443,6 +443,14 @@ fn overview_comment_close_and_reopen_use_the_same_store_without_publishing_revie
         .update_review_body("Keep this review draft".into());
     let demo = fixture.demo.clone();
     let base_before = fixture.s().detail.as_ref().unwrap().base_oid.clone();
+    let pr_ref = fixture.s().pr_ref.clone();
+    let storage = fixture.services.store.clone();
+    let read_saved_draft = || {
+        storage.flush_pr(&pr_ref);
+        review_buddy_core::persistence::LocalStore::new(storage.root().to_path_buf())
+            .load(&pr_ref)
+            .conversation_comment
+    };
     let (root, cx, jobs, _wake) = show(cx, &mut fixture);
     draw(cx);
     let bottom = |cx: &mut VisualTestContext| {
@@ -461,6 +469,7 @@ fn overview_comment_close_and_reopen_use_the_same_store_without_publishing_revie
             "first\nline"
         );
     });
+    assert_eq!(read_saved_draft(), "first\nline");
     demo.set_detail(|d| d.base_oid = "new-remote-base".into());
     bottom(cx);
     click(cx, "overview-set-closed");
@@ -496,6 +505,7 @@ fn overview_comment_close_and_reopen_use_the_same_store_without_publishing_revie
             .iter()
             .any(|comment| comment.body == "first\nline"));
     });
+    assert!(read_saved_draft().is_empty());
     bottom(cx);
     click(cx, "overview-set-closed");
     drain(&root, cx, jobs);

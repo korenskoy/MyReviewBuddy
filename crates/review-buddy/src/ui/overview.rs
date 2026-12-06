@@ -120,13 +120,9 @@ fn apply(a: Action, store: &mut PRStore, state: &mut OverviewState) {
             }
             let shared = state.shared.clone();
             let text = store.conversation_comment.clone();
-            let sent = text.clone();
-            store.add_conversation_comment(&text, move |s, err| {
+            store.add_conversation_comment(&text, move |_, err| {
                 let mut sh = shared.lock().unwrap();
                 sh.posting = false;
-                if err.is_none() && s.conversation_comment == sent {
-                    s.conversation_comment.clear();
-                }
                 sh.comment_error = err;
             });
         }
@@ -149,7 +145,6 @@ fn apply(a: Action, store: &mut PRStore, state: &mut OverviewState) {
             if closed && !store.conversation_comment.trim().is_empty() {
                 let shared = state.shared.clone();
                 let text = store.conversation_comment.clone();
-                let sent = text.clone();
                 store.add_conversation_comment(&text, move |s, err| {
                     match err {
                         Some(e) => {
@@ -157,12 +152,7 @@ fn apply(a: Action, store: &mut PRStore, state: &mut OverviewState) {
                             sh.closing = false;
                             sh.comment_error = Some(e);
                         }
-                        None => {
-                            if s.conversation_comment == sent {
-                                s.conversation_comment.clear();
-                            }
-                            finish(s);
-                        }
+                        None => finish(s),
                     }
                 });
             } else {
@@ -920,6 +910,7 @@ fn comment_composer(ui: &mut Ui, store: &mut PRStore, state: &mut OverviewState,
     let Some(d) = &store.detail else { return };
     // GitHub lets the author and anyone with write access close or reopen.
     let can_close = d.state != "MERGED" && (d.viewer_can_push || d.author == d.viewer_login);
+    let closed = d.state == "CLOSED";
     let (posting, closing, error) = {
         let sh = state.shared.lock().unwrap();
         (sh.posting, sh.closing, sh.comment_error.clone())
@@ -941,6 +932,9 @@ fn comment_composer(ui: &mut Ui, store: &mut PRStore, state: &mut OverviewState,
                     .inner_margin(Margin::same(6)),
             );
         let resp = ui.add(edit);
+        if resp.changed() {
+            store.persist();
+        }
         let has_text = !store.conversation_comment.trim().is_empty();
         let submit_key = resp.has_focus()
             && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter));
@@ -957,7 +951,6 @@ fn comment_composer(ui: &mut Ui, store: &mut PRStore, state: &mut OverviewState,
                     actions.push(Action::Comment);
                 }
                 if can_close {
-                    let closed = d.state == "CLOSED";
                     let (title, kind) = if closed {
                         ("Reopen pull request", BtnKind::Default)
                     } else if store.conversation_comment.is_empty() {

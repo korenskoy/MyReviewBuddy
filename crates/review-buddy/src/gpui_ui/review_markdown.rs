@@ -1,4 +1,10 @@
-use std::{cell::RefCell, collections::HashMap, ops::Range, rc::Rc, sync::Arc};
+use std::{
+    cell::{OnceCell, RefCell},
+    collections::HashMap,
+    ops::Range,
+    rc::Rc,
+    sync::Arc,
+};
 
 use gpui::{
     div, prelude::*, px, rgb, AnyElement, Div, ElementId, FontStyle, FontWeight, HighlightStyle,
@@ -91,6 +97,7 @@ pub(crate) struct Description {
     head_repo: Option<String>,
     github: Arc<dyn GitHubAPI>,
     body: String,
+    blocks: OnceCell<Vec<MarkdownBlock>>,
     media: MarkdownMedia,
     issue_base: Option<String>,
     disclosures: Disclosures,
@@ -107,6 +114,7 @@ impl Description {
         }) {
             if current.body != detail.body {
                 current.body.clone_from(&detail.body);
+                current.blocks.take();
                 current.disclosures.borrow_mut().clear();
             }
             return;
@@ -131,9 +139,14 @@ impl Description {
             media: MarkdownMedia::new(detail, github.clone()),
             github,
             body: detail.body.clone(),
+            blocks: OnceCell::new(),
             issue_base,
             disclosures: Default::default(),
         });
+    }
+
+    fn parsed_blocks(&self) -> &[MarkdownBlock] {
+        self.blocks.get_or_init(|| MarkdownParser::parse(&self.body))
     }
 
     pub(crate) fn render(
@@ -151,7 +164,7 @@ impl Description {
             document: Some(&mut document),
             description: Some(self),
         }
-        .render(&self.body, window, "");
+        .render_blocks(self.parsed_blocks(), window, "");
         document.finish(id, body)
     }
 }
@@ -166,16 +179,15 @@ struct Renderer<'a> {
 
 impl Renderer<'_> {
     fn render(&mut self, text: &str, window: &Window, separator: &str) -> Div {
+        self.render_blocks(&MarkdownParser::parse(text), window, separator)
+    }
+
+    fn render_blocks(&mut self, blocks: &[MarkdownBlock], window: &Window, separator: &str) -> Div {
         let style = TextStyle {
             color: self.palette.text.into(),
             ..window.text_style()
         };
-        self.blocks(
-            &MarkdownParser::parse(text),
-            &style,
-            separator,
-            &mut Vec::new(),
-        )
+        self.blocks(blocks, &style, separator, &mut Vec::new())
     }
 
     fn blocks(
@@ -1028,6 +1040,31 @@ fn language_names_use_the_shared_syntax_lexer() {
     let tokens =
         Lexer::new(fence_language("python")).tokenize("def run():", &mut LexState::default());
     assert_eq!(tokens[0].kind, TokenKind::Keyword);
+}
+
+#[test]
+fn description_reuses_parsed_blocks_until_the_body_changes() {
+    let demo = Arc::new(crate::demo::DemoGitHub::synthetic(
+        review_buddy_core::support::synthetic::Shape::SMALL,
+        0,
+    ));
+    let mut detail = demo
+        .pull_request(&PRRef::new("demo", "synthetic", 1))
+        .unwrap();
+    let github: Arc<dyn GitHubAPI> = demo;
+    let mut description = None;
+    Description::update(&mut description, &detail, &github);
+    let current = description.as_ref().unwrap();
+    assert!(current.blocks.get().is_none());
+    let parsed = current.parsed_blocks().as_ptr();
+    Description::update(&mut description, &detail, &github);
+    assert_eq!(description.as_ref().unwrap().parsed_blocks().as_ptr(), parsed);
+
+    detail.body = "Updated description".into();
+    Description::update(&mut description, &detail, &github);
+    let current = description.as_ref().unwrap();
+    assert!(current.blocks.get().is_none());
+    assert!(matches!(current.parsed_blocks(), [MarkdownBlock::Paragraph(text)] if text == "Updated description"));
 }
 
 #[cfg(all(test, feature = "gpui-test-support"))]

@@ -199,16 +199,10 @@ fn update_conversation(view: &mut ViewState, pr: &mut PRStore, closed: Option<bo
     if closed == Some(false) || (closed == Some(true) && text.trim().is_empty()) {
         pr.set_closed(closed.unwrap(), finish);
     } else {
-        let sent = text.clone();
         pr.add_conversation_comment(&text, move |pr, error| {
-            if error.is_none() {
-                if pr.conversation_comment == sent {
-                    pr.conversation_comment.clear();
-                }
-                if closed == Some(true) {
-                    pr.set_closed(true, finish);
-                    return;
-                }
+            if error.is_none() && closed == Some(true) {
+                pr.set_closed(true, finish);
+                return;
             }
             finish(pr, error);
         });
@@ -1155,7 +1149,7 @@ fn composer(
             {
                 match event {
                     TextEditorEvent::Changed => {
-                        pr.conversation_comment = editor.read(cx).value().to_owned()
+                        pr.update_conversation_comment(editor.read(cx).value().to_owned());
                     }
                     TextEditorEvent::Submit => update_conversation(&mut root.overview, pr, None),
                 }

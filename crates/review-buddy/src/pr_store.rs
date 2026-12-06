@@ -1784,6 +1784,13 @@ impl PRStore {
 
     // MARK: - Conversation, merge, close
 
+    pub fn update_conversation_comment(&mut self, body: String) {
+        if self.conversation_comment != body {
+            self.conversation_comment = body;
+            self.persist();
+        }
+    }
+
     /// Posts a PR comment (GitHub's Conversation tab). `done` gets an error message on failure.
     pub fn add_conversation_comment(&mut self, body: &str, done: impl FnOnce(&mut PRStore, Option<String>) + Send + 'static) {
         let text = body.trim().to_string();
@@ -1794,6 +1801,7 @@ impl PRStore {
             done(self, Some(GitHubError::StaleRevision.to_string()));
             return;
         };
+        let draft = body.to_owned();
         let env = self.env();
         self.spawner.spawn(move || {
             let r = env.verify_revision(&d.revision()).and_then(|_| env.github.add_comment(&d.node_id, &text));
@@ -1801,6 +1809,9 @@ impl PRStore {
                 Ok(c) => {
                     if let Some(det) = &mut s.detail {
                         det.conversation.get_or_insert_with(Default::default).comments.push(c);
+                    }
+                    if s.conversation_comment == draft {
+                        s.update_conversation_comment(String::new());
                     }
                     done(s, None);
                 }
