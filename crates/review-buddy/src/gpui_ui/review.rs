@@ -1,7 +1,7 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use gpui::{
-    div, prelude::*, AnyElement, ClipboardItem, Context, Div, Entity, FontWeight, PromptLevel,
+    div, prelude::*, px, AnyElement, ClipboardItem, Context, Div, Entity, FontWeight, PromptLevel,
     SharedString, Stateful, Subscription, Window,
 };
 use review_buddy_core::{
@@ -34,6 +34,7 @@ pub(crate) struct ViewState {
     pr: Option<PRRef>,
     body: Option<EditorSlot>,
     composers: HashMap<String, EditorSlot>,
+    expanded_resolved: HashSet<String>,
 }
 
 struct EditorSlot {
@@ -47,7 +48,32 @@ impl ViewState {
             self.pr = Some(store.pr_ref.clone());
             self.body = None;
             self.composers.clear();
+            self.expanded_resolved.clear();
         }
+    }
+
+    fn resolved_expanded(&mut self, store: &PRStore, thread: &ReviewThread) -> bool {
+        if !thread.is_resolved {
+            self.expanded_resolved.remove(&thread.id);
+            return false;
+        }
+        if self.expanded_resolved.contains(&thread.id) {
+            return true;
+        }
+        // Navigation sets the focused thread. A keyboard reply can start while the row is folded.
+        if store.focused_thread_id.as_deref() == Some(&thread.id)
+            || store.composers.values().any(|draft| {
+                draft.wants_focus
+                    && matches!(&draft.kind,
+                        ComposerKind::Reply { thread_id } | ComposerKind::Edit { thread_id, .. }
+                            if thread_id == &thread.id)
+                    && !store.draft_is_stale(draft)
+            })
+        {
+            self.expanded_resolved.insert(thread.id.clone());
+            return true;
+        }
+        false
     }
 }
 
@@ -159,14 +185,25 @@ fn thread_card(
     window: &mut Window,
     cx: &mut Context<ReviewBuddyWindow>,
 ) -> AnyElement {
+    let expanded = view.resolved_expanded(store, thread);
+    if thread.is_resolved && !expanded {
+        return div()
+            .px_2()
+            .child(resolved_header(store, thread, false, p, cx))
+            .into_any_element();
+    }
+
     let code = CodeTypography::from_settings(&store.services.settings(), window);
-    let status = match (thread.is_outdated, thread.is_resolved) {
-        (true, true) => "Outdated · Resolved",
-        (true, false) => "Outdated",
-        (false, true) => "Resolved",
-        _ => "Open conversation",
+    let mut panel = if expanded {
+        card(p).child(resolved_header(store, thread, true, p, cx))
+    } else {
+        let status = if thread.is_outdated {
+            "Outdated"
+        } else {
+            "Open conversation"
+        };
+        card(p).child(div().text_color(p.muted).child(status))
     };
-    let mut panel = card(p).child(div().text_color(p.muted).child(status));
     let original = std::cell::OnceCell::new();
     for comment in &thread.comments {
         let mut tools = bar()
@@ -281,7 +318,11 @@ fn thread_card(
                         cx,
                         move |store| {
                             if let Some(thread) = store.threads.get(&id) {
-                                store.set_resolved(&id, !thread.is_resolved);
+                                let resolve = !thread.is_resolved;
+                                if resolve && store.focused_thread_id.as_deref() == Some(&id) {
+                                    store.focused_thread_id = None;
+                                }
+                                store.set_resolved(&id, resolve);
                             }
                         },
                     ))
@@ -289,6 +330,77 @@ fn thread_card(
         );
     }
     panel.into_any_element()
+}
+
+fn resolved_header(
+    store: &PRStore,
+    thread: &ReviewThread,
+    expanded: bool,
+    p: Palette,
+    cx: &Context<ReviewBuddyWindow>,
+) -> impl IntoElement {
+    let pr = store.pr_ref.clone();
+    let id = thread.id.clone();
+    let label = if expanded { "Hide" } else { "Show" };
+    let excerpt = if expanded { None } else { thread_excerpt(thread) };
+    div()
+        .id(SharedString::from(format!("resolved-{}", thread.id)))
+        .debug_selector(|| format!("resolved-row-{}", thread.id))
+        .h(px(30.))
+        .flex()
+        .items_center()
+        .gap_2()
+        .px_2()
+        .text_size(px(12.))
+        .when(!expanded, |row| {
+            row.bg(p.panel).border_1().border_color(p.border).rounded_md()
+        })
+        .child(div().flex_shrink_0().font_weight(FontWeight::SEMIBOLD).child("✓ Resolved"))
+        .children(thread.is_outdated.then(|| {
+            div().flex_shrink_0().text_color(p.muted).child("Outdated")
+        }))
+        .child(div().flex_1().min_w_0().truncate().text_color(p.muted).children(excerpt))
+        .child(
+            div()
+                .id("disclose-resolved")
+                .debug_selector(|| format!("resolved-{label}-{}", thread.id))
+                .tab_index(0)
+                .cursor_pointer()
+                .flex_shrink_0()
+                .h_full()
+                .flex()
+                .items_center()
+                .px_1()
+                .text_color(p.accent)
+                .hover(|style| style.underline())
+                .focus(|style| style.underline())
+                .child(label)
+                .on_click(cx.listener(move |root, _, _, cx| {
+                    let Some(store) = active_store(&mut root.state, &pr) else { return };
+                    if !store.threads.get(&id).is_some_and(|thread| thread.is_resolved) {
+                        return;
+                    }
+                    if expanded {
+                        root.review.expanded_resolved.remove(&id);
+                        if store.focused_thread_id.as_deref() == Some(&id) {
+                            store.focused_thread_id = None;
+                        }
+                    } else {
+                        root.review.expanded_resolved.insert(id.clone());
+                    }
+                    cx.notify();
+                })),
+        )
+}
+
+fn thread_excerpt(thread: &ReviewThread) -> Option<String> {
+    let first = thread.comments.first()?;
+    let text = first.body.lines().map(str::trim).find(|line| !line.is_empty())?;
+    let limit = text.char_indices().nth(140).map(|(byte, _)| byte);
+    Some(match limit {
+        Some(byte) => format!("@{}: {}…", first.author, &text[..byte]),
+        None => format!("@{}: {text}", first.author),
+    })
 }
 
 fn composer(

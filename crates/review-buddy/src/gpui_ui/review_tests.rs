@@ -47,6 +47,86 @@ fn click(cx: &mut VisualTestContext, button: &'static str) {
 }
 
 #[gpui::test]
+fn resolved_thread_folds_in_place_and_reopens_from_overview(cx: &mut TestAppContext) {
+    let mut fixture = Harness::new();
+    fixture.load();
+    fixture.app.ui.show_sidebar = false;
+    assert!(fixture.s().threads["T0"].is_resolved);
+    fixture.s().scroll_to_file(0);
+    let version = fixture.s().layout_version;
+    let demo = fixture.demo.clone();
+    let spare = AppState::new(fixture.services.clone(), fixture.app.spawner.clone());
+    let state = std::mem::replace(&mut fixture.app, spare);
+    let (_wake, idle) = async_channel::bounded(1);
+    let (_, unused_jobs) = crate::rt::Spawner::inline();
+    let (root, cx) = cx.add_window_view(move |window, cx| {
+        ReviewBuddyWindow::new(state, unused_jobs, idle, false, window, cx)
+    });
+    draw(cx);
+    assert_eq!(
+        cx.debug_bounds("resolved-row-T0").unwrap().size.height,
+        gpui::px(30.)
+    );
+    assert!(cx.debug_bounds("reply").is_none());
+    click(cx, "resolved-Show-T0");
+    draw(cx);
+    assert!(cx.debug_bounds("reply").is_some());
+    root.read_with(cx, |root, _| {
+        assert_eq!(root.state.current_pr().unwrap().layout_version, version);
+    });
+
+    click(cx, "reply");
+    root.update(cx, |root, cx| {
+        let store = root.state.current_pr_mut().unwrap();
+        let id = store.composer_for_reply("T0").unwrap().id.clone();
+        store.update_composer(&id, "Keep this draft".into());
+        cx.notify();
+    });
+    click(cx, "resolved-Hide-T0");
+    draw(cx);
+    root.read_with(cx, |root, _| {
+        assert!(!root.review.expanded_resolved.contains("T0"));
+        let store = root.state.current_pr().unwrap();
+        assert_eq!(store.composer_for_reply("T0").unwrap().text, "Keep this draft");
+    });
+
+    for outdated in [false, true] {
+        root.update(cx, |root, cx| {
+            let store = root.state.current_pr_mut().unwrap();
+            if outdated {
+                let thread = store.threads.get_mut("T0").unwrap();
+                thread.is_outdated = true;
+                thread.original_line = thread.line.take();
+                store.rebuild_layout(true);
+            }
+            store.show_overview = true;
+            cx.notify();
+        });
+        click(cx, "overview-thread-T0");
+        draw(cx);
+        root.read_with(cx, |root, _| {
+            let store = root.state.current_pr().unwrap();
+            assert!(!store.show_overview);
+            assert!(root.review.expanded_resolved.contains("T0"));
+            assert_eq!(store.focused_thread_id.as_deref(), Some("T0"));
+        });
+        click(cx, "resolved-Hide-T0");
+        root.read_with(cx, |root, _| {
+            assert!(!root.review.expanded_resolved.contains("T0"));
+            assert!(root.state.current_pr().unwrap().focused_thread_id.is_none());
+        });
+    }
+
+    click(cx, "resolved-Show-T0");
+    click(cx, "cancel-composer");
+    click(cx, "resolve");
+    root.read_with(cx, |root, _| {
+        assert!(!root.state.current_pr().unwrap().threads["T0"].is_resolved);
+    });
+    assert!(demo.calls().iter().any(|call| call == "setResolved:false"));
+}
+
+#[gpui::test]
 fn review_widgets_save_rejected_drafts_and_control_github_mutations(cx: &mut TestAppContext) {
     cx.update(TextEditor::bind_keys);
     let prompts = cx.clone();
