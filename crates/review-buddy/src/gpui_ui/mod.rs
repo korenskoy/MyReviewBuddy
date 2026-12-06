@@ -5,6 +5,7 @@ mod diff_geometry;
 pub(crate) mod discuss;
 pub(crate) mod files_changed;
 mod files_tree;
+mod i18n;
 pub(crate) mod overview;
 pub(crate) mod push;
 pub(crate) mod review;

@@ -10,6 +10,7 @@ pub mod github;
 pub mod codeowners;
 pub mod git;
 pub mod review;
+pub mod language;
 pub mod support;
 pub mod persistence;
 

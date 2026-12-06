@@ -4,6 +4,7 @@
 
 use crate::ai::{Action, Profile};
 use crate::diff::layout::DiffViewMode;
+use crate::language::{AiResponseLanguage, InterfaceLanguage, Language};
 use crate::models::{AISummary, CodeAnchor, DiscussThread, FixRequest, FixStatus, PRRef, PreReviewResult, ReviewEvent, ReviewRevision};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -23,6 +24,8 @@ pub const CODE_LINE_HEIGHT_RANGE: std::ops::RangeInclusive<f64> = 1.2..=2.5;
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
+    pub interface_language: InterfaceLanguage,
+    pub ai_response_language: AiResponseLanguage,
     pub pinned_repos: Vec<String>,
     /// `owner/repo` → path of the user's local clone.
     pub repo_clones: HashMap<String, String>,
@@ -48,6 +51,8 @@ pub struct AppSettings {
 impl Default for AppSettings {
     fn default() -> Self {
         AppSettings {
+            interface_language: InterfaceLanguage::default(),
+            ai_response_language: AiResponseLanguage::default(),
             pinned_repos: Vec::new(),
             repo_clones: HashMap::new(),
             view_mode: DiffViewMode::Unified,
@@ -68,6 +73,10 @@ impl Default for AppSettings {
 }
 
 impl AppSettings {
+    pub fn resolved_ai_language(&self) -> Option<Language> {
+        self.ai_response_language.resolve(self.interface_language)
+    }
+
     pub fn code_size(&self) -> f64 {
         bounded_number(self.font_size, CODE_SIZE_RANGE, 12.0)
     }
@@ -100,6 +109,8 @@ impl AppSettings {
         }
         let d = AppSettings::default();
         Some(AppSettings {
+            interface_language: field(obj, "interfaceLanguage", d.interface_language),
+            ai_response_language: field(obj, "aiResponseLanguage", d.ai_response_language),
             pinned_repos: field(obj, "pinnedRepos", d.pinned_repos),
             repo_clones: field(obj, "repoClones", d.repo_clones),
             view_mode: field(obj, "viewMode", d.view_mode),
@@ -496,6 +507,8 @@ mod tests {
         let store = LocalStore::new(&root.0);
         assert_eq!(store.load_settings(), AppSettings::default());
         let s = AppSettings {
+            interface_language: InterfaceLanguage::Russian,
+            ai_response_language: AiResponseLanguage::English,
             pinned_repos: vec!["o/r".into()],
             repo_clones: HashMap::from([("o/r".into(), "/code/r".into())]),
             view_mode: DiffViewMode::Split,
@@ -514,10 +527,11 @@ mod tests {
         // camelCase keys, sorted.
         let text = std::fs::read_to_string(root.0.join("settings.json")).unwrap();
         assert!(
-            text.starts_with(r#"{"autoPreReviewMaxLines":0,"autoSummarize":false,"claudeModel":"opus","#),
+            text.starts_with(r#"{"aiResponseLanguage":"english","autoPreReviewMaxLines":0,"autoSummarize":false,"claudeModel":"opus","#),
             "{text}"
         );
         assert!(text.contains(r#""viewMode":"split""#));
+        assert!(text.contains(r#""interfaceLanguage":"russian""#));
     }
 
     #[test]
@@ -551,12 +565,14 @@ mod tests {
         let root = TempRoot::new();
         let store = LocalStore::new(&root.0);
         let path = root.0.join("settings.json");
-        std::fs::write(&path, r#"{"pinnedRepos":["a/b"],"viewMode":"bogus","fontSize":"big","futureKey":1}"#).unwrap();
+        std::fs::write(&path, r#"{"pinnedRepos":["a/b"],"viewMode":"bogus","fontSize":"big","interfaceLanguage":"unknown","aiResponseLanguage":[],"futureKey":1}"#).unwrap();
         let s = store.load_settings();
         assert_eq!(s.pinned_repos, vec!["a/b".to_string()]);
         assert_eq!(s.view_mode, DiffViewMode::Unified);
         assert_eq!(s.font_size, 12.0);
         assert_eq!(s.large_file_threshold, 2000);
+        assert_eq!(s.interface_language, InterfaceLanguage::System);
+        assert_eq!(s.ai_response_language, AiResponseLanguage::Automatic);
         assert!(s.notify_on_review_requests);
         // Through serde too.
         let s2: AppSettings = serde_json::from_str(r#"{"hideWhitespace":true,"fontSize":14}"#).unwrap();
