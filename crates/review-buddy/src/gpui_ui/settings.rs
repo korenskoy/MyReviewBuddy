@@ -912,19 +912,33 @@ fn accounts_tab(view: &mut SettingsView, p: Palette, cx: &mut Cx<'_>) -> Div {
         None => None,
     };
     let mut rows = vec![
-        row(
-            "GitHub CLI",
-            note(
-                status.unwrap_or_else(|| t("Checking…", "Проверка…").into()),
-                p,
+        div()
+            .flex()
+            .items_start()
+            .gap_3()
+            .py_1()
+            .child(
+                div()
+                    .flex_none()
+                    .whitespace_nowrap()
+                    .child("GitHub CLI"),
             )
-            .pt_1(),
-        )
-        .into_any_element(),
+            .child(
+                note(
+                    status.unwrap_or_else(|| t("Checking…", "Проверка…").into()),
+                    p,
+                )
+                .w_auto()
+                .flex_1()
+                .pt(px(1.))
+                .debug_selector(|| "github-cli-status".into()),
+            )
+            .into_any_element(),
         row(
             t("Personal access token", "Персональный токен доступа"),
             div().w(px(250.)).max_w_full().child(field),
         )
+        .debug_selector(|| "github-token-row".into())
         .into_any_element(),
         note(
             if synthetic {
@@ -1737,7 +1751,7 @@ mod tests {
     }
 
     #[cfg(feature = "gpui-test-support")]
-    mod language {
+    mod layout {
         use super::*;
         use crate::{
             rt::Spawner,
@@ -1784,6 +1798,60 @@ mod tests {
             cx.run_until_parked();
         }
 
+        fn attach<'a>(
+            cx: &'a mut TestAppContext,
+            fixture: &Harness,
+        ) -> (Entity<Scene>, &'a mut VisualTestContext) {
+            cx.add_window_view(|w, cx| {
+                let (_wake, idle) = async_channel::bounded(1);
+                let (spawner, jobs) = Spawner::inline();
+                let app = AppState::new(fixture.services.clone(), spawner);
+                let root = cx.new(|cx| Root::new(app, jobs, idle, false, w, cx));
+                let observe = cx.observe(&root, |_, _, cx| cx.notify());
+                Scene {
+                    root,
+                    _observe: observe,
+                }
+            })
+        }
+
+        #[gpui::test]
+        fn accounts_status_does_not_squeeze_the_cli_label(cx: &mut TestAppContext) {
+            let fixture = Harness::new();
+            let (scene, cx) = attach(cx, &fixture);
+            let root = scene.read_with(cx, |s, _| s.root.clone());
+            root.update(cx, |root, _| {
+                root.settings = SettingsView::synthetic();
+                root.settings.select_tab(Tab::Accounts);
+            });
+            draw(cx);
+            cx.run_until_parked();
+            root.update(cx, |root, cx| {
+                root.settings.accounts.status = Some(AccountStatus {
+                    cli: CliStatus::LoggedIn(
+                        "Logged in to github.com account long-account-name-for-layout-testing (keyring)"
+                            .into(),
+                    ),
+                    token_stored: false,
+                });
+                cx.notify();
+            });
+
+            for width in [800., 400.] {
+                cx.simulate_resize(size(px(width), px(680.)));
+                draw(cx);
+                let card = cx.debug_bounds("settings-card-GitHub").unwrap();
+                let status = cx.debug_bounds("github-cli-status").unwrap();
+                let token = cx.debug_bounds("github-token-row").unwrap();
+                assert!(status.left() - card.left() >= px(80.), "{card:?} {status:?}");
+                assert!(status.right() + px(12.) <= card.right(), "{card:?} {status:?}");
+                assert!(status.bottom() < token.top(), "{status:?} {token:?}");
+                if width == 400. {
+                    assert!(status.size.height >= px(34.), "Expected wrapping: {status:?}");
+                }
+            }
+        }
+
         #[gpui::test]
         fn language_controls_save_independently_and_refresh_captions(cx: &mut TestAppContext) {
             let root_dir = tempfile::tempdir().unwrap();
@@ -1799,17 +1867,7 @@ mod tests {
                 |services| services.adapters.clear(),
             );
             let services = fixture.services.clone();
-            let (scene, cx) = cx.add_window_view(|w, cx| {
-                let (_wake, idle) = async_channel::bounded(1);
-                let (spawner, jobs) = Spawner::inline();
-                let app = AppState::new(fixture.services.clone(), spawner);
-                let root = cx.new(|cx| Root::new(app, jobs, idle, false, w, cx));
-                let observe = cx.observe(&root, |_, _, cx| cx.notify());
-                Scene {
-                    root,
-                    _observe: observe,
-                }
-            });
+            let (scene, cx) = attach(cx, &fixture);
             cx.simulate_resize(size(px(800.), px(680.)));
             let root = scene.read_with(cx, |s, _| s.root.clone());
 
