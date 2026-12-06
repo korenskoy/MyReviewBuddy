@@ -98,6 +98,26 @@ fn draw(cx: &mut VisualTestContext) {
     cx.update(|window, app| window.draw(app).clear());
 }
 
+#[gpui::test]
+fn russian_palette_matches_both_languages_and_stable_ids(cx: &mut TestAppContext) {
+    use super::super::i18n::set_language;
+    use review_buddy_core::language::Language;
+
+    let (_fixture, view, cx) = setup(cx);
+    let root = view.read_with(cx, |view, _| view.root.clone());
+    set_language(Language::Russian);
+    root.read_with(cx, |root, _| {
+        for query in ["следующий файл", "next file", "nextFile"] {
+            assert_eq!(
+                matching_actions(root, query, supports),
+                [ReviewAction::NextFile]
+            );
+        }
+        assert_eq!(super::title(ReviewAction::NextFile), "Следующий файл");
+    });
+    set_language(Language::English);
+}
+
 fn selected(root: &Entity<Root>, cx: &VisualTestContext) -> Option<ReviewAction> {
     root.read_with(cx, |root, _| {
         root.commands.open.as_ref().and_then(|open| open.selected)

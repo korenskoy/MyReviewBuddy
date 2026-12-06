@@ -25,6 +25,7 @@ use crate::{
     services::Services,
 };
 
+use i18n::{set_language, t};
 use shell::{
     CloseWindow, Dismiss, NextFocus, OpenPullRequest, PreviousFocus, Quit, RefreshPullRequest,
     ReviewBuddyWindow, ShowSettings, SubmitReview, ToggleDiscuss, ToggleInbox,
@@ -146,24 +147,8 @@ pub(super) fn run(args: Vec<String>) -> ExitCode {
         ]);
         text_editor::TextEditor::bind_keys(cx);
         commands::bind_keys(cx);
-        cx.set_menus(vec![
-            Menu {
-                name: "Review Buddy".into(),
-                items: vec![
-                    MenuItem::action("Settings…", ShowSettings),
-                    MenuItem::separator(),
-                    MenuItem::action("Quit Review Buddy", Quit),
-                ],
-            },
-            Menu {
-                name: "File".into(),
-                items: vec![
-                    MenuItem::action("Open Pull Request…", OpenPullRequest),
-                    MenuItem::action("Close Window", CloseWindow),
-                ],
-            },
-            controls::edit_menu(),
-        ]);
+        set_language(state.services.settings().interface_language.resolve());
+        set_menus(cx);
         cx.on_window_closed(|cx| {
             if cx.windows().is_empty() {
                 cx.quit();
@@ -213,4 +198,25 @@ pub(super) fn run(args: Vec<String>) -> ExitCode {
     });
     let exit = *status.borrow();
     exit
+}
+
+fn set_menus(cx: &App) {
+    cx.set_menus(vec![
+        Menu {
+            name: "Review Buddy".into(),
+            items: vec![
+                MenuItem::action(t("Settings…", "Настройки…"), ShowSettings),
+                MenuItem::separator(),
+                MenuItem::action(t("Quit Review Buddy", "Завершить Review Buddy"), Quit),
+            ],
+        },
+        Menu {
+            name: t("File", "Файл").into(),
+            items: vec![
+                MenuItem::action(t("Open Pull Request…", "Открыть PR…"), OpenPullRequest),
+                MenuItem::action(t("Close Window", "Закрыть окно"), CloseWindow),
+            ],
+        },
+        controls::edit_menu(),
+    ]);
 }

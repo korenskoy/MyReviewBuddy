@@ -1,5 +1,7 @@
 use std::{cell::RefCell, process::ExitCode, rc::Rc};
 
+use review_buddy_core::language::{InterfaceLanguage, Language};
+
 use super::*;
 
 /// Draws native scenes even on a locked display, which has no display-link callbacks.
@@ -69,7 +71,7 @@ pub(crate) fn verify_window(
             Ok::<_, String>(())
         }.await;
         match result {
-            Ok(()) => println!("PASS: native GPUI draw, keyboard, inbox, settings, PR opening, retry, and close ({expected_files} files)"),
+            Ok(()) => println!("PASS: native GPUI draw, keyboard, inbox, settings, language and menus, PR opening, retry, and close ({expected_files} files)"),
             Err(error) => {
                 eprintln!("GPUI verification failed: {error}");
                 *exit.borrow_mut() = ExitCode::FAILURE;
@@ -109,6 +111,48 @@ fn press(key: &str, window: &mut Window, cx: &mut App) {
 
 fn exercise_window(handle: WindowHandle<ReviewBuddyWindow>, cx: &AsyncApp) -> Result<(), String> {
     scene(handle, cx, |view, window, cx| {
+        let prior_language = view.read(cx).state.services.settings().interface_language;
+        assert_menu(prior_language.resolve(), cx);
+        press("cmd-l", window, cx);
+        press("a", window, cx);
+        press("enter", window, cx);
+    })?;
+    scene(handle, cx, |view, window, cx| {
+        let prior_language = view.read(cx).state.services.settings().interface_language;
+        let input = view.read(cx).open_input.clone();
+        assert!(view.read(cx).open_invalid);
+        for (language, menu_language, hint) in [
+            (
+                InterfaceLanguage::Russian,
+                Language::Russian,
+                "Введите ссылку на PR в GitHub или owner/repo#number.",
+            ),
+            (
+                InterfaceLanguage::English,
+                Language::English,
+                "Enter a GitHub pull request URL or owner/repo#number.",
+            ),
+        ] {
+            view.update(cx, |root, cx| {
+                root.state
+                    .update_settings(|s| s.interface_language = language);
+                cx.notify();
+            });
+            draw(window, cx);
+            assert_menu(menu_language, cx);
+            assert_eq!(pr_hint(), hint);
+            assert!(view.read(cx).open_invalid);
+            assert!(input.focus_handle(cx).is_focused(window));
+            assert_eq!(input.read(cx).value(), "a");
+        }
+        view.update(cx, |root, cx| {
+            root.state
+                .update_settings(|s| s.interface_language = prior_language);
+            cx.notify();
+        });
+        draw(window, cx);
+        press("escape", window, cx);
+        input.update(cx, |input, cx| input.set_value("", cx));
         let masked = cx.new(|cx| TextInput::new("x🦊", "", cx).masked());
         masked.update(cx, |input, cx| {
             let mut actual = None;
@@ -134,7 +178,7 @@ fn exercise_window(handle: WindowHandle<ReviewBuddyWindow>, cx: &AsyncApp) -> Re
     })?;
     // TextInput emits events that GPUI delivers after the enclosing update.
     scene(handle, cx, |view, window, cx| {
-        assert!(view.read(cx).open_error.is_some());
+        assert!(view.read(cx).open_invalid);
         let input = view.read(cx).open_input.clone();
         press("a", window, cx);
         assert_eq!(input.read(cx).value(), "a");
@@ -183,4 +227,18 @@ fn exercise_window(handle: WindowHandle<ReviewBuddyWindow>, cx: &AsyncApp) -> Re
             LoadState::Failed(_)
         ));
     })
+}
+
+fn assert_menu(language: Language, cx: &App) {
+    let menus = cx.get_menus().expect("native menus");
+    let (file, open) = match language {
+        Language::English => ("File", "Open Pull Request…"),
+        Language::Russian => ("Файл", "Открыть PR…"),
+    };
+    assert_eq!(menus[1].name.as_str(), file);
+    assert!(matches!(
+        &menus[1].items[0],
+        OwnedMenuItem::Action { name, action, .. }
+            if name == open && action.as_any().is::<OpenPullRequest>()
+    ));
 }

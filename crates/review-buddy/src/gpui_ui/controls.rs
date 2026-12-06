@@ -3,6 +3,8 @@ use std::{ops::Range, sync::OnceLock};
 use gpui::{prelude::*, *};
 use unicode_segmentation::UnicodeSegmentation;
 
+use super::i18n::t;
+
 #[derive(Clone, Copy)]
 pub(crate) struct Palette {
     pub bg: Rgba,
@@ -143,13 +145,17 @@ pub(crate) fn bind_keys(cx: &mut App) {
 
 pub(crate) fn edit_menu() -> Menu {
     Menu {
-        name: "Edit".into(),
+        name: t("Edit", "Правка").into(),
         items: vec![
-            MenuItem::os_action("Cut", Cut, OsAction::Cut),
-            MenuItem::os_action("Copy", Copy, OsAction::Copy),
-            MenuItem::os_action("Paste", Paste, OsAction::Paste),
+            MenuItem::os_action(t("Cut", "Вырезать"), Cut, OsAction::Cut),
+            MenuItem::os_action(t("Copy", "Копировать"), Copy, OsAction::Copy),
+            MenuItem::os_action(t("Paste", "Вставить"), Paste, OsAction::Paste),
             MenuItem::separator(),
-            MenuItem::os_action("Select All", SelectAll, OsAction::SelectAll),
+            MenuItem::os_action(
+                t("Select All", "Выбрать всё"),
+                SelectAll,
+                OsAction::SelectAll,
+            ),
         ],
     }
 }
@@ -198,6 +204,10 @@ impl TextInput {
 
     pub(crate) fn value(&self) -> &str {
         &self.value
+    }
+
+    pub(super) fn placeholder(&self) -> &str {
+        self.placeholder.as_str()
     }
 
     pub(crate) fn set_placeholder(

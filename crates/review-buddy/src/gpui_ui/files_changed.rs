@@ -14,6 +14,7 @@ use super::{
     controls::Palette,
     diff_geometry::{visible_anchor, ReadingPosition, VisibleRows},
     files_tree::FileTreeView,
+    i18n::t,
     settings::font::CodeTypography,
     shell::ReviewBuddyWindow,
 };
@@ -583,12 +584,19 @@ pub(crate) fn render(
             .into_any_element()
     } else {
         let message = match &store.load_state {
-            LoadState::Loading(_) => "Loading diff…".into(),
-            LoadState::Failed(e) => format!("Could not load diff. {e}"),
+            LoadState::Loading(_) => t("Loading diff…", "Загрузка изменений…").into(),
+            LoadState::Failed(e) => format!(
+                "{} {e}",
+                t("Could not load diff.", "Не удалось загрузить изменения.")
+            ),
             _ if store.file_filter.is_empty() && store.owner_filter.is_none() => {
-                "No changed files".into()
+                t("No changed files", "Нет изменённых файлов").into()
             }
-            _ => "No files match the filters".into(),
+            _ => t(
+                "No files match the filters",
+                "Нет файлов, которые подходят под фильтры",
+            )
+            .into(),
         };
         div()
             .p_3()

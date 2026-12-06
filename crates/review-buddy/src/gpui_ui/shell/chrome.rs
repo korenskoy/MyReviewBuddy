@@ -2,7 +2,12 @@ use gpui::{prelude::*, *};
 use review_buddy_core::{ai::Action, diff::layout::DiffViewMode, PRDetail};
 
 use super::{ButtonKind, Palette, ReviewBuddyWindow};
-use crate::gpui_ui::{controls::button, review::markdown, settings::font::CodeTypography};
+use crate::gpui_ui::{
+    controls::button,
+    i18n::{plural, t},
+    review::markdown,
+    settings::font::CodeTypography,
+};
 
 type Cx<'a> = Context<'a, ReviewBuddyWindow>;
 
@@ -88,12 +93,17 @@ impl ReviewBuddyWindow {
             .gap_1()
             .items_center()
             .child(
-                quiet("inbox", "Inbox", inbox_open, p)
+                quiet("inbox", t("Inbox", "Входящие"), inbox_open, p)
                     .on_click(cx.listener(|root, _, w, cx| root.toggle_inbox(w, cx))),
             )
             .child(
-                quiet("open-pr", "Open…", self.state.ui.show_open_url, p)
-                    .on_click(cx.listener(|root, _, w, cx| root.open_prompt(w, cx))),
+                quiet(
+                    "open-pr",
+                    t("Open…", "Открыть…"),
+                    self.state.ui.show_open_url,
+                    p,
+                )
+                .on_click(cx.listener(|root, _, w, cx| root.open_prompt(w, cx))),
             );
         let title = div()
             .flex()
@@ -134,8 +144,8 @@ impl ReviewBuddyWindow {
                         .bg(p.bg)
                         .children(
                             [
-                                ("files-tab", "Files", false),
-                                ("overview-tab", "Overview", true),
+                                ("files-tab", t("Files", "Файлы"), false),
+                                ("overview-tab", t("Overview", "Обзор"), true),
                             ]
                             .map(|(id, label, overview)| {
                                 quiet(
@@ -156,8 +166,12 @@ impl ReviewBuddyWindow {
                         row.child(
                             div().flex().items_center().rounded_md().bg(p.bg).children(
                                 [
-                                    ("diff-unified", "Unified", DiffViewMode::Unified),
-                                    ("diff-split", "Split", DiffViewMode::Split),
+                                    (
+                                        "diff-unified",
+                                        t("Unified", "Вместе"),
+                                        DiffViewMode::Unified,
+                                    ),
+                                    ("diff-split", t("Split", "Раздельно"), DiffViewMode::Split),
                                 ]
                                 .map(|(id, label, mode)| {
                                     quiet(id, label, mode == pr.view_mode(), p).on_click(
@@ -176,7 +190,7 @@ impl ReviewBuddyWindow {
                     row.child(
                         quiet(
                             "discuss-toggle",
-                            "Discuss",
+                            t("Discuss", "Обсудить"),
                             self.state.ui.show_discuss_panel && !reviewing && !pre_review,
                             p,
                         )
@@ -186,7 +200,7 @@ impl ReviewBuddyWindow {
                         row.child(
                             quiet(
                                 "push-tab",
-                                format!("Push {}…", pr.local_commits.len()),
+                                format!("{} {}…", t("Push", "Отправить"), pr.local_commits.len()),
                                 self.state.ui.show_push_sheet,
                                 p,
                             )
@@ -200,9 +214,9 @@ impl ReviewBuddyWindow {
                         button(
                             "review-tab",
                             if pending == 0 {
-                                "Review".into()
+                                t("Review", "Ревью").into()
                             } else {
-                                format!("Review · {pending}")
+                                format!("{} · {pending}", t("Review", "Ревью"))
                             },
                             if reviewing {
                                 ButtonKind::Selected
@@ -222,7 +236,7 @@ impl ReviewBuddyWindow {
                 });
         }
         let actions = actions.child(
-            quiet("settings", "Settings", settings, p)
+            quiet("settings", t("Settings", "Настройки"), settings, p)
                 .on_click(cx.listener(|root, _, w, cx| root.settings(w, cx))),
         );
         let left = div()
@@ -256,13 +270,13 @@ impl ReviewBuddyWindow {
         cx: &mut Cx<'_>,
     ) -> Div {
         let (label, color) = match (detail.is_draft, detail.state.as_str()) {
-            (true, _) => ("Draft", p.muted),
+            (true, _) => (t("Draft", "Черновик"), p.muted),
             (_, "MERGED") => (
-                "Merged",
+                t("Merged", "Слит"),
                 rgb(if p.bg.r < 0.5 { 0xcaa7fb } else { 0x6941a5 }),
             ),
-            (_, "CLOSED") => ("Closed", p.danger),
-            _ => ("Open", additions_color(p)),
+            (_, "CLOSED") => (t("Closed", "Закрыт"), p.danger),
+            _ => (t("Open", "Открыт"), additions_color(p)),
         };
         let metrics = div()
             .flex()
@@ -281,11 +295,14 @@ impl ReviewBuddyWindow {
             .child(format!(
                 "{} {}",
                 detail.changed_files,
-                if detail.changed_files == 1 {
-                    "file"
-                } else {
-                    "files"
-                }
+                plural(
+                    detail.changed_files as usize,
+                    "file",
+                    "files",
+                    "файл",
+                    "файла",
+                    "файлов"
+                )
             ));
         let fields = div()
             .flex()
@@ -339,9 +356,9 @@ impl ReviewBuddyWindow {
                     quiet(
                         "pr-description",
                         if self.description_open {
-                            "▾ Description"
+                            t("▾ Description", "▾ Описание")
                         } else {
-                            "▸ Description"
+                            t("▸ Description", "▸ Описание")
                         },
                         self.description_open,
                         p,
@@ -356,9 +373,9 @@ impl ReviewBuddyWindow {
                 quiet(
                     "ai-summary-tab",
                     if summary_open {
-                        "▾ AI summary"
+                        t("▾ AI summary", "▾ Сводка AI")
                     } else {
-                        "▸ AI summary"
+                        t("▸ AI summary", "▸ Сводка AI")
                     },
                     summary_open,
                     p,
@@ -393,8 +410,13 @@ impl ReviewBuddyWindow {
             .border_b_1()
             .border_color(p.border)
             .child(
-                quiet("ai-pre-review-tab", "AI pre-review…", false, p)
-                    .on_click(cx.listener(|root, _, w, cx| root.show_ai(Action::PreReview, w, cx))),
+                quiet(
+                    "ai-pre-review-tab",
+                    t("AI pre-review…", "Предварительная проверка AI…"),
+                    false,
+                    p,
+                )
+                .on_click(cx.listener(|root, _, w, cx| root.show_ai(Action::PreReview, w, cx))),
             )
     }
 

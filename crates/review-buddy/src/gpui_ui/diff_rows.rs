@@ -1,7 +1,7 @@
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    canvas, div, fill, point, px, rgb, size, AnyElement, Bounds, ClipboardItem, Context,
-    CursorStyle, Div, FontWeight, InteractiveElement, IntoElement, ListOffset, ListState,
+    canvas, div, fill, point, px, rgb, size, AnyElement, AppContext, Bounds, ClipboardItem,
+    Context, CursorStyle, Div, FontWeight, InteractiveElement, IntoElement, ListOffset, ListState,
     MouseButton, ParentElement, Pixels, SharedString, StatefulInteractiveElement, Styled, TextRun,
     Window, WindowAppearance,
 };
@@ -20,8 +20,9 @@ use std::{cell::Cell, ops::Range, rc::Rc};
 
 use super::{selection_bar::Tip, visible_file, CodeTypography, ReviewBuddyWindow};
 use crate::gpui_ui::{
-    controls::{button, ButtonKind, Palette},
+    controls::{button, ButtonKind, Palette, Tooltip},
     diff_geometry::{line_number, DisplayLine},
+    i18n::{is_russian, plural, t},
 };
 
 #[derive(Clone)]
@@ -341,8 +342,10 @@ pub(super) fn render(
                 .copied()
                 .unwrap_or(0);
             let copy = path.clone();
+            let compact_russian = is_russian() && window.viewport_size().width < px(520.);
+            let copy_label = t("Copy", "Копировать");
             base.h(ty.row_height.max(px(30.)))
-                .gap(px(7.))
+                .gap(px(if compact_russian { 3. } else { 7. }))
                 .px(px(7.))
                 .bg(p.panel)
                 .border_t_1()
@@ -374,27 +377,53 @@ pub(super) fn render(
                         ),
                 )
                 .child(
-                    button("copy-path", "Copy", ButtonKind::Normal, p)
-                        .h(px(22.))
-                        .on_click(cx.listener(move |root, _, _, cx| {
-                            if visible_file(root, &copy).is_some() {
-                                cx.write_to_clipboard(ClipboardItem::new_string(copy.to_string()));
-                            }
-                        })),
+                    button(
+                        "copy-path",
+                        if compact_russian { "⧉" } else { copy_label },
+                        ButtonKind::Normal,
+                        p,
+                    )
+                    .h(px(22.))
+                    .when(compact_russian, |button| {
+                        button.tooltip(move |_, cx| cx.new(|_| Tooltip(copy_label.into())).into())
+                    })
+                    .on_click(cx.listener(move |root, _, _, cx| {
+                        if visible_file(root, &copy).is_some() {
+                            cx.write_to_clipboard(ClipboardItem::new_string(copy.to_string()));
+                        }
+                    })),
                 )
-                .child(change_stats(data.additions, data.deletions, p, dark))
-                .child(div().flex_1())
-                .children(
-                    (open > 0).then(|| div().text_color(p.muted).child(format!("{open} threads"))),
-                )
-                .child(file_button(
-                    "view-file",
-                    if mark { "☑ Viewed" } else { "☐ Viewed" },
-                    &path,
+                .child(change_stats(
+                    data.additions,
+                    data.deletions,
                     p,
-                    |s, f| s.toggle_viewed(f),
-                    cx,
+                    dark,
+                    compact_russian,
                 ))
+                .child(div().flex_1())
+                .children((open > 0).then(|| {
+                    let threads = plural(open, "threads", "threads", "ветка", "ветки", "веток");
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(p.muted)
+                        .child(format!("{open} {threads}"))
+                }))
+                .child(
+                    file_button(
+                        "view-file",
+                        if mark {
+                            t("☑ Viewed", "☑ Просмотрено")
+                        } else {
+                            t("☐ Viewed", "☐ Просмотрено")
+                        },
+                        &path,
+                        p,
+                        |s, f| s.toggle_viewed(f),
+                        cx,
+                    )
+                    .debug_selector(|| "view-file".into()),
+                )
                 .into_any_element()
         }
         RowKind::HunkHeader => {
@@ -404,7 +433,7 @@ pub(super) fn render(
             let expand = store.can_expand_above(f, h).then(|| {
                 file_button(
                     ("context-above", h),
-                    "↑ Context",
+                    t("↑ Context", "↑ Контекст"),
                     &path,
                     p,
                     move |s, f| s.expand_above(f, h, 20),
@@ -429,7 +458,7 @@ pub(super) fn render(
                 .children(store.can_expand_below(f).then(|| {
                     file_button(
                         "context-below",
-                        "↓ Context",
+                        t("↓ Context", "↓ Контекст"),
                         &path,
                         p,
                         |s, f| s.expand_below(f, 20),
@@ -442,18 +471,18 @@ pub(super) fn render(
             let path: SharedString = data.path().to_owned().into();
             let why = PlaceholderReason::from_raw(row.a);
             let label = match why {
-                Some(PlaceholderReason::Binary) => "Binary file",
-                Some(PlaceholderReason::Large) => "Large diff",
-                Some(PlaceholderReason::Generated) => "Generated file",
-                Some(PlaceholderReason::DeletedOnly) => "Deleted file",
-                _ => "No text diff",
+                Some(PlaceholderReason::Binary) => t("Binary file", "Двоичный файл"),
+                Some(PlaceholderReason::Large) => t("Large diff", "Большой объём изменений"),
+                Some(PlaceholderReason::Generated) => t("Generated file", "Сгенерированный файл"),
+                Some(PlaceholderReason::DeletedOnly) => t("Deleted file", "Удалённый файл"),
+                _ => t("No text diff", "Нет текстовых изменений"),
             };
             base.h(ty.row_height.max(px(33.)))
                 .px_2()
                 .gap_1()
                 .text_size(px(12.))
                 .text_color(p.muted)
-                .child(label)
+                .child(div().min_w_0().truncate().child(label))
                 .children(
                     matches!(
                         why,
@@ -466,7 +495,7 @@ pub(super) fn render(
                     .then(|| {
                         file_button(
                             "force-load",
-                            "Show diff",
+                            t("Show diff", "Показать изменения"),
                             &path,
                             p,
                             |s, f| s.force_load(f),
@@ -480,7 +509,13 @@ pub(super) fn render(
     }
 }
 
-fn change_stats(added: usize, removed: usize, p: Palette, dark: bool) -> impl IntoElement {
+fn change_stats(
+    added: usize,
+    removed: usize,
+    p: Palette,
+    dark: bool,
+    compact: bool,
+) -> impl IntoElement {
     let green = line_colors(LineKind::Addition, p, dark).2;
     let red = line_colors(LineKind::Deletion, p, dark).2;
     let total = added + removed;
@@ -498,16 +533,18 @@ fn change_stats(added: usize, removed: usize, p: Palette, dark: bool) -> impl In
         .whitespace_nowrap()
         .child(div().text_color(green).child(format!("+{added}")))
         .child(div().text_color(red).child(format!("−{removed}")))
-        .child(div().flex().gap(px(1.)).children((0..5).map(|i| {
-            let color = if total == 0 {
-                p.border
-            } else if i < green_blocks {
-                green
-            } else {
-                red
-            };
-            div().size(px(5.)).rounded(px(1.)).bg(color)
-        })))
+        .children((!compact).then(|| {
+            div().flex().gap(px(1.)).children((0..5).map(|i| {
+                let color = if total == 0 {
+                    p.border
+                } else if i < green_blocks {
+                    green
+                } else {
+                    red
+                };
+                div().size(px(5.)).rounded(px(1.)).bg(color)
+            }))
+        }))
 }
 
 fn file_button(
@@ -517,7 +554,7 @@ fn file_button(
     p: Palette,
     update: impl Fn(&mut crate::pr_store::PRStore, usize) + 'static,
     cx: &Context<ReviewBuddyWindow>,
-) -> impl IntoElement {
+) -> gpui::Stateful<Div> {
     let path = path.clone();
     button(id, label, ButtonKind::Normal, p)
         .flex_shrink_0()

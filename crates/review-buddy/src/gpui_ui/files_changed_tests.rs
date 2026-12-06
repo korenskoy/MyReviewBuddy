@@ -42,6 +42,58 @@ fn jump(root: &Entity<ReviewBuddyWindow>, file: usize, cx: &mut VisualTestContex
 }
 
 #[gpui::test]
+fn russian_files_controls_fit_and_search_keeps_focus(cx: &mut TestAppContext) {
+    use review_buddy_core::language::InterfaceLanguage;
+
+    let mut fixture = crate::tests::support::Harness::new();
+    fixture.load();
+    let spare = AppState::new(fixture.services.clone(), fixture.app.spawner.clone());
+    let state = std::mem::replace(&mut fixture.app, spare);
+    state
+        .services
+        .update_settings(|s| s.interface_language = InterfaceLanguage::English);
+    let (_wake, idle) = async_channel::bounded(1);
+    let (_, jobs) = Spawner::inline();
+    let (root, cx) = cx.add_window_view(move |window, cx| {
+        ReviewBuddyWindow::new(state, jobs, idle, false, window, cx)
+    });
+    cx.simulate_resize(size(px(400.), px(680.)));
+    draw(cx);
+    cx.update(|window, app| {
+        root.update(app, |root, cx| root.files.tree.focus_search(window, cx));
+    });
+    cx.simulate_input("f");
+    let focus = cx.update(|window, app| window.focused(app).unwrap());
+
+    root.update(cx, |root, cx| {
+        root.state
+            .update_settings(|s| s.interface_language = InterfaceLanguage::Russian);
+        cx.notify();
+    });
+    draw(cx);
+    cx.update(|window, _| assert!(focus.is_focused(window)));
+    root.read_with(cx, |root, _| {
+        assert_eq!(root.state.current_pr().unwrap().file_filter, "f")
+    });
+    for selector in [
+        "files-tab",
+        "overview-tab",
+        "discuss-toggle",
+        "review-tab",
+        "settings",
+    ] {
+        let bounds = cx.debug_bounds(selector).unwrap();
+        assert!(bounds.right() <= px(400.), "{selector}: {bounds:?}");
+    }
+
+    cx.simulate_keystrokes("backspace");
+    draw(cx);
+    let diff = cx.debug_bounds("diff-pane").unwrap();
+    let viewed = cx.debug_bounds("view-file").unwrap();
+    assert!(viewed.right() <= diff.right());
+}
+
+#[gpui::test]
 fn selection_actions_follow_the_visible_endpoint(cx: &mut TestAppContext) {
     const FILE: &str = "Sources/Module0/Feature0/File0.ts";
     let temp = tempfile::tempdir().unwrap();

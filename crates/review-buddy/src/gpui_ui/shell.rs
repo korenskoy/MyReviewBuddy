@@ -3,9 +3,16 @@ use std::{sync::mpsc::Receiver, time::Duration};
 use gpui::{prelude::*, *};
 use review_buddy_core::{ai::Action as AiAction, review::keybindings::ReviewAction, PRRef};
 
-use crate::{app::AppState, pr_store::LoadState, rt::Job};
+use crate::{
+    app::{AppState, Section},
+    pr_store::LoadState,
+    rt::Job,
+};
 
-use super::controls::{button, ButtonKind, Palette, TextInput, TextInputEvent};
+use super::{
+    controls::{button, ButtonKind, Palette, TextInput, TextInputEvent},
+    i18n::{is_russian, plural, set_language, t},
+};
 
 mod chrome;
 
@@ -27,7 +34,100 @@ actions!(
 );
 
 const COMPACT_WIDTH: Pixels = px(720.);
-const PR_HINT: &str = "Enter a GitHub pull request URL or owner/repo#number.";
+
+fn pr_hint() -> &'static str {
+    t(
+        "Enter a GitHub pull request URL or owner/repo#number.",
+        "Введите ссылку на PR в GitHub или owner/repo#number.",
+    )
+}
+
+fn inbox_title(section: &Section) -> SharedString {
+    match section.id.as_str() {
+        "reviewRequested" if is_russian() => "Запросы на ревью".into(),
+        "mine" if is_russian() => "Мои PR".into(),
+        _ => section.title.clone().into(),
+    }
+}
+
+fn loading_caption(message: &str) -> &str {
+    match message {
+        "Loading pull request…" => t(message, "Загрузка PR…"),
+        "Preparing the exact diff with Git…" => t(message, "Git готовит точное сравнение…"),
+        _ => message,
+    }
+}
+
+fn banner_caption(message: String) -> String {
+    if !is_russian() {
+        return message;
+    }
+    // The model supplies formatted text. Only replace known app-owned text.
+    let text = match message.as_str() {
+        "Wait for the review action to finish before refreshing." =>
+            "Дождитесь завершения действия ревью, затем обновите PR.",
+        "Approved ✓" => "Одобрено ✓",
+        "Review submitted" => "Ревью отправлено",
+        "Added to the merge queue" => "PR добавлен в очередь на слияние",
+        "Wait for the current checkout operation before rebasing." =>
+            "Дождитесь завершения текущей операции Git, затем выполните rebase.",
+        "Wait for the running fix before deleting its discussion." =>
+            "Дождитесь завершения исправления, затем удалите обсуждение.",
+        "The draft belongs to an older or unknown PR revision. Its text is available in Review." =>
+            "Черновик относится к старой или неизвестной версии PR. Его текст есть в разделе «Ревью».",
+        _ => "",
+    };
+    if !text.is_empty() {
+        return text.into();
+    }
+    for (en, ru) in [
+        (
+            "Couldn't update viewed state: ",
+            "Не удалось изменить отметку «Просмотрено»: ",
+        ),
+        ("Couldn't load ", "Не удалось загрузить "),
+        (
+            "Couldn't delete comment: ",
+            "Не удалось удалить комментарий: ",
+        ),
+        (
+            "Couldn't update thread: ",
+            "Не удалось обновить ветку комментариев: ",
+        ),
+        (
+            "Rebase failed (aborted): ",
+            "Не удалось выполнить rebase. Git прервал операцию: ",
+        ),
+    ] {
+        if let Some(detail) = message.strip_prefix(en) {
+            return format!("{ru}{detail}");
+        }
+    }
+    if let Some(error) = message
+        .strip_prefix("Comment published. Couldn't refresh comments: ")
+        .and_then(|tail| tail.strip_suffix(". Use Refresh to reload."))
+    {
+        return format!("Комментарий опубликован. Не удалось обновить комментарии: {error}. Нажмите «Обновить», чтобы загрузить их снова.");
+    }
+    if let Some(number) = message
+        .strip_prefix("GitHub is still merging #")
+        .and_then(|tail| tail.strip_suffix("; refresh in a moment"))
+    {
+        return format!("GitHub ещё выполняет слияние PR #{number}. Обновите PR чуть позже.");
+    }
+    if let Some((count, target)) = message
+        .strip_prefix("Pushed ")
+        .and_then(|tail| tail.split_once(" to "))
+        .and_then(|(count, target)| {
+            let (count, _) = count.split_once(" commit")?;
+            Some((count.parse::<usize>().ok()?, target))
+        })
+    {
+        let commits = plural(count, "commit", "commits", "коммит", "коммита", "коммитов");
+        return format!("Отправлено {count} {commits} в {target}");
+    }
+    message
+}
 
 pub(crate) struct ReviewBuddyWindow {
     pub(crate) state: AppState,
@@ -42,7 +142,7 @@ pub(crate) struct ReviewBuddyWindow {
     jobs: Receiver<Job>,
     focus: FocusHandle,
     open_input: Entity<TextInput>,
-    open_error: Option<&'static str>,
+    open_invalid: bool,
     compact_inbox: bool,
     description_open: bool,
     discuss_width: Pixels,
@@ -68,7 +168,7 @@ impl ReviewBuddyWindow {
                 window,
                 |view, _, event, window, cx| match event {
                     TextInputEvent::Changed => {
-                        if view.open_error.take().is_some() {
+                        if std::mem::take(&mut view.open_invalid) {
                             cx.notify();
                         }
                     }
@@ -138,7 +238,7 @@ impl ReviewBuddyWindow {
             jobs,
             focus,
             open_input,
-            open_error: invalid_open.then_some(PR_HINT),
+            open_invalid: invalid_open,
             compact_inbox: false,
             description_open: false,
             discuss_width: px(340.),
@@ -233,7 +333,7 @@ impl ReviewBuddyWindow {
             self.open_input
                 .update(cx, |input, cx| input.set_value("", cx));
         } else {
-            self.open_error = Some(PR_HINT);
+            self.open_invalid = true;
             window.focus(&self.open_input.focus_handle(cx));
             cx.notify();
         }
@@ -278,7 +378,7 @@ impl ReviewBuddyWindow {
         self.state.ui.show_open_url = false;
         self.state.ui.show_submit_review = false;
         self.ai.close();
-        self.open_error = None;
+        self.open_invalid = false;
         window.focus(&self.focus);
         cx.notify();
     }
@@ -408,7 +508,7 @@ impl ReviewBuddyWindow {
             .p_3()
             .border_b_1()
             .border_color(palette.border)
-            .child("Open a pull request")
+            .child(t("Open a pull request", "Открыть PR"))
             .child(
                 div()
                     .flex()
@@ -416,17 +516,26 @@ impl ReviewBuddyWindow {
                     .gap_2()
                     .child(div().flex_1().min_w_0().child(self.open_input.clone()))
                     .child(
-                        button("submit-pr", "Open", ButtonKind::Primary, palette).on_click(
-                            cx.listener(|view, _, window, cx| view.submit_open(window, cx)),
-                        ),
+                        button(
+                            "submit-pr",
+                            t("Open", "Открыть"),
+                            ButtonKind::Primary,
+                            palette,
+                        )
+                        .on_click(cx.listener(|view, _, window, cx| view.submit_open(window, cx))),
                     )
                     .child(
-                        button("cancel-open", "Cancel", ButtonKind::Normal, palette)
-                            .on_click(cx.listener(|view, _, window, cx| view.dismiss(window, cx))),
+                        button(
+                            "cancel-open",
+                            t("Cancel", "Отмена"),
+                            ButtonKind::Normal,
+                            palette,
+                        )
+                        .on_click(cx.listener(|view, _, window, cx| view.dismiss(window, cx))),
                     ),
             )
-            .when_some(self.open_error, |node, error| {
-                node.child(div().text_color(palette.danger).child(error))
+            .when(self.open_invalid, |node| {
+                node.child(div().text_color(palette.danger).child(pr_hint()))
             })
     }
 
@@ -481,10 +590,15 @@ impl ReviewBuddyWindow {
                             div()
                                 .px_2()
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .child(section.title.clone()),
+                                .child(inbox_title(section)),
                         )
                         .when(section.is_loading && section.items.is_empty(), |node| {
-                            node.child(div().px_2().text_color(palette.muted).child("Loading…"))
+                            node.child(
+                                div()
+                                    .px_2()
+                                    .text_color(palette.muted)
+                                    .child(t("Loading…", "Загрузка…")),
+                            )
                         })
                         .when_some(
                             section.error.as_ref().filter(|_| !section.is_loading),
@@ -503,7 +617,7 @@ impl ReviewBuddyWindow {
                                     div()
                                         .px_2()
                                         .text_color(palette.muted)
-                                        .child("No pull requests"),
+                                        .child(t("No pull requests", "Нет PR")),
                                 )
                             },
                         )
@@ -532,14 +646,22 @@ impl ReviewBuddyWindow {
                     .justify_between()
                     .px_3()
                     .py_2()
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child("Inbox"))
                     .child(
-                        button("refresh-inbox", "Refresh", ButtonKind::Normal, palette).on_click(
-                            cx.listener(|view, _, _, cx| {
-                                view.state.refresh_inbox();
-                                cx.notify();
-                            }),
-                        ),
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(t("Inbox", "Входящие")),
+                    )
+                    .child(
+                        button(
+                            "refresh-inbox",
+                            t("Refresh", "Обновить"),
+                            ButtonKind::Normal,
+                            palette,
+                        )
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            view.state.refresh_inbox();
+                            cx.notify();
+                        })),
                     ),
             )
             .child(
@@ -627,16 +749,20 @@ impl ReviewBuddyWindow {
                     div()
                         .text_lg()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .child("No pull request open"),
+                        .child(t("No pull request open", "Нет открытого PR")),
                 )
+                .child(div().text_color(palette.muted).child(t(
+                    "Choose a pull request from the inbox or open it by link.",
+                    "Выберите PR во входящих или откройте его по ссылке.",
+                )))
                 .child(
-                    div()
-                        .text_color(palette.muted)
-                        .child("Choose a pull request from the inbox or open it by link."),
-                )
-                .child(
-                    button("open-first-pr", "Open PR…", ButtonKind::Primary, palette)
-                        .on_click(cx.listener(|view, _, window, cx| view.open_prompt(window, cx))),
+                    button(
+                        "open-first-pr",
+                        t("Open PR…", "Открыть PR…"),
+                        ButtonKind::Primary,
+                        palette,
+                    )
+                    .on_click(cx.listener(|view, _, window, cx| view.open_prompt(window, cx))),
                 )
                 .into_any_element();
         };
@@ -657,11 +783,14 @@ impl ReviewBuddyWindow {
                 div()
                     .p_3()
                     .text_color(palette.muted)
-                    .child("Waiting to load…"),
+                    .child(t("Waiting to load…", "Ожидание загрузки…")),
             ),
-            LoadState::Loading(message) => {
-                Some(div().p_3().text_color(palette.muted).child(message.clone()))
-            }
+            LoadState::Loading(message) => Some(
+                div()
+                    .p_3()
+                    .text_color(palette.muted)
+                    .child(loading_caption(message).to_owned()),
+            ),
             LoadState::Failed(error) => Some(
                 div()
                     .p_3()
@@ -671,8 +800,13 @@ impl ReviewBuddyWindow {
                     .gap_2()
                     .child(div().text_color(palette.danger).child(error.clone()))
                     .child(
-                        button("retry-pr", "Retry", ButtonKind::Normal, palette)
-                            .on_click(cx.listener(|view, _, window, cx| view.retry(window, cx))),
+                        button(
+                            "retry-pr",
+                            t("Retry", "Повторить"),
+                            ButtonKind::Normal,
+                            palette,
+                        )
+                        .on_click(cx.listener(|view, _, window, cx| view.retry(window, cx))),
                     ),
             ),
             _ => None,
@@ -695,12 +829,20 @@ impl ReviewBuddyWindow {
                             .items_center()
                             .px_3()
                             .py_1()
-                            .child("This pull request changed on GitHub.")
+                            .child(t(
+                                "This pull request changed on GitHub.",
+                                "Этот PR изменился на GitHub.",
+                            ))
                             .child(
-                                button("refresh-pr", "Refresh", ButtonKind::Normal, palette)
-                                    .on_click(
-                                        cx.listener(|view, _, window, cx| view.retry(window, cx)),
-                                    ),
+                                button(
+                                    "refresh-pr",
+                                    t("Refresh", "Обновить"),
+                                    ButtonKind::Normal,
+                                    palette,
+                                )
+                                .on_click(
+                                    cx.listener(|view, _, window, cx| view.retry(window, cx)),
+                                ),
                             ),
                     )
                 },
@@ -712,7 +854,7 @@ impl ReviewBuddyWindow {
                         .py_1()
                         .line_clamp(2)
                         .text_color(palette.danger)
-                        .child(message),
+                        .child(banner_caption(message)),
                 )
             })
             .children(status)
@@ -844,11 +986,16 @@ impl ReviewBuddyWindow {
                         div()
                             .text_lg()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child("Settings"),
+                            .child(t("Settings", "Настройки")),
                     )
                     .child(
-                        button("done-settings", "Done", ButtonKind::Normal, palette)
-                            .on_click(cx.listener(|view, _, window, cx| view.dismiss(window, cx))),
+                        button(
+                            "done-settings",
+                            t("Done", "Готово"),
+                            ButtonKind::Normal,
+                            palette,
+                        )
+                        .on_click(cx.listener(|view, _, window, cx| view.dismiss(window, cx))),
                     ),
             )
             .child(div().flex_1().min_h_0().child(super::settings::render(
@@ -866,6 +1013,10 @@ pub(super) use verification::verify_window;
 
 impl Render for ReviewBuddyWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let language = self.state.services.settings().interface_language.resolve();
+        if set_language(language) {
+            super::set_menus(cx);
+        }
         let palette = Palette::for_window(window);
         let width = window.viewport_size().width;
         let compact = self.compact_inbox_layout(width);
@@ -943,11 +1094,13 @@ impl Render for ReviewBuddyWindow {
                         .p_3()
                         .border_b_1()
                         .border_color(palette.border)
-                        .child(
-                            div()
-                                .text_color(palette.danger)
-                                .child(format!("Could not save before closing. {error}")),
-                        )
+                        .child(div().text_color(palette.danger).child(format!(
+                            "{} {error}",
+                            t(
+                                "Could not save before closing.",
+                                "Не удалось сохранить данные перед закрытием."
+                            )
+                        )))
                         .child(
                             div()
                                 .flex()
@@ -955,7 +1108,7 @@ impl Render for ReviewBuddyWindow {
                                 .child(
                                     button(
                                         "retry-close",
-                                        "Try again",
+                                        t("Try again", "Повторить"),
                                         ButtonKind::Primary,
                                         palette,
                                     )
@@ -966,7 +1119,7 @@ impl Render for ReviewBuddyWindow {
                                 .child(
                                     button(
                                         "discard-close",
-                                        "Close without saving",
+                                        t("Close without saving", "Закрыть без сохранения"),
                                         ButtonKind::Normal,
                                         palette,
                                     )

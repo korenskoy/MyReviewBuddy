@@ -6,7 +6,10 @@ use review_buddy_core::{review::keybindings::ReviewAction, DiffSide};
 use std::{cell::Cell, rc::Rc};
 
 use super::{review_action, ReviewBuddyWindow};
-use crate::gpui_ui::controls::{button, ButtonKind, Palette};
+use crate::gpui_ui::{
+    controls::{button, ButtonKind, Palette},
+    i18n::{plural, t},
+};
 
 #[derive(Clone)]
 pub(super) struct Tip {
@@ -73,19 +76,19 @@ pub(super) fn render(
         .shadow_md()
         .child(action(
             "comment-selection",
-            "Comment",
+            t("Comment", "Комментарий"),
             ReviewAction::Comment,
             ButtonKind::Primary,
         ))
         .child(action(
             "discuss-selection",
-            "Discuss",
+            t("Discuss", "Обсудить"),
             ReviewAction::Discuss,
             ButtonKind::Normal,
         ))
         .child(div().text_color(p.muted).whitespace_nowrap().child(format!(
             "{count} {}",
-            if count == 1 { "line" } else { "lines" }
+            plural(count as usize, "line", "lines", "строка", "строки", "строк")
         )))
         .into_any_element();
     let list = list.clone();

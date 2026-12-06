@@ -13,6 +13,7 @@ use std::{
 use super::{
     controls::{button, ButtonKind, Palette, TextInput, TextInputEvent},
     files_changed::visible_file,
+    i18n::{is_russian, t},
     shell::ReviewBuddyWindow,
 };
 use crate::{
@@ -146,11 +147,8 @@ impl FileTreeView {
                     || changed_diff
                 {
                     self.owners_key = Some(rules.clone());
-                    self.owners = std::iter::once((None, "All owners".into()))
-                        .chain(std::iter::once((
-                            Some(OwnerFilter::Unowned),
-                            "Unowned".into(),
-                        )))
+                    self.owners = [(None, "".into()), (Some(OwnerFilter::Unowned), "".into())]
+                        .into_iter()
                         .chain(matches.choices.iter().map(|(id, label)| {
                             (Some(OwnerFilter::Owner(id.clone())), label.clone().into())
                         }))
@@ -220,10 +218,11 @@ pub(super) fn render(
         .focus
         .get_or_insert_with(|| cx.focus_handle().tab_stop(true))
         .clone();
+    let placeholder = t("Find file…", "Найти файл…");
     let search = view
         .search
         .get_or_insert_with(|| {
-            let input = cx.new(|cx| TextInput::new(store.file_filter.clone(), "Find file…", cx));
+            let input = cx.new(|cx| TextInput::new(store.file_filter.clone(), placeholder, cx));
             cx.subscribe_in(&input, window, |root, field, event, window, cx| {
                 match event {
                     TextInputEvent::Changed => {
@@ -246,9 +245,13 @@ pub(super) fn render(
             input
         })
         .clone();
-    if search.read(cx).value() != store.file_filter.as_str() {
+    let field = search.read(cx);
+    if field.placeholder() != placeholder || field.value() != store.file_filter {
         search.update(cx, |field, cx| {
-            field.set_value(store.file_filter.clone(), cx)
+            field.set_placeholder(placeholder, cx);
+            if field.value() != store.file_filter {
+                field.set_value(store.file_filter.clone(), cx);
+            }
         });
     }
     let scrollbar = scrollbar(&view.scroll, p);
@@ -261,14 +264,19 @@ pub(super) fn render(
     )
     .track_scroll(view.scroll.clone())
     .size_full();
-    let owner_label = store.owner_filter_label().unwrap_or("Code owner");
+    let owner_label = match &store.owner_filter {
+        Some(OwnerFilter::Unowned) => t("Unowned", "Без владельца"),
+        _ => store
+            .owner_filter_label()
+            .unwrap_or_else(|| t("Code owner", "Владелец кода")),
+    };
     let file = store
         .current_diff_file()
         .filter(|f| view.item_by_file.contains_key(f));
     let rank = file.and_then(|f| view.rank_by_file.get(&f)).copied();
     let order_button = button(
         "review-order",
-        "Order",
+        t("Order", "Порядок"),
         if view.order_open {
             ButtonKind::Selected
         } else {
@@ -284,10 +292,17 @@ pub(super) fn render(
         cx.notify();
     }));
     let total = store.files().len();
-    let stats = if count < total {
-        format!("{count} of {total} files · {} viewed", store.viewed_count())
+    let viewed = store.viewed_count();
+    let stats = if is_russian() {
+        if count < total {
+            format!("Файлы: {count} из {total} · Просмотрено: {viewed}")
+        } else {
+            format!("Просмотрено: {viewed} из {total}")
+        }
+    } else if count < total {
+        format!("{count} of {total} files · {viewed} viewed")
     } else {
-        format!("{} / {total} files viewed", store.viewed_count())
+        format!("{viewed} / {total} files viewed")
     };
     div()
         .w(pane_width(window.viewport_size().width))
@@ -339,7 +354,11 @@ pub(super) fn render(
                 .child(
                     button(
                         "tree-mode",
-                        if view.flat { "List" } else { "Tree" },
+                        if view.flat {
+                            t("List", "Список")
+                        } else {
+                            t("Tree", "Дерево")
+                        },
                         ButtonKind::Normal,
                         p,
                     )
@@ -387,7 +406,7 @@ pub(super) fn render(
                 .py_1()
                 .text_size(px(11.))
                 .text_color(p.muted)
-                .truncate()
+                .when(!is_russian(), |d| d.truncate())
                 .child(stats),
         )
 }
@@ -413,7 +432,12 @@ fn row(
         .text_size(px(12.))
         .overflow_hidden();
     if entry.is_section {
-        return base.text_color(p.muted).text_xs().child(entry.name.clone());
+        let label = match entry.id.as_str() {
+            "§first" => t("Review first", "Сначала на ревью").into(),
+            "§all" => t("All files", "Все файлы").into(),
+            _ => SharedString::from(entry.name.clone()),
+        };
+        return base.text_color(p.muted).text_xs().child(label);
     }
     if entry.is_folder {
         let id = entry.id.clone();
@@ -544,9 +568,12 @@ fn owner_menu(
 ) -> AnyElement {
     if !matches!(store.owner_lookup, OwnerLookup::Ready(..)) {
         let message = match &store.owner_lookup {
-            OwnerLookup::Missing => "No CODEOWNERS file",
-            OwnerLookup::Failed(_) => "Could not load CODEOWNERS. Reopen to retry.",
-            _ => "Loading CODEOWNERS…",
+            OwnerLookup::Missing => t("No CODEOWNERS file", "Нет файла CODEOWNERS"),
+            OwnerLookup::Failed(_) => t(
+                "Could not load CODEOWNERS. Reopen to retry.",
+                "Не удалось загрузить CODEOWNERS. Откройте список снова.",
+            ),
+            _ => t("Loading CODEOWNERS…", "Загрузка CODEOWNERS…"),
         };
         return div()
             .px_2()
@@ -555,14 +582,19 @@ fn owner_menu(
             .text_color(p.muted)
             .child(message)
             .children(store.owner_filter.is_some().then(|| {
-                button("clear-code-owner", "All owners", ButtonKind::Normal, p)
-                    .tab_index(0)
-                    .on_click(cx.listener(|root, _, _, cx| {
-                        if let Some(store) = root.state.current_pr_mut() {
-                            store.set_owner_filter(None);
-                        }
-                        cx.notify();
-                    }))
+                button(
+                    "clear-code-owner",
+                    t("All owners", "Все владельцы"),
+                    ButtonKind::Normal,
+                    p,
+                )
+                .tab_index(0)
+                .on_click(cx.listener(|root, _, _, cx| {
+                    if let Some(store) = root.state.current_pr_mut() {
+                        store.set_owner_filter(None);
+                    }
+                    cx.notify();
+                }))
             }))
             .into_any_element();
     }
@@ -574,6 +606,11 @@ fn owner_menu(
             range
                 .map(|ix| {
                     let (owner, label) = root.files.tree.owners[ix].clone();
+                    let label = match &owner {
+                        None => t("All owners", "Все владельцы").into(),
+                        Some(OwnerFilter::Unowned) => t("Unowned", "Без владельца").into(),
+                        Some(OwnerFilter::Owner(_)) => label,
+                    };
                     let selected = root
                         .state
                         .current_pr()
@@ -641,9 +678,9 @@ fn order_menu(
         .child(action(
             "order-toggle",
             if rank.is_some() {
-                "Remove from first"
+                t("Remove from first", "Убрать приоритет")
             } else {
-                "Review first"
+                t("Review first", "Сначала на ревью")
             },
             if rank.is_some() {
                 PRStore::remove_from_review_order
@@ -653,7 +690,11 @@ fn order_menu(
         ))
         .children(rank.map(|_| action("order-up", "↑", |s, p| s.move_in_review_order(p, -1))))
         .children(rank.map(|_| action("order-down", "↓", |s, p| s.move_in_review_order(p, 1))))
-        .children(reset.then(|| action("order-reset", "Reset", |s, _| s.reset_review_order())))
+        .children(reset.then(|| {
+            action("order-reset", t("Reset", "Сбросить"), |s, _| {
+                s.reset_review_order()
+            })
+        }))
 }
 
 fn scrollbar(handle: &UniformListScrollHandle, p: Palette) -> impl IntoElement {

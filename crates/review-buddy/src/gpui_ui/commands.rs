@@ -3,6 +3,7 @@ use review_buddy_core::review::keybindings::{KeyBindings, ReviewAction};
 
 use super::{
     controls::{Palette, TextInput, TextInputEvent},
+    i18n::{is_russian, t},
     shell::ReviewBuddyWindow as Root,
 };
 
@@ -33,6 +34,39 @@ struct OpenPalette {
     _events: Subscription,
 }
 
+fn title(action: ReviewAction) -> &'static str {
+    let translated = match action {
+        ReviewAction::NextFile => "Следующий файл",
+        ReviewAction::PreviousFile => "Предыдущий файл",
+        ReviewAction::NextHunk => "Следующий блок изменений",
+        ReviewAction::PreviousHunk => "Предыдущий блок изменений",
+        ReviewAction::NextThread => "Следующая ветка комментариев",
+        ReviewAction::PreviousThread => "Предыдущая ветка комментариев",
+        ReviewAction::ToggleViewed => "Отметить или снять отметку «Просмотрено»",
+        ReviewAction::Comment => "Прокомментировать выделенное",
+        ReviewAction::Discuss => "Обсудить выделенное",
+        ReviewAction::Reply => "Ответить в ветке комментариев",
+        ReviewAction::ToggleSplit => "Переключить вид изменений",
+        ReviewAction::OpenByUrl => "Открыть PR по ссылке…",
+        ReviewAction::CommandPalette => "Палитра команд",
+        ReviewAction::Submit => "Отправить ревью",
+        ReviewAction::ToggleSidebar => "Показать или скрыть входящие",
+        ReviewAction::ToggleDiscussPanel => "Показать или скрыть обсуждение",
+        ReviewAction::Cancel => "Отмена",
+        ReviewAction::Summarize => "Создать сводку AI для PR",
+        ReviewAction::PreReview => "Запустить предварительную проверку AI",
+        ReviewAction::Refresh => "Обновить",
+        ReviewAction::PushFixes => "Отправить коммиты с исправлениями…",
+        ReviewAction::ExpandAllThreads => "Развернуть все ветки комментариев",
+        ReviewAction::CollapseFile => "Свернуть или развернуть файл",
+    };
+    t(action.title(), translated)
+}
+
+fn search_hint() -> &'static str {
+    t("Search commands…", "Найти команду…")
+}
+
 pub(crate) fn bind_keys(cx: &mut App) {
     // Match at the input's depth. Register after the shell's unscoped bindings.
     let context = Some("ReviewBuddyCommands > ReviewBuddyInput");
@@ -58,7 +92,7 @@ pub(crate) fn toggle(
         return;
     }
     let previous_focus = window.focused(cx);
-    let search = cx.new(|cx| TextInput::new("", "Search commands…", cx));
+    let search = cx.new(|cx| TextInput::new("", search_hint(), cx));
     let events = cx.subscribe_in(&search, window, |root, _, event, window, cx| {
         let Some(open) = &root.commands.open else {
             return;
@@ -115,7 +149,18 @@ fn matching_actions(root: &Root, query: &str, supports: Supports) -> Vec<ReviewA
                 && supports(root, action)
         })
         .filter_map(|action| {
-            KeyBindings::fuzzy_score(query, action.title()).map(|score| (action, score))
+            let score = if query.is_empty() {
+                Some(0)
+            } else {
+                let english = KeyBindings::fuzzy_score(query, action.title());
+                let localized = is_russian()
+                    .then(|| KeyBindings::fuzzy_score(query, title(action)))
+                    .flatten();
+                english
+                    .max(localized)
+                    .or_else(|| KeyBindings::fuzzy_score(query, action.id()))
+            };
+            score.map(|score| (action, score))
         })
         .collect();
     ranked.sort_by_key(|&(_, score)| std::cmp::Reverse(score));
@@ -164,6 +209,11 @@ pub(crate) fn render(
     cx: &mut Context<Root>,
 ) -> Option<AnyElement> {
     let open = root.commands.open.as_ref()?;
+    let hint = search_hint();
+    if open.search.read(cx).placeholder() != hint {
+        open.search
+            .update(cx, |search, cx| search.set_placeholder(hint, cx));
+    }
     let actions = matching_actions(root, open.search.read(cx).value(), open.supports);
     let results = div()
         .id("command-results")
@@ -181,7 +231,7 @@ pub(crate) fn render(
                     .px_2()
                     .py_1()
                     .text_color(palette.muted)
-                    .child("No matching commands"),
+                    .child(t("No matching commands", "Команды не найдены")),
             )
         })
         .children(actions.into_iter().map(|action| {
@@ -202,9 +252,10 @@ pub(crate) fn render(
                 })
                 .hover(move |style| style.bg(palette.hover))
                 .on_click(cx.listener(move |root, _, window, cx| run(root, action, window, cx)))
-                .child(action.title())
+                .child(div().min_w_0().truncate().child(title(action)))
                 .child(
                     div()
+                        .flex_none()
                         .text_color(palette.muted)
                         .child(action.shortcut().unwrap_or("")),
                 )
