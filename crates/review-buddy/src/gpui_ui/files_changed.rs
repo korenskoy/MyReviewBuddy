@@ -470,6 +470,8 @@ pub(crate) fn render(
     window: &mut Window,
     cx: &mut Context<ReviewBuddyWindow>,
     header: AnyElement,
+    tree_width: Pixels,
+    tree_resize: Option<AnyElement>,
 ) -> AnyElement {
     let p = Palette::for_window(window);
     let settings = state.services.settings();
@@ -487,8 +489,9 @@ pub(crate) fn render(
         window.focus(&focus);
         store.wants_focus = false;
     }
-    let tree =
-        super::files_tree::render(&mut view.tree, store, view.rows.file_count(), p, window, cx);
+    let tree = super::files_tree::render(
+        &mut view.tree, store, view.rows.file_count(), tree_width, p, window, cx,
+    );
     let body = if view.rows.len() > 0 {
         view.code_width = px(0.);
         let selection = (view.drag.is_none())
@@ -625,7 +628,7 @@ pub(crate) fn render(
             }
         }))
         .child(
-            div().flex().flex_1().min_h_0().child(tree).child(
+            div().flex().flex_1().min_h_0().child(tree).children(tree_resize).child(
                 div()
                     .flex()
                     .flex_col()

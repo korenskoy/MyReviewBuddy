@@ -15,6 +15,9 @@ use super::{
 };
 
 mod chrome;
+mod sidebars;
+
+use sidebars::{Sidebar, Sidebars};
 
 actions!(
     rb_shell,
@@ -146,7 +149,7 @@ pub(crate) struct ReviewBuddyWindow {
     compact_inbox: bool,
     description_open: bool,
     description: Option<super::review::markdown::Description>,
-    discuss_width: Pixels,
+    sidebars: Sidebars,
     close_error: Option<String>,
     stopped: bool,
     _tasks: [Task<()>; 2],
@@ -226,6 +229,7 @@ impl ReviewBuddyWindow {
         } else {
             window.focus(&focus);
         }
+        let sidebars = Sidebars::new(state.services.settings().sidebar_widths);
         Self {
             state,
             files: Default::default(),
@@ -243,7 +247,7 @@ impl ReviewBuddyWindow {
             compact_inbox: false,
             description_open: false,
             description: None,
-            discuss_width: px(340.),
+            sidebars,
             close_error: None,
             stopped: false,
             _tasks: [queue, timers],
@@ -392,10 +396,19 @@ impl ReviewBuddyWindow {
     fn workspace_width(&self, width: Pixels) -> Pixels {
         width
             - if self.state.ui.show_sidebar && !self.compact_inbox_layout(width) {
-                chrome::INBOX_WIDTH
+                self.sidebars.width(Sidebar::Inbox, width, self.inbox_max(width)) + sidebars::GRIP
             } else {
                 px(0.)
             }
+    }
+
+    fn inbox_max(&self, width: Pixels) -> Pixels {
+        let reserved = if self.state.ui.show_discuss_panel {
+            sidebars::TILED_FILES_MIN + Sidebar::Discuss.min() + sidebars::GRIP
+        } else {
+            px(450.)
+        };
+        (width - reserved - sidebars::GRIP).clamp(Sidebar::Inbox.min(), Sidebar::Inbox.max())
     }
 
     fn toggle_inbox(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -541,7 +554,8 @@ impl ReviewBuddyWindow {
             })
     }
 
-    fn inbox(&self, full: bool, palette: Palette, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn inbox(&self, width: Option<Pixels>, palette: Palette, cx: &mut Context<Self>) -> Stateful<Div> {
+        let full = width.is_none();
         let sections =
             self.state
                 .inbox
@@ -628,6 +642,7 @@ impl ReviewBuddyWindow {
 
         div()
             .id("inbox-pane")
+            .debug_selector(|| "inbox-pane".into())
             .flex()
             .flex_col()
             .min_h_0()
@@ -635,12 +650,7 @@ impl ReviewBuddyWindow {
             .h_full()
             .bg(palette.panel)
             .when(full, |node| node.w_full())
-            .when(!full, |node| {
-                node.w(chrome::INBOX_WIDTH)
-                    .flex_shrink_0()
-                    .border_r_1()
-                    .border_color(palette.border)
-            })
+            .when_some(width, |node, width| node.w(width).flex_none())
             .child(
                 div()
                     .flex()
@@ -684,7 +694,7 @@ impl ReviewBuddyWindow {
     fn switch_tab(&mut self, overview: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.state.ui.show_submit_review = false;
         self.ai.close_pre_review();
-        if chrome::discuss_limit(self.workspace_width(window.viewport_size().width)).is_none() {
+        if sidebars::discuss_limit(self.workspace_width(window.viewport_size().width)).is_none() {
             self.state.ui.show_discuss_panel = false;
         }
         if let Some(pr) = self.state.current_pr_mut() {
@@ -779,9 +789,10 @@ impl ReviewBuddyWindow {
         let pre_review = self.ai.selected() == Some(AiAction::PreReview);
         let overview = pr.show_overview;
         let discussing = self.state.ui.show_discuss_panel && pr.detail.is_some();
-        let discuss_limit = chrome::discuss_limit(workspace_width);
-        let discuss_width =
-            discuss_limit.map(|max| self.discuss_width.clamp(chrome::DISCUSS_MIN, max));
+        let window_width = window.viewport_size().width;
+        let discuss_limit = sidebars::discuss_limit(workspace_width);
+        let discuss_width = discuss_limit
+            .map(|max| self.sidebars.width(Sidebar::Discuss, window_width, max));
         let loaded = if overview || reviewing || pre_review {
             pr.detail.is_some()
         } else {
@@ -889,16 +900,7 @@ impl ReviewBuddyWindow {
                     .flex()
                     .flex_1()
                     .min_h_0()
-                    .min_w_0()
-                    .on_drag_move(cx.listener(
-                        move |root, drag: &DragMoveEvent<chrome::DiscussResize>, _, cx| {
-                            if let Some(max) = discuss_limit {
-                                let available = drag.bounds.right() - drag.event.position.x;
-                                root.discuss_width = available.clamp(chrome::DISCUSS_MIN, max);
-                                cx.notify();
-                            }
-                        },
-                    ));
+                    .min_w_0();
                 if !discussing || discuss_width.is_some() {
                     let mut primary = div().flex().flex_col().flex_1().min_h_0().min_w_0();
                     if overview {
@@ -912,9 +914,19 @@ impl ReviewBuddyWindow {
                             ),
                         );
                     } else {
-                        let width = workspace_width
-                            - discuss_width.filter(|_| discussing).unwrap_or_default()
-                            - super::files_tree::pane_width(window.viewport_size().width);
+                        let files_surface = workspace_width - discuss_width
+                            .filter(|_| discussing)
+                            .map(|width| width + sidebars::GRIP)
+                            .unwrap_or_default();
+                        let tree_max = (files_surface - px(340.) - sidebars::GRIP)
+                            .clamp(Sidebar::Files.min(), Sidebar::Files.max());
+                        let tree_width = self.sidebars.width(Sidebar::Files, window_width, tree_max);
+                        let tree_resize = (tree_max > Sidebar::Files.min()).then(|| {
+                            sidebars::grip(Sidebar::Files, tree_width, tree_max, palette, cx)
+                                .into_any_element()
+                        });
+                        let width = files_surface - tree_width -
+                            if tree_resize.is_some() { sidebars::GRIP } else { px(0.) };
                         let metadata = self
                             .state
                             .current_pr()
@@ -940,6 +952,8 @@ impl ReviewBuddyWindow {
                                     window,
                                     cx,
                                     header,
+                                    tree_width,
+                                    tree_resize,
                                 )),
                         );
                     }
@@ -947,8 +961,8 @@ impl ReviewBuddyWindow {
                 }
                 if discussing {
                     self.discuss.set_replaces_diff(discuss_width.is_none());
-                    if discuss_width.is_some() {
-                        row = row.child(chrome::discuss_grip(palette));
+                    if let Some((width, max)) = discuss_width.zip(discuss_limit) {
+                        row = row.child(sidebars::grip(Sidebar::Discuss, width, max, palette, cx));
                     }
                     row = row.child(
                         div()
@@ -1034,14 +1048,19 @@ impl Render for ReviewBuddyWindow {
         let content = if self.state.ui.show_settings {
             self.settings_panel(palette, window, cx).into_any_element()
         } else if compact && self.compact_inbox {
-            self.inbox(true, palette, cx).into_any_element()
+            self.inbox(None, palette, cx).into_any_element()
         } else {
             let workspace_width = self.workspace_width(width);
             let pr = self.pull_request(palette, workspace_width, window, cx);
             div()
                 .flex()
                 .size_full()
-                .when(sidebar, |node| node.child(self.inbox(false, palette, cx)))
+                .when(sidebar, |node| {
+                    let max = self.inbox_max(width);
+                    let inbox_width = self.sidebars.width(Sidebar::Inbox, width, max);
+                    node.child(self.inbox(Some(inbox_width), palette, cx))
+                        .child(sidebars::grip(Sidebar::Inbox, inbox_width, max, palette, cx))
+                })
                 .child(pr)
                 .into_any_element()
         };
@@ -1158,5 +1177,6 @@ impl Render for ReviewBuddyWindow {
                 cx,
             ))
             .children(super::commands::render(self, palette, window, cx))
+            .child(sidebars::release_listener(cx))
     }
 }

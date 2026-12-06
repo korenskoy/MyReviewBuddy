@@ -11,38 +11,6 @@ use crate::gpui_ui::{
 type Cx<'a> = Context<'a, ReviewBuddyWindow>;
 
 const TIGHT_TOOLBAR: Pixels = px(720.);
-pub(super) const INBOX_WIDTH: Pixels = px(220.);
-pub(super) const DISCUSS_MIN: Pixels = px(290.);
-const DISCUSS_MAX: Pixels = px(600.);
-const FILES_MIN: Pixels = px(610.);
-
-pub(super) fn discuss_limit(workspace_width: Pixels) -> Option<Pixels> {
-    let available = (workspace_width - FILES_MIN).min(DISCUSS_MAX);
-    (available >= DISCUSS_MIN).then_some(available)
-}
-
-pub(super) struct DiscussResize;
-
-impl Render for DiscussResize {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div()
-    }
-}
-
-pub(super) fn discuss_grip(p: Palette) -> Stateful<Div> {
-    div()
-        .id("discuss-resize")
-        .debug_selector(|| "discuss-resize".into())
-        .w(px(6.))
-        .h_full()
-        .flex_none()
-        .cursor(CursorStyle::ResizeLeftRight)
-        .border_r_1()
-        .border_color(p.border)
-        .hover(move |d| d.bg(p.selected).border_color(p.accent))
-        .on_drag(DiscussResize, |_, _, _, cx| cx.new(|_| DiscussResize))
-}
-
 fn quiet(
     id: &'static str,
     label: impl Into<SharedString>,

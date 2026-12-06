@@ -201,14 +201,11 @@ pub(super) fn key(root: &mut ReviewBuddyWindow, key: &str) -> bool {
     true
 }
 
-pub(super) fn pane_width(window_width: Pixels) -> Pixels {
-    px((f32::from(window_width) * 0.18).clamp(156., 246.))
-}
-
 pub(super) fn render(
     view: &mut FileTreeView,
     store: &PRStore,
     count: usize,
+    width: Pixels,
     p: Palette,
     window: &mut Window,
     cx: &mut Context<ReviewBuddyWindow>,
@@ -305,7 +302,8 @@ pub(super) fn render(
         format!("{viewed} / {total} files viewed")
     };
     div()
-        .w(pane_width(window.viewport_size().width))
+        .debug_selector(|| "file-tree-pane".into())
+        .w(width)
         .h_full()
         .flex_shrink_0()
         .flex()

@@ -22,6 +22,15 @@ pub const DEFAULT_DEBOUNCE: Duration = Duration::from_millis(400);
 pub const CODE_SIZE_RANGE: std::ops::RangeInclusive<f64> = 9.0..=24.0;
 pub const CODE_LINE_HEIGHT_RANGE: std::ops::RangeInclusive<f64> = 1.2..=2.5;
 
+/// Preferred widths in logical points. None keeps the window's default for a panel.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SidebarWidths {
+    pub inbox: Option<u16>,
+    pub files: Option<u16>,
+    pub discuss: Option<u16>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
@@ -31,6 +40,7 @@ pub struct AppSettings {
     /// `owner/repo` → path of the user's local clone.
     pub repo_clones: HashMap<String, String>,
     pub view_mode: DiffViewMode,
+    pub sidebar_widths: SidebarWidths,
     pub auto_summarize: bool,
     /// Run the AI pre-review automatically when a PR has at most this many changed lines (0 = never).
     pub auto_pre_review_max_lines: i64,
@@ -60,6 +70,7 @@ impl Default for AppSettings {
             pinned_repos: Vec::new(),
             repo_clones: HashMap::new(),
             view_mode: DiffViewMode::Unified,
+            sidebar_widths: SidebarWidths::default(),
             auto_summarize: false,
             auto_pre_review_max_lines: 0,
             claude_model: String::new(),
@@ -120,6 +131,7 @@ impl AppSettings {
             pinned_repos: field(obj, "pinnedRepos", d.pinned_repos),
             repo_clones: field(obj, "repoClones", d.repo_clones),
             view_mode: field(obj, "viewMode", d.view_mode),
+            sidebar_widths: field(obj, "sidebarWidths", d.sidebar_widths),
             auto_summarize: field(obj, "autoSummarize", d.auto_summarize),
             auto_pre_review_max_lines: field(obj, "autoPreReviewMaxLines", d.auto_pre_review_max_lines),
             claude_model: field(obj, "claudeModel", d.claude_model),
