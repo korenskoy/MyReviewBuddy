@@ -1,6 +1,7 @@
 use std::sync::atomic::Ordering;
 
-use gpui::{Modifiers, Render, TestAppContext, VisualTestContext};
+use gpui::{size, Modifiers, Render, TestAppContext, VisualTestContext};
+use review_buddy_core::language::{InterfaceLanguage, Language};
 
 use crate::tests::support::{Harness, Opts};
 
@@ -41,6 +42,8 @@ fn draw(cx: &mut VisualTestContext) {
 fn click(cx: &mut VisualTestContext, button: &'static str) {
     draw(cx);
     let bounds = cx.debug_bounds(button).unwrap_or_else(|| panic!("missing button {button}"));
+    let width = cx.update(|window, _| window.viewport_size().width);
+    assert!(bounds.right() <= width, "{button} overflows {width:?}: {bounds:?}");
     cx.simulate_mouse_move(bounds.center(), None, Modifiers::none());
     cx.simulate_click(bounds.center(), Modifiers::none());
     cx.run_until_parked();
@@ -128,9 +131,37 @@ fn resolved_thread_folds_in_place_and_reopens_from_overview(cx: &mut TestAppCont
 
 #[gpui::test]
 fn review_widgets_save_rejected_drafts_and_control_github_mutations(cx: &mut TestAppContext) {
+    exercise_review_widgets(
+        cx,
+        InterfaceLanguage::English,
+        "Cancel",
+        "Discard pending review",
+    );
+}
+
+#[gpui::test]
+fn russian_review_widgets_fit_and_keep_the_same_mutation_guards(cx: &mut TestAppContext) {
+    exercise_review_widgets(
+        cx,
+        InterfaceLanguage::Russian,
+        "Отмена",
+        "Удалить черновик ревью",
+    );
+}
+
+fn exercise_review_widgets(
+    cx: &mut TestAppContext,
+    language: InterfaceLanguage,
+    cancel_prompt: &str,
+    discard_prompt: &str,
+) {
     cx.update(TextEditor::bind_keys);
     let prompts = cx.clone();
     let mut fixture = Harness::with(Opts { flaky: true, ..Default::default() });
+    fixture
+        .services
+        .update_settings(|settings| settings.interface_language = language);
+    crate::gpui_ui::i18n::set_language(language.resolve());
     fixture.load();
     let path = fixture.path(0);
     let deletion = fixture.s().files()[0]
@@ -156,6 +187,17 @@ fn review_widgets_save_rejected_drafts_and_control_github_mutations(cx: &mut Tes
         let observe = cx.observe(&root, |_, _, cx| cx.notify());
         ReviewHarness { root, view: ViewState::default(), block, _observe: observe, _wake: wake }
     });
+    if language == InterfaceLanguage::Russian {
+        cx.simulate_resize(size(px(400.), px(900.)));
+        assert!(review_counts(1, 2).contains("1 комментарий. Вне ревью · 2 локальных черновика."));
+        assert!(review_counts(11, 5).contains("11 комментариев. Вне ревью · 5 локальных черновиков."));
+        assert_eq!(
+            review_message("Couldn't discard review: raw error"),
+            "Не удалось удалить ревью. raw error"
+        );
+    } else {
+        assert_eq!(review_counts(1, 2), "1 pending on GitHub · 2 local drafts not included");
+    }
     let root = wrapper.read_with(cx, |wrapper, _| wrapper.root.clone());
     let drain = |cx: &mut VisualTestContext| {
         root.update(cx, |root, cx| {
@@ -248,7 +290,7 @@ fn review_widgets_save_rejected_drafts_and_control_github_mutations(cx: &mut Tes
         cx.notify();
     });
     click(cx, "discard-review");
-    prompts.simulate_prompt_answer("Cancel");
+    prompts.simulate_prompt_answer(cancel_prompt);
     cx.run_until_parked();
     drain(cx);
     assert!(!demo.calls().iter().any(|call| call == "deleteReview"));
@@ -310,7 +352,7 @@ fn review_widgets_save_rejected_drafts_and_control_github_mutations(cx: &mut Tes
         cx.notify();
     });
     click(cx, "discard-review");
-    prompts.simulate_prompt_answer("Discard pending review");
+    prompts.simulate_prompt_answer(discard_prompt);
     cx.run_until_parked();
     drain(cx);
     root.read_with(cx, |root, _| {
@@ -319,4 +361,5 @@ fn review_widgets_save_rejected_drafts_and_control_github_mutations(cx: &mut Tes
         assert_eq!(store.review_body, "Keep local summary");
     });
     assert!(demo.calls().iter().any(|call| call == "deleteReview"));
+    crate::gpui_ui::i18n::set_language(Language::English);
 }

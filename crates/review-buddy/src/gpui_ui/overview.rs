@@ -19,6 +19,7 @@ use crate::{
 
 use super::{
     controls::{button, ButtonKind, Palette},
+    i18n::{is_russian, t},
     review::markdown,
     settings::font::CodeTypography,
     shell::ReviewBuddyWindow,
@@ -100,6 +101,26 @@ fn methods(status: &PRMergeStatus) -> &[MergeMethod] {
         .unwrap_or(&MergeMethod::ALL)
 }
 
+fn merge_method_title(method: MergeMethod, button: bool) -> &'static str {
+    let english = if button {
+        method.button_title()
+    } else {
+        method.title()
+    };
+    t(
+        english,
+        match (method, button) {
+            (MergeMethod::Merge, true) => "Слить PR",
+            (MergeMethod::Merge, false) => "Создать коммит слияния",
+            (MergeMethod::Squash, _) => "Объединить коммиты и слить",
+            (MergeMethod::Rebase, _) => "Перенести коммиты и слить",
+        },
+    )
+}
+
+const MERGE_INTENT_CHANGED: &str =
+    "The PR revision or merge permissions changed. Review the current pull request before merging.";
+
 fn head_branch(detail: &PRDetail) -> String {
     detail
         .head_repo_name_with_owner
@@ -129,7 +150,7 @@ fn confirm_merge(view: &mut ViewState, pr: &mut PRStore, expected: &MergeIntent)
             return;
         }
         if MergeIntent::eligible(pr, expected.method, expected.bypass).as_ref() != Some(expected) {
-            op.merge_error = Some("The PR revision or merge permissions changed. Review the current pull request before merging.".into());
+            op.merge_error = Some(MERGE_INTENT_CHANGED.into());
             return;
         }
         op.merging = true;
@@ -258,7 +279,7 @@ pub(crate) fn render(
     };
     let p = Palette::for_window(window);
     let Some(d) = pr.detail.as_ref() else {
-        return muted("No pull request details.", p)
+        return muted(t("No pull request details.", "Нет сведений о PR."), p)
             .p_3()
             .into_any_element();
     };
@@ -274,17 +295,25 @@ pub(crate) fn render(
     let op = operations(view, &pr.pr_ref).lock().unwrap().clone();
     let typography = CodeTypography::from_settings(&pr.services.settings(), window);
     let state_text = match d.state.as_str() {
-        "OPEN" if d.is_draft => "Draft",
-        "OPEN" => "Open",
-        "MERGED" => "Merged",
-        "CLOSED" => "Closed",
-        _ => "Unknown state",
+        "OPEN" if d.is_draft => t("Draft", "Черновик"),
+        "OPEN" => t("Open", "Открыт"),
+        "MERGED" => t("Merged", "Слит"),
+        "CLOSED" => t("Closed", "Закрыт"),
+        _ => t("Unknown state", "Неизвестный статус"),
     };
     let head = head_branch(d);
     let n = d.conversation.as_ref().map_or(0, |c| c.commits.len()) + pr.local_commits.len();
     let tabs = [
-        ("overview-conversation", "Conversation".to_owned(), false),
-        ("overview-commits", format!("Commits ({n})"), true),
+        (
+            "overview-conversation",
+            t("Conversation", "Обсуждение").to_owned(),
+            false,
+        ),
+        (
+            "overview-commits",
+            format!("{} ({n})", t("Commits", "Коммиты")),
+            true,
+        ),
     ];
     let mut page = column()
         .max_w(px(900.))
@@ -304,7 +333,11 @@ pub(crate) fn render(
                 ))
                 .child(web_link(
                     "overview-on-github",
-                    format!("PR #{} on GitHub ↗", pr.pr_ref.number),
+                    format!(
+                        "PR #{} {}",
+                        pr.pr_ref.number,
+                        t("on GitHub ↗", "на GitHub ↗")
+                    ),
                     &pr.pr_ref.web_url(),
                     p,
                 )),
@@ -312,6 +345,7 @@ pub(crate) fn render(
         .child(
             div()
                 .flex()
+                .flex_wrap()
                 .gap_2()
                 .children(tabs.map(|(id, text, commits)| {
                     control(
@@ -339,20 +373,23 @@ pub(crate) fn render(
                 .flex_wrap()
                 .gap_2()
                 .items_center()
+                .child(div().text_color(p.danger).child(t(
+                    "This pull request has new commits on GitHub.",
+                    "На GitHub появились новые коммиты этого PR.",
+                )))
                 .child(
-                    div()
-                        .text_color(p.danger)
-                        .child("This pull request has new commits on GitHub."),
-                )
-                .child(
-                    control("overview-refresh", "Refresh", ButtonKind::Primary, p).on_click(
-                        cx.listener(|root, _, _, cx| {
-                            if let Some(pr) = root.state.current_pr_mut() {
-                                pr.refresh();
-                            }
-                            cx.notify();
-                        }),
-                    ),
+                    control(
+                        "overview-refresh",
+                        t("Refresh", "Обновить"),
+                        ButtonKind::Primary,
+                        p,
+                    )
+                    .on_click(cx.listener(|root, _, _, cx| {
+                        if let Some(pr) = root.state.current_pr_mut() {
+                            pr.refresh();
+                        }
+                        cx.notify();
+                    })),
                 ),
         );
     }
@@ -363,9 +400,9 @@ pub(crate) fn render(
         page = page.child(
             column()
                 .id("overview-description")
-                .child(heading("Description"))
+                .child(heading(t("Description", "Описание")))
                 .child(if d.body.trim().is_empty() {
-                    muted("No description provided.", p).into_any_element()
+                    muted(t("No description provided.", "Нет описания."), p).into_any_element()
                 } else {
                     markdown::render(&d.body, p, &typography, window)
                 }),
@@ -397,34 +434,78 @@ fn merge_section(
     p: Palette,
     cx: &mut Context<ReviewBuddyWindow>,
 ) -> Div {
-    let mut section = column().child(heading("Merge and checks"));
+    let mut section = column().child(heading(t("Merge and checks", "Слияние и проверки")));
     let Some(status) = d.status.as_ref() else {
         return section.child(muted(
-            "Merge status is not available. Refresh the pull request to retry.",
+            t(
+                "Merge status is not available. Refresh the pull request to retry.",
+                "Статус слияния недоступен. Обновите PR и повторите попытку.",
+            ),
             p,
         ));
     };
     let (message, color) = match (d.state.as_str(), status.merge_state_status.as_str()) {
-        ("MERGED", _) => ("Pull request merged", p.text),
-        ("CLOSED", _) => ("Pull request closed", p.muted),
-        (_, "DIRTY") => ("Resolve branch conflicts before merging", p.danger),
-        _ if status.mergeable == "CONFLICTING" => {
-            ("Resolve branch conflicts before merging", p.danger)
-        }
-        (_, "DRAFT") => ("Draft pull request", p.muted),
-        (_, "CLEAN" | "HAS_HOOKS") => {
-            ("Ready to merge · no conflicts with the base branch", p.text)
-        }
-        (_, "UNSTABLE") => ("Merge is allowed, but some checks are failing", p.danger),
-        (_, "BLOCKED") => ("Merge is blocked by repository requirements", p.danger),
-        (_, "BEHIND") => ("This branch is behind the base branch", p.muted),
-        _ => ("GitHub has not reported mergeability yet", p.muted),
+        ("MERGED", _) => (t("Pull request merged", "PR слит"), p.text),
+        ("CLOSED", _) => (t("Pull request closed", "PR закрыт"), p.muted),
+        (_, "DIRTY") => (
+            t(
+                "Resolve branch conflicts before merging",
+                "Устраните конфликты веток перед слиянием",
+            ),
+            p.danger,
+        ),
+        _ if status.mergeable == "CONFLICTING" => (
+            t(
+                "Resolve branch conflicts before merging",
+                "Устраните конфликты веток перед слиянием",
+            ),
+            p.danger,
+        ),
+        (_, "DRAFT") => (t("Draft pull request", "Черновик PR"), p.muted),
+        (_, "CLEAN" | "HAS_HOOKS") => (
+            t(
+                "Ready to merge · no conflicts with the base branch",
+                "Готов к слиянию · нет конфликтов с целевой веткой",
+            ),
+            p.text,
+        ),
+        (_, "UNSTABLE") => (
+            t(
+                "Merge is allowed, but some checks are failing",
+                "Слияние разрешено, но не все проверки прошли",
+            ),
+            p.danger,
+        ),
+        (_, "BLOCKED") => (
+            t(
+                "Merge is blocked by repository requirements",
+                "Правила репозитория не разрешают слияние",
+            ),
+            p.danger,
+        ),
+        (_, "BEHIND") => (
+            t(
+                "This branch is behind the base branch",
+                "Эта ветка отстаёт от целевой",
+            ),
+            p.muted,
+        ),
+        _ => (
+            t(
+                "GitHub has not reported mergeability yet",
+                "GitHub ещё не определил, можно ли выполнить слияние",
+            ),
+            p.muted,
+        ),
     };
     let decision = match status.review_decision.as_deref() {
-        Some("APPROVED") => "Changes approved",
-        Some("CHANGES_REQUESTED") => "Changes requested",
-        Some("REVIEW_REQUIRED") => "Approval required",
-        _ => "No required review reported",
+        Some("APPROVED") => t("Changes approved", "Изменения одобрены"),
+        Some("CHANGES_REQUESTED") => t("Changes requested", "Запрошены изменения"),
+        Some("REVIEW_REQUIRED") => t("Approval required", "Требуется одобрение"),
+        _ => t(
+            "No required review reported",
+            "GitHub не сообщил об обязательном ревью",
+        ),
     };
     section = section
         .child(
@@ -436,14 +517,21 @@ fn merge_section(
         .child(muted(decision, p))
         .child(checks(status, view.checks, p, cx));
     if let Some(error) = &op.merge_error {
-        section = section.child(
-            div()
-                .text_color(p.danger)
-                .child(format!("{error} Refresh and try again.")),
-        );
+        let error = if error == MERGE_INTENT_CHANGED {
+            t(
+                MERGE_INTENT_CHANGED,
+                "Версия PR или права на слияние изменились. Проверьте текущий PR перед слиянием.",
+            )
+        } else {
+            error
+        };
+        section = section.child(div().text_color(p.danger).child(format!(
+            "{error} {}",
+            t("Refresh and try again.", "Обновите PR и повторите попытку.")
+        )));
     }
     if op.merging {
-        return section.child(muted("Merging on GitHub…", p));
+        return section.child(muted(t("Merging on GitHub…", "Слияние на GitHub…"), p));
     }
     if let Some(expected) = &view.confirmation {
         let valid =
@@ -453,23 +541,31 @@ fn merge_section(
             .bg(p.panel)
             .rounded_md()
             .child(heading(if expected.bypass {
-                "Confirm merge without required checks or reviews"
+                t(
+                    "Confirm merge without required checks or reviews",
+                    "Подтвердите слияние без обязательных проверок или ревью",
+                )
             } else {
-                "Confirm merge"
+                t("Confirm merge", "Подтвердить слияние")
             }))
-            .child(expected.method.title())
+            .child(merge_method_title(expected.method, false))
             .child(format!(
-                "Head  {} ({})",
-                expected.head, expected.revision.head_oid
+                "{}  {} ({})",
+                t("Head", "Исходная ветка"),
+                expected.head,
+                expected.revision.head_oid
             ))
             .child(format!(
-                "Base  {} ({})",
-                expected.base, expected.revision.base_oid
+                "{}  {} ({})",
+                t("Base", "Целевая ветка"),
+                expected.base,
+                expected.revision.base_oid
             ))
             .when(!valid, |node| {
-                node.child(div().text_color(p.danger).child(
+                node.child(div().text_color(p.danger).child(t(
                     "The merge conditions changed. Cancel and review the current pull request.",
-                ))
+                    "Условия слияния изменились. Отмените слияние и проверьте текущий PR.",
+                )))
             });
         let expected = expected.clone();
         return section.child(
@@ -483,9 +579,9 @@ fn merge_section(
                             control(
                                 "overview-merge-confirm",
                                 if expected.bypass {
-                                    "Confirm bypass merge"
+                                    t("Confirm bypass merge", "Слить в обход правил")
                                 } else {
-                                    "Confirm merge"
+                                    t("Confirm merge", "Подтвердить слияние")
                                 },
                                 ButtonKind::Primary,
                                 p,
@@ -503,12 +599,16 @@ fn merge_section(
                         )
                     })
                     .child(
-                        control("overview-merge-cancel", "Cancel", ButtonKind::Normal, p).on_click(
-                            cx.listener(|root, _, _, cx| {
-                                dismiss(&mut root.overview);
-                                cx.notify();
-                            }),
-                        ),
+                        control(
+                            "overview-merge-cancel",
+                            t("Cancel", "Отмена"),
+                            ButtonKind::Normal,
+                            p,
+                        )
+                        .on_click(cx.listener(|root, _, _, cx| {
+                            dismiss(&mut root.overview);
+                            cx.notify();
+                        })),
                     ),
             ),
         );
@@ -524,7 +624,13 @@ fn merge_section(
         .or(status.default_merge_method.filter(|m| allowed.contains(m)))
         .or_else(|| allowed.first().copied())
     else {
-        return section.child(muted("This repository does not allow any merge method.", p));
+        return section.child(muted(
+            t(
+                "This repository does not allow any merge method.",
+                "Репозиторий не разрешает ни одного способа слияния.",
+            ),
+            p,
+        ));
     };
     let add_action =
         |id, label: &'static str, kind, bypass, cx: &mut Context<ReviewBuddyWindow>| {
@@ -549,12 +655,12 @@ fn merge_section(
             .gap_2()
             .items_center()
             .when(allowed.len() > 1, |node| {
-                node.child(muted("Merge method", p))
+                node.child(muted(t("Merge method", "Способ слияния"), p))
                     .children(allowed.iter().map(|m| {
                         let m = *m;
                         button(
                             SharedString::from(format!("overview-merge-method-{}", m.as_str())),
-                            m.title(),
+                            merge_method_title(m, false),
                             if m == method {
                                 ButtonKind::Selected
                             } else {
@@ -573,7 +679,7 @@ fn merge_section(
                 |node| {
                     node.child(add_action(
                         "overview-merge-start",
-                        method.button_title(),
+                        merge_method_title(method, true),
                         ButtonKind::Primary,
                         false,
                         cx,
@@ -585,7 +691,7 @@ fn merge_section(
                 |node| {
                     node.child(add_action(
                         "overview-merge-bypass",
-                        "Merge by bypassing rules…",
+                        t("Merge by bypassing rules…", "Слить в обход правил…"),
                         ButtonKind::Normal,
                         true,
                         cx,
@@ -597,10 +703,35 @@ fn merge_section(
 
 fn check_label(state: CheckState) -> &'static str {
     match state {
-        CheckState::Failure | CheckState::Error => "Checks failed",
-        CheckState::Pending | CheckState::Expected => "Checks pending",
-        CheckState::Success => "Checks passed",
-        CheckState::None => "No overall check status reported",
+        CheckState::Failure | CheckState::Error => t("Checks failed", "Проверки не прошли"),
+        CheckState::Pending | CheckState::Expected => t("Checks pending", "Проверки не завершены"),
+        CheckState::Success => t("Checks passed", "Проверки прошли"),
+        CheckState::None => t(
+            "No overall check status reported",
+            "Общий статус проверок неизвестен",
+        ),
+    }
+}
+
+fn individual_check_label(state: &str) -> String {
+    if is_russian() {
+        let label = match state {
+            "SUCCESS" => "Успешно",
+            "NEUTRAL" => "Нейтрально",
+            "SKIPPED" => "Пропущено",
+            "PENDING" => "Ожидает завершения",
+            "FAILURE" => "Не пройдено",
+            "ERROR" => "Ошибка",
+            "CANCELLED" => "Отменено",
+            "TIMED_OUT" => "Время истекло",
+            "ACTION_REQUIRED" => "Требуется действие",
+            "STALE" => "Устарело",
+            "STARTUP_FAILURE" => "Ошибка запуска",
+            _ => return state.to_lowercase().replace('_', " "),
+        };
+        label.into()
+    } else {
+        state.to_lowercase().replace('_', " ")
     }
 }
 
@@ -614,14 +745,14 @@ fn checks(
     let pending = status.checks.iter().filter(|c| c.is_pending()).count();
     let reported = status.checks.len();
     let total = status.checks_total.max(reported);
+    let label = check_label(status.check_state);
+    let passed = reported - failed - pending;
     let summary = if total == 0 {
-        check_label(status.check_state).into()
+        label.into()
+    } else if is_russian() {
+        format!("{label} · Показано {reported} из {total} · Не прошли: {failed}, ждут завершения: {pending}, прошли или пропущены: {passed}")
     } else {
-        format!(
-            "{} · {reported} of {total} listed · {failed} failing, {pending} pending, {} passed or skipped",
-            check_label(status.check_state),
-            reported - failed - pending
-        )
+        format!("{label} · {reported} of {total} listed · {failed} failing, {pending} pending, {passed} passed or skipped")
     };
     let color = match status.check_state {
         CheckState::Failure | CheckState::Error => p.danger,
@@ -637,9 +768,9 @@ fn checks(
             control(
                 "overview-checks",
                 if visible {
-                    "Hide check details"
+                    t("Hide check details", "Скрыть проверки")
                 } else {
-                    "Show check details"
+                    t("Show check details", "Показать проверки")
                 },
                 ButtonKind::Normal,
                 p,
@@ -657,7 +788,7 @@ fn checks(
             column()
                 .gap_1()
                 .children(sorted.into_iter().enumerate().map(|(index, check)| {
-                    let state = check.state.to_lowercase().replace('_', " ");
+                    let state = individual_check_label(&check.state);
                     div()
                         .flex()
                         .flex_wrap()
@@ -680,7 +811,7 @@ fn checks(
                         .when_some(check.url.as_deref(), |node, url| {
                             node.child(web_link(
                                 ("overview-check-details", index),
-                                "Details ↗",
+                                t("Details ↗", "Подробнее ↗"),
                                 url,
                                 p,
                             ))
@@ -727,20 +858,29 @@ fn timeline(
             .map(Item::Thread),
     );
     items.sort_by(|a, b| a.order().cmp(&b.order()));
-    let mut section = column().child(heading("Conversation"));
+    let mut section = column().child(heading(t("Conversation", "Обсуждение")));
     if d.conversation.is_none() {
         section = section.child(muted(
-            "Conversation details are not loaded. Refresh the pull request to retry.",
+            t(
+                "Conversation details are not loaded. Refresh the pull request to retry.",
+                "Обсуждение не загружено. Обновите PR и повторите попытку.",
+            ),
             p,
         ));
     } else if items.is_empty() {
-        section = section.child(muted("No comments or reviews yet.", p));
+        section = section.child(muted(
+            t(
+                "No comments or reviews yet.",
+                "Пока нет комментариев и ревью.",
+            ),
+            p,
+        ));
     }
     section.children(items.into_iter().map(|item| match item {
         Item::Comment(c) => entry(
             &c.id,
             &c.author,
-            "commented",
+            t("commented", "Комментарий"),
             c.created_at,
             c.url.as_deref(),
             &c.body,
@@ -752,10 +892,10 @@ fn timeline(
             &r.id,
             &r.author,
             match r.state.as_str() {
-                "APPROVED" => "approved these changes",
-                "CHANGES_REQUESTED" => "requested changes",
-                "DISMISSED" => "left a dismissed review",
-                _ => "reviewed",
+                "APPROVED" => t("approved these changes", "Одобрение изменений"),
+                "CHANGES_REQUESTED" => t("requested changes", "Запрос изменений"),
+                "DISMISSED" => t("left a dismissed review", "Отозванное ревью"),
+                _ => t("reviewed", "Ревью"),
             },
             r.submitted_at,
             r.url.as_deref(),
@@ -809,25 +949,25 @@ fn entry(
 
 fn thread(
     pr: &PRStore,
-    t: &ReviewThread,
+    thread: &ReviewThread,
     p: Palette,
     font: &CodeTypography,
     window: &Window,
     cx: &mut Context<ReviewBuddyWindow>,
 ) -> Div {
-    let end = t.anchor_line();
-    let start = t.start_line.unwrap_or(end);
+    let end = thread.anchor_line();
+    let start = thread.start_line.unwrap_or(end);
     let span = if start == end {
         format!("{end}")
     } else {
         format!("{start}–{end}")
     };
     let location = if end > 0 {
-        format!("{}:{span}", t.path)
+        format!("{}:{span}", thread.path)
     } else {
-        t.path.clone()
+        thread.path.clone()
     };
-    let id = t.id.clone();
+    let id = thread.id.clone();
     let pr_ref = pr.pr_ref.clone();
     let mut content = column()
         .gap_1()
@@ -861,22 +1001,26 @@ fn thread(
                             cx.notify();
                         })),
                 )
-                .when(t.is_resolved, |node| node.child(muted("Resolved", p)))
-                .when(t.is_outdated, |node| node.child(muted("Outdated", p)))
-                .when(t.is_pending(), |node| {
-                    node.child(muted("Pending review", p))
+                .when(thread.is_resolved, |node| {
+                    node.child(muted(t("Resolved", "Закрыто"), p))
+                })
+                .when(thread.is_outdated, |node| {
+                    node.child(muted(t("Outdated", "Устарело"), p))
+                })
+                .when(thread.is_pending(), |node| {
+                    node.child(muted(t("Pending review", "Ревью не опубликовано"), p))
                 }),
         );
-    for (j, c) in t.comments.iter().enumerate() {
+    for (j, c) in thread.comments.iter().enumerate() {
         content = content.child(entry(
             &c.id,
             &c.author,
             if c.is_pending {
-                "drafted"
+                t("drafted", "Черновик")
             } else if j == 0 {
-                "commented on code"
+                t("commented on code", "Комментарий к коду")
             } else {
-                "replied"
+                t("replied", "Ответ")
             },
             c.created_at,
             c.url.as_deref(),
@@ -919,7 +1063,7 @@ fn jump_to_thread(pr: &mut PRStore, id: &str) {
 }
 
 fn commits(pr: &PRStore, d: &PRDetail, p: Palette) -> Div {
-    let mut section = column().child(heading("Commits"));
+    let mut section = column().child(heading(t("Commits", "Коммиты")));
     if let Some(c) = &d.conversation {
         let url = pr.pr_ref.web_url();
         for commit in &c.commits {
@@ -966,16 +1110,20 @@ fn commits(pr: &PRStore, d: &PRDetail, p: Palette) -> Div {
                 )
                 .child(muted(
                     format!(
-                        "{} · @{} · Local, not pushed",
+                        "{} · @{} · {}",
                         commit.short_sha(),
-                        commit.author
+                        commit.author,
+                        t("Local, not pushed", "Локальный, не отправлен")
                     ),
                     p,
                 )),
         );
     }
     if pr.local_commits.is_empty() && d.conversation.as_ref().is_none_or(|c| c.commits.is_empty()) {
-        section = section.child(muted("No commits loaded.", p));
+        section = section.child(muted(
+            t("No commits loaded.", "Нет загруженных коммитов."),
+            p,
+        ));
     }
     section
 }
@@ -1022,23 +1170,27 @@ fn composer(
     let mut actions = div().flex().flex_wrap().gap_2().items_center();
     if !disabled && has_text {
         actions = actions.child(
-            control("overview-comment", "Post comment", ButtonKind::Primary, p).on_click(
-                cx.listener(|root, _, _, cx| {
-                    if let Some(pr) = root.state.current_pr_mut() {
-                        update_conversation(&mut root.overview, pr, None);
-                    }
-                    cx.notify();
-                }),
-            ),
+            control(
+                "overview-comment",
+                t("Post comment", "Опубликовать"),
+                ButtonKind::Primary,
+                p,
+            )
+            .on_click(cx.listener(|root, _, _, cx| {
+                if let Some(pr) = root.state.current_pr_mut() {
+                    update_conversation(&mut root.overview, pr, None);
+                }
+                cx.notify();
+            })),
         );
     }
     if !disabled && can_set_closed(d, closed) {
         let label = if !closed {
-            "Reopen pull request"
+            t("Reopen pull request", "Открыть PR снова")
         } else if has_text {
-            "Close with comment"
+            t("Close with comment", "Закрыть с комментарием")
         } else {
-            "Close pull request"
+            t("Close pull request", "Закрыть PR")
         };
         actions = actions.child(
             control("overview-set-closed", label, ButtonKind::Normal, p).on_click(cx.listener(
@@ -1052,9 +1204,9 @@ fn composer(
         );
     }
     column()
-        .child(heading("Add a comment"))
+        .child(heading(t("Add a comment", "Добавить комментарий")))
         .child(muted(
-            "Posts to GitHub immediately, outside your review. Markdown is supported.",
+            t("Posts to GitHub immediately, outside your review. Markdown is supported.", "Комментарий появится на GitHub сразу и не войдёт в ревью. Можно использовать Markdown."),
             p,
         ))
         .child(
@@ -1064,7 +1216,7 @@ fn composer(
                 .child(editor.clone()),
         )
         .when(op.commenting, |node| {
-            node.child(muted("Updating the conversation on GitHub…", p))
+            node.child(muted(t("Updating the conversation on GitHub…", "Обновление обсуждения на GitHub…"), p))
         })
         .when_some(op.comment_error.clone(), |node, error| {
             node.child(div().text_color(p.danger).child(error))

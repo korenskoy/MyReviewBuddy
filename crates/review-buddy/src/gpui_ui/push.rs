@@ -8,6 +8,7 @@ use crate::{
 
 use super::{
     controls::{button, ButtonKind, Palette},
+    i18n::{is_russian, plural, t},
     settings::font::CodeTypography,
     shell::ReviewBuddyWindow,
 };
@@ -49,6 +50,57 @@ impl Target {
 }
 
 const PLAN_CHANGED: &str = "The push plan changed. Review the latest commits.";
+
+pub(super) fn status_text(message: &str) -> &str {
+    if !is_russian() {
+        return message;
+    }
+    match message {
+        "Not loaded" => "PR не загружен",
+        "Unknown push destination or missing write access to the PR branch." =>
+            "Ветка назначения неизвестна или у вас нет прав на запись в ветку PR.",
+        "Refresh the pull request before reviewing a push." =>
+            "Обновите PR перед проверкой коммитов.",
+        "Wait for the current checkout or review operation." =>
+            "Дождитесь завершения операции с локальной копией или ревью.",
+        "Wait for the current push operation." => "Дождитесь завершения текущего Push.",
+        "No push review is available." => "Проверка коммитов недоступна.",
+        PLAN_CHANGED => "План Push изменился. Проверьте последние коммиты.",
+        "The PR destination or revision changed. Review the latest commits." =>
+            "Ветка назначения или версия PR изменилась. Проверьте последние коммиты.",
+        "A commit diff could not be loaded. Review the latest commits before pushing." =>
+            "Не удалось загрузить изменения коммита. Проверьте последние коммиты перед Push.",
+        "Open each commit and wait for its diff before continuing." =>
+            "Откройте каждый коммит и дождитесь загрузки его изменений.",
+        "No local checkout to review." => "Нет локальной копии для проверки.",
+        "No local commits to push." => "Нет локальных коммитов для отправки.",
+        "Reading local commits…" => "Загрузка локальных коммитов…",
+        "Pushing the confirmed commit…" => "Отправка подтверждённого коммита…",
+        "The PR destination, revision or permissions changed. Refresh and review the commits again." =>
+            "Ветка назначения, версия PR или права изменились. Обновите PR и снова проверьте коммиты.",
+        "Local HEAD changed. Review the commits again before pushing." =>
+            "Локальный HEAD изменился. Снова проверьте коммиты перед Push.",
+        _ => message,
+    }
+}
+
+fn confirmation_text(count: usize) -> String {
+    if is_russian() {
+        let commits = plural(
+            count,
+            "commit",
+            "commits",
+            "локальный коммит",
+            "локальных коммита",
+            "локальных коммитов",
+        );
+        format!(
+            "Отправить в эту ветку {count} {commits}? Разрешён только Push без перезаписи истории."
+        )
+    } else {
+        format!("Push {count} local commit(s) to this branch? The push is fast-forward only.")
+    }
+}
 
 fn start(view: &mut ViewState, pr: &mut PRStore) {
     view.selected = None;
@@ -228,7 +280,10 @@ pub(crate) fn render(
                 .flex()
                 .flex_col()
                 .gap_1()
-                .child(format!("Destination  {repository} → {branch}"))
+                .child(format!(
+                    "{}  {repository} → {branch}",
+                    t("Destination", "Назначение")
+                ))
                 .child(
                     div()
                         .text_color(p.muted)
@@ -247,10 +302,7 @@ pub(crate) fn render(
                 body = body.child(changes(view, plan, &typography, p, cx));
             }
         } else {
-            body = body.child(div().child(format!(
-                "Push {} local commit(s) to this branch? The push is fast-forward only.",
-                plan.commits.len()
-            )));
+            body = body.child(div().child(confirmation_text(plan.commits.len())));
         }
     }
 
@@ -258,39 +310,47 @@ pub(crate) fn render(
     let running = pr.push_state.is_running();
     if !running || !view.sending {
         actions = actions.child(
-            control("push-close", "Close", ButtonKind::Normal, p).on_click(cx.listener(
-                |root, _, window, cx| {
+            control("push-close", t("Close", "Закрыть"), ButtonKind::Normal, p).on_click(
+                cx.listener(|root, _, window, cx| {
                     dismiss(&mut root.push, &mut root.state, window);
                     cx.notify();
-                },
-            )),
+                }),
+            ),
         );
     }
     if let Some(expected) = &view.confirmation {
         actions = actions.child(
-            control("push-back", "Back to changes", ButtonKind::Normal, p).on_click(cx.listener(
-                |root, _, _, cx| {
-                    root.push.confirmation = None;
-                    cx.notify();
-                },
-            )),
+            control(
+                "push-back",
+                t("Back to changes", "К изменениям"),
+                ButtonKind::Normal,
+                p,
+            )
+            .on_click(cx.listener(|root, _, _, cx| {
+                root.push.confirmation = None;
+                cx.notify();
+            })),
         );
         if reason.is_none() {
             let expected = expected.clone();
             actions = actions.child(
-                control("push-confirm", "Confirm push", ButtonKind::Primary, p).on_click(
-                    cx.listener(move |root, _, _, cx| {
-                        confirm(&mut root.push, &mut root.state, &expected);
-                        cx.notify();
-                    }),
-                ),
+                control(
+                    "push-confirm",
+                    t("Confirm push", "Подтвердить Push"),
+                    ButtonKind::Primary,
+                    p,
+                )
+                .on_click(cx.listener(move |root, _, _, cx| {
+                    confirm(&mut root.push, &mut root.state, &expected);
+                    cx.notify();
+                })),
             );
         }
     } else if reason.is_none() {
         actions = actions.child(
             control(
                 "push-continue",
-                "Continue to confirmation",
+                t("Continue to confirmation", "К подтверждению"),
                 ButtonKind::Primary,
                 p,
             )
@@ -315,23 +375,34 @@ pub(crate) fn render(
                 .is_some_and(|plan| has_bad_patch(plan) || !matches_destination(pr, plan)))
     {
         actions = actions.child(
-            control("push-retry", "Review latest commits", ButtonKind::Normal, p).on_click(
-                cx.listener(|root, _, _, cx| {
-                    if root.state.ui.show_push_sheet && root.state.current == root.push.opened_for {
-                        if let Some(pr) = root.state.current_pr_mut() {
-                            start(&mut root.push, pr);
-                        }
+            control(
+                "push-retry",
+                t("Review latest commits", "Проверить коммиты"),
+                ButtonKind::Normal,
+                p,
+            )
+            .on_click(cx.listener(|root, _, _, cx| {
+                if root.state.ui.show_push_sheet && root.state.current == root.push.opened_for {
+                    if let Some(pr) = root.state.current_pr_mut() {
+                        start(&mut root.push, pr);
                     }
-                    cx.notify();
-                }),
-            ),
+                }
+                cx.notify();
+            })),
         );
     }
 
     let status = match &pr.push_state {
         TaskState::Running(message) => Some((message.clone(), p.muted)),
         TaskState::Failed(error) => Some((error.clone(), p.danger)),
-        _ if pr.push_sent => Some(("The confirmed commits were pushed.".into(), p.text)),
+        _ if pr.push_sent => Some((
+            t(
+                "The confirmed commits were pushed.",
+                "Подтверждённые коммиты отправлены.",
+            )
+            .into(),
+            p.text,
+        )),
         _ => reason.map(|r| {
             (
                 r,
@@ -378,11 +449,15 @@ pub(crate) fn render(
                         div()
                             .text_xl()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child("Push fix commits"),
+                            .child(t("Push fix commits", "Отправить коммиты с правками")),
                     )
                     .child(body)
                     .when_some(status, |node, (message, color)| {
-                        node.child(div().text_color(color).child(message))
+                        node.child(
+                            div()
+                                .text_color(color)
+                                .child(status_text(&message).to_owned()),
+                        )
                     })
                     .child(actions),
             ),
@@ -456,7 +531,7 @@ fn changes(
         section = section.child(match plan.patches.get(&commit.sha) {
             Some(Some(Ok(diff))) if diff.is_empty() => div()
                 .text_color(p.muted)
-                .child("No file changes.")
+                .child(t("No file changes.", "Нет изменений в файлах."))
                 .into_any_element(),
             Some(Some(Ok(diff))) => div()
                 .id(SharedString::from(format!("push-patch-{}", commit.sha)))
@@ -477,7 +552,7 @@ fn changes(
                 .into_any_element(),
             _ => div()
                 .text_color(p.muted)
-                .child("Loading commit diff…")
+                .child(t("Loading commit diff…", "Загрузка изменений коммита…"))
                 .into_any_element(),
         });
     }

@@ -1,4 +1,7 @@
-use std::collections::{HashMap, HashSet};
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+};
 
 use gpui::{
     div, prelude::*, px, AnyElement, ClipboardItem, Context, Div, Entity, FontWeight, PromptLevel,
@@ -17,6 +20,7 @@ use crate::{
 
 use super::{
     controls::{button, ButtonKind, Palette},
+    i18n::{is_russian, plural, t},
     settings::font::CodeTypography,
     shell::ReviewBuddyWindow,
     text_editor::{TextEditor, TextEditorEvent},
@@ -143,7 +147,11 @@ fn suggestion_lines(store: &PRStore, thread: &ReviewThread) -> Vec<String> {
 }
 
 fn location(anchor: &CodeAnchor) -> String {
-    let side = if anchor.side == DiffSide::Left { "base" } else { "head" };
+    let side = if anchor.side == DiffSide::Left {
+        t("base", "база")
+    } else {
+        t("head", "версия PR")
+    };
     if anchor.is_multiline() {
         format!("{} · {side} {}–{}", anchor.path, anchor.start_line, anchor.end_line)
     } else {
@@ -198,9 +206,9 @@ fn thread_card(
         card(p).child(resolved_header(store, thread, true, p, cx))
     } else {
         let status = if thread.is_outdated {
-            "Outdated"
+            t("Outdated", "Устарело")
         } else {
-            "Open conversation"
+            t("Open conversation", "Открытое обсуждение")
         };
         card(p).child(div().text_color(p.muted).child(status))
     };
@@ -210,15 +218,28 @@ fn thread_card(
             .child(div().font_weight(FontWeight::SEMIBOLD).child(format!("@{}", comment.author)))
             .child(
                 div()
-                    .text_color(if comment.is_pending { p.accent } else { p.muted })
-                    .child(if comment.is_pending { "Pending review" } else { "Published" }),
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(format!("@{}", comment.author)),
+            )
+            .child(
+                div()
+                    .text_color(if comment.is_pending {
+                        p.accent
+                    } else {
+                        p.muted
+                    })
+                    .child(if comment.is_pending {
+                        t("Pending review", "Ревью не опубликовано")
+                    } else {
+                        t("Published", "Опубликовано")
+                    }),
             );
         let edit = store.composer_for_edit(&comment.id);
         if comment.viewer_did_author && edit.is_none() {
             let (thread_id, comment_id) = (thread.id.clone(), comment.id.clone());
             tools = tools.child(action(
                 "edit-comment",
-                "Edit",
+                t("Edit", "Изменить"),
                 ButtonKind::Normal,
                 p,
                 store,
@@ -246,7 +267,7 @@ fn thread_card(
             let (thread_id, comment_id) = (thread.id.clone(), comment.id.clone());
             tools = tools.child(action(
                 "delete-comment",
-                "Delete comment",
+                t("Delete comment", "Удалить комментарий"),
                 ButtonKind::Normal,
                 p,
                 store,
@@ -266,7 +287,12 @@ fn thread_card(
             ));
         }
         if let Some(url) = &comment.url {
-            tools = tools.child(copy_button("copy-comment-link", "Copy link", url, p));
+            tools = tools.child(copy_button(
+                "copy-comment-link",
+                t("Copy link", "Копировать ссылку"),
+                url,
+                p,
+            ));
         }
         let body = if let Some(edit) = edit {
             composer(view, store, edit, p, window, cx)
@@ -297,17 +323,25 @@ fn thread_card(
         let id = thread.id.clone();
         panel = panel.child(
             bar()
-                .child(action("reply", "Reply", ButtonKind::Normal, p, store, cx, move |store| {
-                    if store.threads.contains_key(&id) {
-                        store.start_reply(&id);
-                    }
-                }))
+                .child(action(
+                    "reply",
+                    t("Reply", "Ответить"),
+                    ButtonKind::Normal,
+                    p,
+                    store,
+                    cx,
+                    move |store| {
+                        if store.threads.contains_key(&id) {
+                            store.start_reply(&id);
+                        }
+                    },
+                ))
                 .when(!thread.is_pending(), |bar| {
                     let id = thread.id.clone();
                     let title = if thread.is_resolved {
-                        "Reopen conversation"
+                        t("Reopen conversation", "Возобновить обсуждение")
                     } else {
-                        "Resolve conversation"
+                        t("Resolve conversation", "Закрыть обсуждение")
                     };
                     bar.child(action(
                         "resolve",
@@ -341,7 +375,12 @@ fn resolved_header(
 ) -> impl IntoElement {
     let pr = store.pr_ref.clone();
     let id = thread.id.clone();
-    let label = if expanded { "Hide" } else { "Show" };
+    let disclosure = if expanded { "Hide" } else { "Show" };
+    let label = if expanded {
+        t("Hide", "Скрыть")
+    } else {
+        t("Show", "Показать")
+    };
     let excerpt = if expanded { None } else { thread_excerpt(thread) };
     div()
         .id(SharedString::from(format!("resolved-{}", thread.id)))
@@ -355,15 +394,30 @@ fn resolved_header(
         .when(!expanded, |row| {
             row.bg(p.panel).border_1().border_color(p.border).rounded_md()
         })
-        .child(div().flex_shrink_0().font_weight(FontWeight::SEMIBOLD).child("✓ Resolved"))
+        .child(
+            div()
+                .flex_shrink_0()
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(t("✓ Resolved", "✓ Закрыто")),
+        )
         .children(thread.is_outdated.then(|| {
-            div().flex_shrink_0().text_color(p.muted).child("Outdated")
+            div()
+                .flex_shrink_0()
+                .text_color(p.muted)
+                .child(t("Outdated", "Устарело"))
         }))
-        .child(div().flex_1().min_w_0().truncate().text_color(p.muted).children(excerpt))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_color(p.muted)
+                .children(excerpt),
+        )
         .child(
             div()
                 .id("disclose-resolved")
-                .debug_selector(|| format!("resolved-{label}-{}", thread.id))
+                .debug_selector(|| format!("resolved-{disclosure}-{}", thread.id))
                 .tab_index(0)
                 .cursor_pointer()
                 .flex_shrink_0()
@@ -462,16 +516,16 @@ fn composer(
     let edit = matches!(draft.kind, ComposerKind::Edit { .. });
     let pending = store.pending_review_id.is_some();
     let primary_label = if edit {
-        "Update comment"
+        t("Update comment", "Обновить комментарий")
     } else if pending {
-        "Add to pending review"
+        t("Add to pending review", "Добавить в ревью")
     } else {
-        "Start pending review"
+        t("Start pending review", "Начать ревью")
     };
     let label = match &draft.kind {
         ComposerKind::NewThread(anchor) => location(anchor),
-        ComposerKind::Reply { .. } => "Reply".into(),
-        ComposerKind::Edit { .. } => "Edit comment".into(),
+        ComposerKind::Reply { .. } => t("Reply", "Ответить").into(),
+        ComposerKind::Edit { .. } => t("Edit comment", "Изменить комментарий").into(),
     };
     let mut tools = bar();
     if can_submit {
@@ -491,7 +545,7 @@ fn composer(
             let target = id.clone();
             tools = tools.child(action(
                 "publish-single",
-                "Publish comment now",
+                t("Publish comment now", "Опубликовать сразу"),
                 ButtonKind::Normal,
                 p,
                 store,
@@ -509,25 +563,30 @@ fn composer(
             let suggestion = MarkdownParser::suggestion_template(&draft.anchor_lines);
             let editor = editor.clone();
             tools = tools.child(
-                button("insert-suggestion", "Insert suggestion", ButtonKind::Normal, p)
-                    .debug_selector(|| "insert-suggestion".into())
-                    .on_click(move |_, window, cx| {
-                        editor.update(cx, |editor, cx| {
-                            // A fenced block must start on its own line. Preserve the existing draft and anchor text verbatim.
-                            let mut value = editor.value().to_owned();
-                            if !value.is_empty() && !value.ends_with('\n') {
-                                value.push('\n');
-                            }
-                            editor.set_value("", cx);
-                            editor.insert(&(value + &suggestion), window, cx);
-                            editor.focus(window, cx);
-                        })
-                    }),
+                button(
+                    "insert-suggestion",
+                    t("Insert suggestion", "Вставить шаблон правки"),
+                    ButtonKind::Normal,
+                    p,
+                )
+                .debug_selector(|| "insert-suggestion".into())
+                .on_click(move |_, window, cx| {
+                    editor.update(cx, |editor, cx| {
+                        // A fenced block must start on its own line. Preserve the existing draft and anchor text verbatim.
+                        let mut value = editor.value().to_owned();
+                        if !value.is_empty() && !value.ends_with('\n') {
+                            value.push('\n');
+                        }
+                        editor.set_value("", cx);
+                        editor.insert(&(value + &suggestion), window, cx);
+                        editor.focus(window, cx);
+                    })
+                }),
             );
         }
         tools = tools.child(action(
             "cancel-composer",
-            "Discard draft",
+            t("Discard draft", "Удалить черновик"),
             ButtonKind::Normal,
             p,
             store,
@@ -537,26 +596,107 @@ fn composer(
     }
     stack()
         .id(SharedString::from(draft.id.clone()))
-        .child(div().text_color(p.muted).child(format!("Local draft · {label}")))
+        .child(div().text_color(p.muted).child(format!(
+            "{} · {label}",
+            t("Local draft", "Локальный черновик")
+        )))
         .when_some(draft.origin.clone(), |panel, origin| {
+            let origin = if let Some(source) = origin.strip_prefix("Drafted from Discuss · ") {
+                format!(
+                    "{}{source}",
+                    t("Drafted from Discuss · ", "Черновик из обсуждения · ")
+                )
+            } else if origin == "From AI pre-review" {
+                t("From AI pre-review", "Из предварительной проверки AI").to_owned()
+            } else {
+                origin
+            };
             panel.child(div().text_color(p.muted).child(origin))
         })
         .when(stale, |panel| {
-            panel.child(
-                div()
-                    .text_color(p.danger)
-                    .child("Stale draft. Copy its text to a new draft after checking the diff."),
-            )
+            panel.child(div().text_color(p.danger).child(t(
+                "Stale draft. Copy its text to a new draft after checking the diff.",
+                "Черновик устарел. Проверьте изменения и скопируйте текст в новый черновик.",
+            )))
         })
         .child(editor)
         .when(draft.is_submitting, |panel| {
-            panel.child(div().text_color(p.accent).child("Sending to GitHub…"))
+            panel.child(
+                div()
+                    .text_color(p.accent)
+                    .child(t("Sending to GitHub…", "Отправка на GitHub…")),
+            )
         })
         .when_some(draft.error.clone(), |panel, error| {
-            panel.child(div().text_color(p.danger).child(error))
+            panel.child(
+                div()
+                    .text_color(p.danger)
+                    .child(review_message(&error).into_owned()),
+            )
         })
         .child(tools)
         .into_any_element()
+}
+
+fn review_event_title(event: ReviewEvent) -> &'static str {
+    t(
+        event.title(),
+        match event {
+            ReviewEvent::Comment => "Комментарий",
+            ReviewEvent::Approve => "Одобрить",
+            ReviewEvent::RequestChanges => "Запросить правки",
+        },
+    )
+}
+
+fn review_message(message: &str) -> Cow<'_, str> {
+    if !is_russian() {
+        return message.into();
+    }
+    match message {
+        "Submitting…" => "Публикация ревью…",
+        "Discarding…" => "Удаление ревью…",
+        "Approved ✓" => "Одобрено ✓",
+        "Review submitted" => "Ревью опубликовано",
+        "Refresh the pull request before submitting a review." =>
+            "Обновите PR перед публикацией ревью.",
+        "The pending review belongs to an older or unknown revision. Copy its text before discarding it." =>
+            "Неопубликованное ревью относится к старой или неизвестной версии. Скопируйте текст перед удалением.",
+        "The review text belongs to an older revision. Copy it into a new review after checking the diff." =>
+            "Текст ревью относится к старой версии. Проверьте изменения и скопируйте текст в новое ревью.",
+        "This draft or pending review is from an older or unknown revision. Refresh before publishing." =>
+            "Черновик или неопубликованное ревью относится к старой или неизвестной версии. Обновите PR перед публикацией.",
+        _ => {
+            if let Some(raw) = message.strip_prefix("Couldn't discard review: ") {
+                return format!("Не удалось удалить ревью. {raw}").into();
+            }
+            message
+        }
+    }.into()
+}
+
+fn review_counts(pending: usize, drafts: usize) -> String {
+    if is_russian() {
+        let comments = plural(
+            pending,
+            "comment",
+            "comments",
+            "комментарий",
+            "комментария",
+            "комментариев",
+        );
+        let local = plural(
+            drafts,
+            "draft",
+            "drafts",
+            "локальный черновик",
+            "локальных черновика",
+            "локальных черновиков",
+        );
+        format!("Не опубликовано на GitHub · {pending} {comments}. Вне ревью · {drafts} {local}.")
+    } else {
+        format!("{pending} pending on GitHub · {drafts} local drafts not included")
+    }
 }
 
 fn selected_event(store: &PRStore) -> ReviewEvent {
@@ -636,7 +776,11 @@ pub(crate) fn render(
     let own = store.detail.as_ref().is_some_and(|d| d.author == d.viewer_login);
     let mut choices = bar();
     if store.review_mutation_running() {
-        choices = choices.child(div().text_color(p.muted).child(selected_event(store).title()));
+        choices = choices.child(
+            div()
+                .text_color(p.muted)
+                .child(review_event_title(selected_event(store))),
+        );
     } else {
         for event in ReviewEvent::ALL {
             if event != ReviewEvent::Comment && own {
@@ -649,7 +793,7 @@ pub(crate) fn render(
             };
             choices = choices.child(action(
                 event.as_str(),
-                event.title(),
+                review_event_title(event),
                 kind,
                 p,
                 store,
@@ -663,8 +807,8 @@ pub(crate) fn render(
             ));
         }
     }
-    let mut controls =
-        bar().child(button("close-review", "Close", ButtonKind::Normal, p).on_click(cx.listener(
+    let mut controls = bar().child(
+        button("close-review", t("Close", "Закрыть"), ButtonKind::Normal, p).on_click(cx.listener(
             |root, _, _, cx| {
                 root.state.ui.show_submit_review = false;
                 cx.notify();
@@ -674,7 +818,7 @@ pub(crate) fn render(
         controls = controls
             .child(action(
                 "submit-review",
-                "Publish review",
+                t("Publish review", "Опубликовать ревью"),
                 ButtonKind::Primary,
                 p,
                 store,
@@ -688,26 +832,50 @@ pub(crate) fn render(
     {
         controls = controls.child(discard_button(store, p, cx));
     }
-    let count = store.pending_comment_count();
     let mut panel = card(p)
-        .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child("Finish your review"))
-        .child(div().text_color(p.muted).child(format!(
-            "{count} pending on GitHub · {} local drafts not included",
-            store.composers.len()
+        .child(
+            div()
+                .text_lg()
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(t("Finish your review", "Завершить ревью")),
+        )
+        .child(div().text_color(p.muted).child(review_counts(
+            store.pending_comment_count(),
+            store.composers.len(),
         )))
-        .child(div().text_color(p.muted).child("Review summary (Markdown)"))
+        .child(
+            div()
+                .text_color(p.muted)
+                .child(t("Review summary (Markdown)", "Итог ревью (Markdown)")),
+        )
         .child(slot.editor.clone())
         .child(choices)
         .when_some(store.review_publish_problem(), |panel, error| {
-            panel.child(div().text_color(p.danger).child(error))
+            panel.child(
+                div()
+                    .text_color(p.danger)
+                    .child(review_message(error).into_owned()),
+            )
         });
     panel = match &store.submit_state {
-        TaskState::Running(reason) => panel.child(div().text_color(p.accent).child(reason.clone())),
-        TaskState::Failed(error) => panel.child(div().text_color(p.danger).child(error.clone())),
+        TaskState::Running(reason) => panel.child(
+            div()
+                .text_color(p.accent)
+                .child(review_message(reason).into_owned()),
+        ),
+        TaskState::Failed(error) => panel.child(
+            div()
+                .text_color(p.danger)
+                .child(review_message(error).into_owned()),
+        ),
         _ => panel,
     };
     if let Some(banner) = &store.banner {
-        panel = panel.child(div().text_color(p.muted).child(banner.clone()));
+        panel = panel.child(
+            div()
+                .text_color(p.muted)
+                .child(review_message(banner).into_owned()),
+        );
     }
     div()
         .id("finish-review")
@@ -723,18 +891,23 @@ fn discard_button(store: &PRStore, p: Palette, cx: &Context<ReviewBuddyWindow>) 
     let pending = store.pending_review_id.clone();
     let saved_body = store.review_body.clone();
     let (label, detail) = if pending.is_some() {
-        ("Discard pending review", "This deletes the pending comments on GitHub. Your local text and unsent drafts stay here.")
+        (t("Discard pending review", "Удалить черновик ревью"), t("This deletes the pending comments on GitHub. Your local text and unsent drafts stay here.", "Это удалит неопубликованные комментарии на GitHub. Локальный текст и неотправленные черновики сохранятся."))
     } else {
         (
-            "Discard review summary",
-            "This deletes the local review summary. Your unsent inline drafts stay here.",
+            t("Discard review summary", "Удалить итог ревью"),
+            t("This deletes the local review summary. Your unsent inline drafts stay here.", "Это удалит локальный итог ревью. Неотправленные черновики в строках кода сохранятся."),
         )
     };
     button("discard-review", label, ButtonKind::Normal, p)
         .debug_selector(|| "discard-review".into())
         .on_click(cx.listener(move |_, _, window, cx| {
-            let answer =
-                window.prompt(PromptLevel::Warning, label, Some(detail), &["Cancel", label], cx);
+            let answer = window.prompt(
+                PromptLevel::Warning,
+                label,
+                Some(detail),
+                &[t("Cancel", "Отмена"), label],
+                cx,
+            );
             let (pr, pending, saved_body) = (pr.clone(), pending.clone(), saved_body.clone());
             cx.spawn(async move |root, cx| {
                 if !matches!(answer.await, Ok(1)) {
@@ -773,10 +946,17 @@ fn draft_list(
     for thread in pending {
         let anchor = thread_anchor(thread);
         for comment in thread.comments.iter().filter(|c| c.is_pending) {
-            let has_location =
-                store.diff.as_ref().is_some_and(|diff| diff.file_index(&thread.path).is_some());
-            let row =
-                draft_row(p, "Pending on GitHub", &thread.path, anchor.as_ref(), &comment.body);
+            let has_location = store
+                .diff
+                .as_ref()
+                .is_some_and(|diff| diff.file_index(&thread.path).is_some());
+            let row = draft_row(
+                p,
+                t("Pending on GitHub", "Не опубликовано на GitHub"),
+                &thread.path,
+                anchor.as_ref(),
+                &comment.body,
+            );
             let row = row.id(SharedString::from(comment.id.clone())).child(
                 bar()
                     .when(has_location, |tools| {
@@ -789,7 +969,12 @@ fn draft_list(
                             cx,
                         ))
                     })
-                    .child(copy_button("copy-pending", "Copy comment", &comment.body, p)),
+                    .child(copy_button(
+                        "copy-pending",
+                        t("Copy comment", "Копировать комментарий"),
+                        &comment.body,
+                        p,
+                    )),
             );
             rows = rows.child(row);
         }
@@ -801,22 +986,33 @@ fn draft_list(
     });
     for draft in local {
         let (thread_id, kind) = match &draft.kind {
-            ComposerKind::NewThread(_) => (&draft.id, "Local comment"),
-            ComposerKind::Reply { thread_id } => (thread_id, "Local reply"),
-            ComposerKind::Edit { thread_id, .. } => (thread_id, "Local edit"),
+            ComposerKind::NewThread(_) => (&draft.id, t("Local comment", "Локальный комментарий")),
+            ComposerKind::Reply { thread_id } => (thread_id, t("Local reply", "Локальный ответ")),
+            ComposerKind::Edit { thread_id, .. } => {
+                (thread_id, t("Local edit", "Локальная правка"))
+            }
         };
         let thread = store.threads.get(thread_id);
         let anchor = draft.anchor().cloned().or_else(|| thread.and_then(thread_anchor));
         let detached = store.detached_draft(draft);
         let status = if store.draft_is_stale(draft) {
-            "Stale draft · older or unknown revision"
+            t(
+                "Stale draft · older or unknown revision",
+                "Устаревший черновик · версия старая или неизвестна",
+            )
         } else if detached {
-            "Detached draft · no current location"
+            t(
+                "Detached draft · no current location",
+                "Черновик без привязки · нет строки в текущей версии",
+            )
         } else {
             kind
         };
         let target = draft.id.clone();
-        let path = thread.map_or("Location unavailable", |thread| thread.path.as_str());
+        let path = thread.map_or(
+            t("Location unavailable", "Место недоступно"),
+            |thread| thread.path.as_str(),
+        );
         let mut row = draft_row(p, status, path, anchor.as_ref(), &draft.text)
             .id(SharedString::from(draft.id.clone()));
         if let Some(first) = draft.anchor_lines.first() {
@@ -839,7 +1035,11 @@ fn draft_list(
             }
         }
         if let Some(error) = &draft.error {
-            row = row.child(div().text_color(p.danger).child(error.clone()));
+            row = row.child(
+                div()
+                    .text_color(p.danger)
+                    .child(review_message(error).into_owned()),
+            );
         }
         let jumpable = !detached
             && anchor.as_ref().is_some_and(|a| {
@@ -850,11 +1050,16 @@ fn draft_list(
                 .when(jumpable, |tools| {
                     tools.child(jump_button(store, anchor, thread_id.clone(), true, p, cx))
                 })
-                .child(copy_button("copy-local", "Copy draft", &draft.text, p))
+                .child(copy_button(
+                    "copy-local",
+                    t("Copy draft", "Копировать черновик"),
+                    &draft.text,
+                    p,
+                ))
                 .when(!draft.is_submitting, |tools| {
                     tools.child(action(
                         "discard-local",
-                        "Discard draft",
+                        t("Discard draft", "Удалить черновик"),
                         ButtonKind::Normal,
                         p,
                         store,
@@ -886,7 +1091,7 @@ fn draft_row(
         )
         .child(div().text_color(p.muted).child(status.to_owned()))
         .child(div().child(if text.is_empty() {
-            "Empty draft".to_owned()
+            t("Empty draft", "Пустой черновик").to_owned()
         } else {
             text.to_owned()
         }))
@@ -901,21 +1106,25 @@ fn jump_button(
     cx: &Context<ReviewBuddyWindow>,
 ) -> Stateful<Div> {
     let pr = store.pr_ref.clone();
-    button("review-jump", "Go to diff", ButtonKind::Normal, p).on_click(cx.listener(
-        move |root, _, _, cx| {
-            if let Some(store) = active_store(&mut root.state, &pr) {
-                if let Some(anchor) = &anchor {
-                    store.scroll_to_anchor(anchor);
-                }
-                store.scroll_to_block(&id);
-                if draft {
-                    if let Some(composer) = store.composers.get_mut(&id) {
-                        composer.wants_focus = true;
-                    }
-                }
-                root.state.ui.show_submit_review = false;
-                cx.notify();
+    button(
+        "review-jump",
+        t("Go to diff", "К изменениям"),
+        ButtonKind::Normal,
+        p,
+    )
+    .on_click(cx.listener(move |root, _, _, cx| {
+        if let Some(store) = active_store(&mut root.state, &pr) {
+            if let Some(anchor) = &anchor {
+                store.scroll_to_anchor(anchor);
             }
-        },
-    ))
+            store.scroll_to_block(&id);
+            if draft {
+                if let Some(composer) = store.composers.get_mut(&id) {
+                    composer.wants_focus = true;
+                }
+            }
+            root.state.ui.show_submit_review = false;
+            cx.notify();
+        }
+    }))
 }

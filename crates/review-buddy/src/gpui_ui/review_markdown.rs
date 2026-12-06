@@ -12,7 +12,7 @@ use review_buddy_core::{
     review::markdown::{MarkdownBlock, MarkdownParser},
 };
 
-use super::super::{controls::Palette, settings::font::CodeTypography};
+use super::super::{controls::Palette, i18n::t, settings::font::CodeTypography};
 
 pub(crate) fn render(
     text: &str,
@@ -161,13 +161,16 @@ fn suggestion(
                 .py_1()
                 .bg(p.panel)
                 .font_weight(FontWeight::SEMIBOLD)
-                .child("Suggested change"),
+                .child(t("Suggested change", "Предложенная правка")),
         )
         .when(original.is_empty(), |view| {
             let label = if replacement.is_empty() {
-                "Delete original lines · original lines unavailable"
+                t(
+                    "Delete original lines · original lines unavailable",
+                    "Удаление строк · исходные строки недоступны",
+                )
             } else {
-                "Original lines unavailable"
+                t("Original lines unavailable", "Исходные строки недоступны")
             };
             view.child(div().px(px(8.)).text_color(p.muted).child(label))
         })

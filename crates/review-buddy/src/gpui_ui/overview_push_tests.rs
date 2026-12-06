@@ -1,6 +1,7 @@
 use std::sync::mpsc::Receiver;
 
-use gpui::{px, Entity, Modifiers, TestAppContext, VisualTestContext};
+use gpui::{px, size, Entity, Modifiers, TestAppContext, VisualTestContext};
+use review_buddy_core::language::{InterfaceLanguage, Language};
 use review_buddy_core::models::{
     CheckState, MergeCheck, MergeMethod, PRMergeStatus, ReviewComment, ReviewThread,
 };
@@ -46,6 +47,8 @@ fn click(cx: &mut VisualTestContext, id: &'static str) {
         bounds.size.width > px(0.) && bounds.size.height > px(0.),
         "empty {id}"
     );
+    let width = cx.update(|window, _| window.viewport_size().width);
+    assert!(bounds.right() <= width, "{id} overflows {width:?}: {bounds:?}");
     cx.simulate_mouse_move(bounds.center(), None, Modifiers::none());
     cx.simulate_click(bounds.center(), Modifiers::none());
     cx.run_until_parked();
@@ -73,6 +76,15 @@ fn drain(root: &Entity<ReviewBuddyWindow>, cx: &mut VisualTestContext, jobs: &Re
 fn push_requires_all_diffs_and_confirms_only_the_current_fork_branch_and_sha(
     cx: &mut TestAppContext,
 ) {
+    exercise_push(cx, InterfaceLanguage::English);
+}
+
+#[gpui::test]
+fn russian_push_keeps_confirmation_and_exact_destination_at_narrow_width(cx: &mut TestAppContext) {
+    exercise_push(cx, InterfaceLanguage::Russian);
+}
+
+fn exercise_push(cx: &mut TestAppContext, language: InterfaceLanguage) {
     const FIRST: &str = "1111111111111111111111111111111111111111";
     const SECOND: &str = "2222222222222222222222222222222222222222";
     const THIRD: &str = "3333333333333333333333333333333333333333";
@@ -80,6 +92,10 @@ fn push_requires_all_diffs_and_confirms_only_the_current_fork_branch_and_sha(
     const THIRD_BUTTON: &str = "push-commit-3333333333333333333333333333333333333333";
 
     let mut fixture = Harness::new();
+    fixture
+        .services
+        .update_settings(|settings| settings.interface_language = language);
+    crate::gpui_ui::i18n::set_language(language.resolve());
     fixture.demo.set_detail(|d| {
         d.head_repo_name_with_owner = Some("author/fork".into());
         d.head_ref_name = "feature/confirmed".into();
@@ -97,6 +113,14 @@ fn push_requires_all_diffs_and_confirms_only_the_current_fork_branch_and_sha(
     ]);
     fixture.app.ui.show_push_sheet = true;
     let (root, cx, jobs, _wake) = show(cx, &mut fixture);
+    if language == InterfaceLanguage::Russian {
+        cx.simulate_resize(size(px(420.), px(720.)));
+        assert_eq!(
+            super::super::push::status_text("Reading local commits…"),
+            "Загрузка локальных коммитов…"
+        );
+        assert_eq!(super::super::push::status_text("cannot read patch"), "cannot read patch");
+    }
     drain(&root, cx, jobs);
     assert!(cx.debug_bounds("push-continue").is_none());
     root.read_with(cx, |root, _| {
@@ -205,16 +229,28 @@ fn push_requires_all_diffs_and_confirms_only_the_current_fork_branch_and_sha(
     root.read_with(cx, |root, _| {
         assert!(root.state.current_pr().unwrap().push_sent)
     });
+    crate::gpui_ui::i18n::set_language(Language::English);
 }
 
 #[gpui::test]
 fn overview_checks_permissions_preserves_review_on_failure_and_jumps_to_lines(
     cx: &mut TestAppContext,
 ) {
+    exercise_overview(cx, InterfaceLanguage::English);
+}
+
+#[gpui::test]
+fn russian_overview_checks_keep_links_and_merge_guards(cx: &mut TestAppContext) {
+    exercise_overview(cx, InterfaceLanguage::Russian);
+}
+
+fn exercise_overview(cx: &mut TestAppContext, language: InterfaceLanguage) {
     let mut fixture = Harness::with(Opts {
         threads_every: 0,
         ..Default::default()
     });
+    fixture.services.update_settings(|settings| settings.interface_language = language);
+    crate::gpui_ui::i18n::set_language(language.resolve());
     fixture.demo.set_detail(|detail| {
         detail.viewer_can_push = true;
         detail.body = "A real description with a [link](https://example.test/guide).".into();
@@ -256,6 +292,10 @@ fn overview_checks_permissions_preserves_review_on_failure_and_jumps_to_lines(
     let demo = fixture.demo.clone();
     let opened = cx.clone();
     let (root, cx, jobs, _wake) = show(cx, &mut fixture);
+    if language == InterfaceLanguage::Russian {
+        cx.simulate_resize(size(px(520.), px(900.)));
+        assert_eq!(super::individual_check_label("FAILURE"), "Не пройдено");
+    }
     draw(cx);
     assert!(cx.debug_bounds("overview-merge-start").is_none());
     assert!(cx.debug_bounds("overview-merge-bypass").is_none());
@@ -383,6 +423,7 @@ fn overview_checks_permissions_preserves_review_on_failure_and_jumps_to_lines(
         demo.calls().iter().filter(|c| *c == "merge:SQUASH").count(),
         1
     );
+    crate::gpui_ui::i18n::set_language(Language::English);
 }
 
 #[gpui::test]
