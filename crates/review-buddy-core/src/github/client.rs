@@ -9,6 +9,7 @@ use serde::de::{DeserializeOwned, IgnoredAny};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
+use super::markdown_media::{media_agent, read_media_body, RepositoryImage, MEDIA_TIMEOUT};
 use super::queries::{self as q, GraphQLErrorDTO};
 use crate::git::process::{CommandRunning, ProcessRunner, ToolLocator};
 use crate::models::{
@@ -28,6 +29,8 @@ pub struct HttpRequest {
     pub headers: Vec<(String, String)>,
     pub body: Option<Vec<u8>>,
     pub timeout: Duration,
+    /// Media requests disable redirects and bound the response before buffering.
+    pub bounded_media: bool,
 }
 
 impl HttpRequest {
@@ -52,11 +55,12 @@ pub trait HttpTransport: Send + Sync {
 /// The real transport, over `ureq`. It keeps no HTTP cache, so a diff right after a push is fresh.
 pub struct UreqTransport {
     agent: ureq::Agent,
+    media_agent: ureq::Agent,
 }
 
 impl UreqTransport {
     pub fn new() -> Self {
-        UreqTransport { agent: ureq::AgentBuilder::new().build() }
+        UreqTransport { agent: ureq::AgentBuilder::new().build(), media_agent: media_agent() }
     }
 }
 
@@ -68,7 +72,8 @@ impl Default for UreqTransport {
 
 impl HttpTransport for UreqTransport {
     fn send(&self, request: HttpRequest) -> Result<HttpResponse, String> {
-        let mut r = self.agent.request(&request.method, &request.url).timeout(request.timeout);
+        let agent = if request.bounded_media { &self.media_agent } else { &self.agent };
+        let mut r = agent.request(&request.method, &request.url).timeout(request.timeout);
         for (k, v) in &request.headers {
             r = r.set(k, v);
         }
@@ -79,11 +84,18 @@ impl HttpTransport for UreqTransport {
         let resp = match result {
             Ok(resp) => resp,
             Err(ureq::Error::Status(_, resp)) => resp,
+            Err(ureq::Error::Transport(_)) if request.bounded_media => return Err("Image request failed".into()),
             Err(ureq::Error::Transport(t)) => return Err(t.to_string()),
         };
         let status = resp.status();
         let mut body = Vec::new();
-        resp.into_reader().read_to_end(&mut body).map_err(|e| e.to_string())?;
+        if request.bounded_media {
+            if status == 200 {
+                body = read_media_body(resp).ok_or("Image response was unavailable or too large")?;
+            }
+        } else {
+            resp.into_reader().read_to_end(&mut body).map_err(|e| e.to_string())?;
+        }
         Ok(HttpResponse { status, body })
     }
 }
@@ -264,6 +276,10 @@ pub trait GitHubAPI: Send + Sync {
     fn revision(&self, pr: &PRRef) -> GitHubResult<ReviewRevision>;
     /// Raw file contents at `git_ref` (for expanding diff context).
     fn file_contents(&self, owner: &str, repo: &str, path: &str, git_ref: &str) -> GitHubResult<Vec<u8>>;
+    /// A bounded, non-redirecting Contents read for an image already scoped to a PR.
+    fn markdown_image(&self, _image: &RepositoryImage) -> GitHubResult<Vec<u8>> {
+        Err(GitHubError::NotFound)
+    }
     /// Confirms Contents Read access to a specific commit, not just access to PR metadata.
     fn confirm_contents_access(&self, owner: &str, repo: &str, commit_oid: &str) -> GitHubResult<()>;
     /// Starts a pending review; returns its node id.
@@ -391,6 +407,7 @@ impl GitHubClient {
             ],
             body: None,
             timeout: Duration::from_secs(60),
+            bounded_media: false,
         })
     }
 
@@ -676,6 +693,27 @@ impl GitHubAPI for GitHubClient {
         let resp = self.send(self.request("GET", url, "application/vnd.github.raw+json")?)?;
         match resp.status {
             200 => Ok(resp.body),
+            404 => Err(GitHubError::NotFound),
+            code => Err(GitHubError::Http(code, String::new())),
+        }
+    }
+
+    fn markdown_image(&self, image: &RepositoryImage) -> GitHubResult<Vec<u8>> {
+        if self.api_base != "https://api.github.com" {
+            return Err(GitHubError::InvalidResponse);
+        }
+        let (owner, repo, path, oid) = image.parts();
+        let url = format!("{}?ref={oid}", self.url(&format!("repos/{owner}/{repo}/contents/{path}")));
+        let mut request = self.request("GET", url, "application/vnd.github.raw+json")?;
+        request.timeout = MEDIA_TIMEOUT;
+        request.bounded_media = true;
+        let response = self.send(request)?;
+        match response.status {
+            200 => Ok(response.body),
+            401 => {
+                self.tokens.invalidate();
+                Err(GitHubError::NotAuthenticated)
+            }
             404 => Err(GitHubError::NotFound),
             code => Err(GitHubError::Http(code, String::new())),
         }

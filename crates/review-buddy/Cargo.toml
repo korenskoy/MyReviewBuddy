@@ -6,7 +6,7 @@ edition.workspace = true
 [features]
 default = ["gpui-ui"]
 egui-ui = ["dep:eframe", "dep:egui", "dep:fontdb", "dep:image", "dep:png", "dep:skrifa"]
-gpui-ui = ["dep:gpui", "dep:async-channel", "dep:fontdb", "dep:skrifa", "dep:tempfile", "dep:unicode-segmentation"]
+gpui-ui = ["dep:gpui", "dep:async-channel", "dep:fontdb", "dep:image", "dep:skrifa", "dep:tempfile", "dep:unicode-segmentation"]
 gpui-test-support = ["gpui-ui", "gpui/test-support"]
 
 [dependencies]
