@@ -5,7 +5,6 @@ use super::{ButtonKind, Palette, ReviewBuddyWindow};
 use crate::gpui_ui::{
     controls::button,
     i18n::{plural, t},
-    review::markdown,
     settings::font::CodeTypography,
 };
 
@@ -428,34 +427,35 @@ impl ReviewBuddyWindow {
     ) -> Option<Div> {
         let pr = self.state.current_pr()?;
         let detail = pr.detail.as_ref()?;
-        let description = self.description_open && !detail.body.trim().is_empty();
+        let description = self.description.as_ref()
+            .filter(|_| self.description_open && !detail.body.trim().is_empty());
         let summary = self.ai.summary_open();
-        if !description && !summary {
+        if description.is_none() && !summary {
             return None;
         }
         // Share one height budget. Opening both disclosures still leaves the diff most of the window.
         let cap = (window.viewport_size().height * 0.4).min(px(440.));
-        let cap = if description && summary {
+        let cap = if description.is_some() && summary {
             (cap - px(8.)) / 2.
         } else {
             cap
         };
         let mut panel = div().flex().flex_col().flex_none().gap_2().px_3().py_2();
-        if description {
+        if let Some(description) = description {
             let code = CodeTypography::from_settings(&pr.services.settings(), window);
             panel = panel.child(
                 div()
                     .id("pr-description-body")
                     .debug_selector(|| "pr-description-body".into())
                     .max_h(cap)
+                    .w_full()
                     .min_w_0()
                     .overflow_y_scroll()
                     .rounded_md()
                     .border_1()
                     .border_color(p.border)
                     .p_2()
-                    .child(markdown::render_selectable(
-                        &detail.body,
+                    .child(description.render(
                         p,
                         &code,
                         window,

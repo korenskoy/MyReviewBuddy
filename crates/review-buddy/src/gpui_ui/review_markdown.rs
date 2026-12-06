@@ -1,20 +1,28 @@
-use std::ops::Range;
+use std::{cell::RefCell, collections::HashMap, ops::Range, rc::Rc, sync::Arc};
 
 use gpui::{
     div, prelude::*, px, rgb, AnyElement, Div, ElementId, FontStyle, FontWeight, HighlightStyle,
-    InteractiveText, SharedString, StrikethroughStyle, StyledText, TextStyle, UnderlineStyle, Window,
+    InteractiveText, SharedString, StrikethroughStyle, StyledText, TextAlign, TextStyle,
+    UnderlineStyle, Window,
 };
 use review_buddy_core::{
+    github::client::GitHubAPI,
     highlight::{
         language::{LanguageRegistry, LanguageSpec},
         lexer::{LexState, Lexer, TokenKind},
     },
-    review::markdown::{MarkdownBlock, MarkdownParser},
+    models::ReviewRevision,
+    review::markdown::{
+        inline_images, MarkdownBlock, MarkdownParser, MarkdownTable, TableAlignment,
+    },
+    PRDetail, PRRef,
 };
 
 use super::super::{
     controls::Palette,
     i18n::t,
+    markdown_layout,
+    markdown_media::MarkdownMedia,
     selectable_text::{Document, Link},
     settings::font::CodeTypography,
 };
@@ -35,9 +43,15 @@ pub(super) fn render_with_anchor(
     window: &Window,
     original: &[String],
 ) -> AnyElement {
-    let style = TextStyle { color: palette.text.into(), ..window.text_style() };
-    blocks(&MarkdownParser::parse(text), &style, palette, code, original, &mut None, "")
-        .into_any_element()
+    Renderer {
+        palette,
+        code,
+        original,
+        document: None,
+        description: None,
+    }
+    .render(text, window, "")
+    .into_any_element()
 }
 
 pub(crate) fn render_selectable(
@@ -59,122 +73,422 @@ pub(in super::super) fn append_selectable(
     window: &Window,
     document: &mut Document,
 ) -> Div {
-    let style = TextStyle { color: palette.text.into(), ..window.text_style() };
-    blocks(&MarkdownParser::parse(text), &style, palette, code, &[], &mut Some(document), "\n\n")
+    Renderer {
+        palette,
+        code,
+        original: &[],
+        document: Some(document),
+        description: None,
+    }
+    .render(text, window, "\n\n")
 }
 
-fn blocks(
-    content: &[MarkdownBlock],
-    style: &TextStyle,
-    p: Palette,
-    code: &CodeTypography,
-    original: &[String],
-    document: &mut Option<&mut Document>,
-    first_separator: &str,
-) -> Div {
-    div()
-        .min_w_0()
-        .flex()
-        .flex_col()
-        .gap_1()
-        .children(content.iter().enumerate().map(|(i, block)| {
-            let separator = if i == 0 { first_separator } else { "\n\n" };
-            div().id(ElementId::named_usize("markdown-block", i)).min_w_0().child(match block {
-                MarkdownBlock::Paragraph(text) => {
-                    inline("paragraph", text, style, p, code, document, separator)
-                }
-                MarkdownBlock::Heading { level, text } => div()
-                    .text_size(px(if *level == 1 { 18. } else { 15. }))
-                    .child(inline(
-                        "heading",
+type Disclosures = Rc<RefCell<HashMap<Vec<usize>, bool>>>;
+
+pub(crate) struct Description {
+    pr: PRRef,
+    revision: ReviewRevision,
+    head_repo: Option<String>,
+    github: Arc<dyn GitHubAPI>,
+    body: String,
+    media: MarkdownMedia,
+    issue_base: Option<String>,
+    disclosures: Disclosures,
+}
+
+impl Description {
+    pub(crate) fn update(slot: &mut Option<Self>, detail: &PRDetail, github: &Arc<dyn GitHubAPI>) {
+        if let Some(current) = slot.as_mut().filter(|current| {
+            current.pr == detail.pr_ref
+                && current.revision.base_oid == detail.base_oid
+                && current.revision.head_oid == detail.head_oid
+                && current.head_repo == detail.head_repo_name_with_owner
+                && Arc::ptr_eq(&current.github, github)
+        }) {
+            if current.body != detail.body {
+                current.body.clone_from(&detail.body);
+                current.disclosures.borrow_mut().clear();
+            }
+            return;
+        }
+        let pr = &detail.pr_ref;
+        let github = github.clone();
+        let issue_base = (!pr.owner.is_empty()
+            && pr
+                .owner
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            && !matches!(pr.repo.as_str(), "" | "." | "..")
+            && pr
+                .repo
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)))
+        .then(|| format!("https://github.com/{}/{}/issues", pr.owner, pr.repo));
+        *slot = Some(Self {
+            pr: pr.clone(),
+            revision: detail.revision(),
+            head_repo: detail.head_repo_name_with_owner.clone(),
+            media: MarkdownMedia::new(detail, github.clone()),
+            github,
+            body: detail.body.clone(),
+            issue_base,
+            disclosures: Default::default(),
+        });
+    }
+
+    pub(crate) fn render(
+        &self,
+        palette: Palette,
+        code: &CodeTypography,
+        window: &Window,
+        id: impl Into<SharedString>,
+    ) -> AnyElement {
+        let mut document = Document::default();
+        let body = Renderer {
+            palette,
+            code,
+            original: &[],
+            document: Some(&mut document),
+            description: Some(self),
+        }
+        .render(&self.body, window, "");
+        document.finish(id, body)
+    }
+}
+
+struct Renderer<'a> {
+    palette: Palette,
+    code: &'a CodeTypography,
+    original: &'a [String],
+    document: Option<&'a mut Document>,
+    description: Option<&'a Description>,
+}
+
+impl Renderer<'_> {
+    fn render(&mut self, text: &str, window: &Window, separator: &str) -> Div {
+        let style = TextStyle {
+            color: self.palette.text.into(),
+            ..window.text_style()
+        };
+        self.blocks(
+            &MarkdownParser::parse(text),
+            &style,
+            separator,
+            &mut Vec::new(),
+        )
+    }
+
+    fn blocks(
+        &mut self,
+        content: &[MarkdownBlock],
+        style: &TextStyle,
+        first_separator: &str,
+        path: &mut Vec<usize>,
+    ) -> Div {
+        let p = self.palette;
+        div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .children(content.iter().enumerate().map(|(i, block)| {
+                let separator = if i == 0 { first_separator } else { "\n\n" };
+                path.push(i);
+                let body = match block {
+                    MarkdownBlock::Paragraph(text) => self.inline(text, style, separator, None),
+                    MarkdownBlock::Heading { level, text } => {
+                        markdown_layout::heading(*level, style, |style| {
+                            self.inline(text, style, separator, None)
+                        })
+                        .when(i != 0, |heading| heading.mt_2())
+                        .into_any_element()
+                    }
+                    MarkdownBlock::Code { language, text } => code_block(
                         text,
-                        &TextStyle { font_weight: FontWeight::SEMIBOLD, ..style.clone() },
+                        language.as_deref(),
                         p,
-                        code,
-                        document,
+                        self.code,
+                        &mut self.document,
                         separator,
-                    ))
-                    .into_any_element(),
-                MarkdownBlock::Code { language, text } => {
-                    code_block(text, language.as_deref(), p, code, document, separator)
-                }
-                MarkdownBlock::Suggestion(text) => {
-                    suggestion(original, text, p, code, document, separator)
-                }
-                MarkdownBlock::Quote(inner) => div()
-                    .border_l_2()
-                    .border_color(p.border)
-                    .pl_2()
-                    .child(blocks(inner, style, p, code, original, document, separator))
-                    .into_any_element(),
-                MarkdownBlock::List(list) => div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .children(list.items.iter().enumerate().map(|(i, item)| {
-                        let label = match item.checked {
-                            Some(true) => "☑".into(),
-                            Some(false) => "☐".into(),
-                            None if list.ordered => {
-                                format!("{}.", list.start.saturating_add(i as u64))
-                            }
-                            None => "•".into(),
-                        };
-                        div()
-                            .id(("markdown-list-item", i))
-                            .flex()
-                            .items_start()
-                            .gap_2()
-                            .child(
-                                div().flex_none().min_w(px(18.)).text_color(p.muted).child({
-                                    let label: SharedString = label.into();
-                                    let styled = StyledText::new(label.clone());
-                                    text_part(
-                                        document,
-                                        if i == 0 { separator } else { "\n" },
-                                        label,
-                                        styled,
-                                        vec![],
-                                        p,
-                                    )
-                                }),
-                            )
-                            .child(div().flex_1().min_w_0().child(blocks(
+                    ),
+                    MarkdownBlock::Suggestion(text) => suggestion(
+                        self.original,
+                        text,
+                        p,
+                        self.code,
+                        &mut self.document,
+                        separator,
+                    ),
+                    MarkdownBlock::Quote(inner) => div()
+                        .border_l_2()
+                        .border_color(p.border)
+                        .pl_2()
+                        .child(self.blocks(inner, style, separator, path))
+                        .into_any_element(),
+                    MarkdownBlock::List(list) => div()
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .children(list.items.iter().enumerate().map(|(i, item)| {
+                            let label = match item.checked {
+                                Some(true) => "☑".into(),
+                                Some(false) => "☐".into(),
+                                None if list.ordered => {
+                                    format!("{}.", list.start.saturating_add(i as u64))
+                                }
+                                None => "•".into(),
+                            };
+                            path.push(i);
+                            let body = self.blocks(
                                 &item.blocks,
                                 style,
+                                if i == 0 { separator } else { "\n" },
+                                path,
+                            );
+                            path.pop();
+                            markdown_layout::list_row(
+                                ("markdown-list-item", i),
+                                label.into(),
+                                body.into_any_element(),
                                 p,
-                                code,
-                                original,
-                                document,
-                                " ",
-                            )))
-                    }))
-                    .into_any_element(),
-                MarkdownBlock::Table(table) => div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .children(std::iter::once(&table.header).chain(&table.rows).enumerate().map(
-                        |(i, row)| {
-                            div()
-                                .id(("markdown-table-row", i))
-                                .border_b_1()
-                                .border_color(p.border)
-                                .child(inline(
-                                    "table-row",
-                                    &row.join(" | "),
-                                    style,
-                                    p,
-                                    code,
-                                    document,
-                                    if i == 0 { separator } else { "\n" },
-                                ))
-                        },
-                    ))
-                    .into_any_element(),
-                MarkdownBlock::Rule => div().border_b_1().border_color(p.border).into_any_element(),
+                            )
+                        }))
+                        .into_any_element(),
+                    MarkdownBlock::Table(table) => self.table(table, style, separator, path),
+                    MarkdownBlock::Details {
+                        summary,
+                        open,
+                        blocks,
+                    } => self.details(summary, *open, blocks, style, separator, path),
+                    MarkdownBlock::Rule => {
+                        div().border_b_1().border_color(p.border).into_any_element()
+                    }
+                };
+                let node = div()
+                    .id(ElementId::named_usize("markdown-block", i))
+                    .w_full()
+                    .min_w_0()
+                    .debug_selector(|| format!("markdown-block-{path:?}"))
+                    .child(body);
+                path.pop();
+                node
+            }))
+    }
+
+    fn table(
+        &mut self,
+        table: &MarkdownTable,
+        style: &TextStyle,
+        separator: &str,
+        path: &[usize],
+    ) -> AnyElement {
+        let header_style = TextStyle {
+            font_weight: FontWeight::SEMIBOLD,
+            ..style.clone()
+        };
+        let mut row = |r: usize, cells: &[String], style: &TextStyle| {
+            cells
+                .iter()
+                .enumerate()
+                .map(|(c, text)| {
+                    let alignment = match table.alignments.get(c) {
+                        Some(TableAlignment::Center) => TextAlign::Center,
+                        Some(TableAlignment::Right) => TextAlign::Right,
+                        _ => TextAlign::Left,
+                    };
+                    let separator = match (r, c) {
+                        (0, 0) => separator,
+                        (_, 0) => "\n",
+                        _ => "\t",
+                    };
+                    div()
+                        .min_w_0()
+                        .debug_selector(|| format!("markdown-cell-{path:?}-{r}-{c}"))
+                        .child(self.inline(text, style, separator, Some(alignment)))
+                        .into_any_element()
+                })
+                .collect()
+        };
+        let header = row(0, &table.header, &header_style);
+        let rows = table
+            .rows
+            .iter()
+            .enumerate()
+            .map(|(i, cells)| row(i + 1, cells, style))
+            .collect();
+        markdown_layout::table("markdown-table", header, rows, self.palette)
+            .debug_selector(|| format!("markdown-table-{path:?}"))
+            .into_any_element()
+    }
+
+    fn details(
+        &mut self,
+        summary: &str,
+        default_open: bool,
+        blocks: &[MarkdownBlock],
+        style: &TextStyle,
+        separator: &str,
+        path: &mut Vec<usize>,
+    ) -> AnyElement {
+        let p = self.palette;
+        let key = path.clone();
+        let disclosures = self
+            .description
+            .map(|description| description.disclosures.clone());
+        let open = disclosures
+            .as_ref()
+            .and_then(|state| state.borrow().get(&key).copied())
+            .unwrap_or(default_open);
+        let summary = if summary.is_empty() {
+            t("Details", "Подробности")
+        } else {
+            summary
+        };
+        let control = div()
+            .id("markdown-details-toggle")
+            .debug_selector(|| format!("markdown-details-{summary}"))
+            .flex()
+            .items_start()
+            .gap(px(5.))
+            .text_color(p.text)
+            .child(
+                div()
+                    .w(px(12.))
+                    .flex_none()
+                    .text_color(p.muted)
+                    .child(if open { "▾" } else { "▸" }),
+            )
+            .child(div().min_w_0().child(Inline::parse(summary, None).text))
+            .when_some(disclosures, |button, state| {
+                button
+                    .tab_index(0)
+                    .cursor_pointer()
+                    .hover(|hover| hover.text_color(p.accent))
+                    .focus(|focus| focus.text_color(p.accent))
+                    .on_click(move |_, window, _| {
+                        state.borrow_mut().insert(key.clone(), !open);
+                        window.refresh();
+                    })
+            });
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .min_w_0()
+            .child(control)
+            .when(open, |view| {
+                view.child(
+                    div()
+                        .border_l_1()
+                        .border_color(p.border)
+                        .pl_2()
+                        .child(self.blocks(blocks, style, separator, path)),
+                )
             })
-        }))
+            .into_any_element()
+    }
+
+    fn inline(
+        &mut self,
+        text: &str,
+        style: &TextStyle,
+        separator: &str,
+        alignment: Option<TextAlign>,
+    ) -> AnyElement {
+        let images = inline_images(text);
+        let p = self.palette;
+        let issue_base = self
+            .description
+            .and_then(|description| description.issue_base.as_deref());
+        let mut render_text = |text, separator| {
+            inline(
+                "markdown-inline",
+                text,
+                style,
+                p,
+                self.code,
+                &mut self.document,
+                separator,
+                issue_base,
+            )
+        };
+        // GPUI aligns paint but not caret hit testing for text-align. Align the
+        // text element instead, so ordinary links and drag selection agree with paint.
+        let column = div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .when(alignment == Some(TextAlign::Center), |view| {
+                view.items_center()
+            })
+            .when(alignment == Some(TextAlign::Right), |view| view.items_end());
+        let aligned_text = |index, text| {
+            div()
+                .id(("markdown-inline-part", index))
+                .max_w_full()
+                .min_w_0()
+                .child(text)
+                .into_any_element()
+        };
+        let gallery = |thumbnails| {
+            markdown_layout::thumbnail_row(thumbnails)
+                .when(alignment == Some(TextAlign::Center), |view| {
+                    view.justify_center()
+                })
+                .when(alignment == Some(TextAlign::Right), |view| {
+                    view.justify_end()
+                })
+                .into_any_element()
+        };
+        if images.is_empty() {
+            return column
+                .child(aligned_text(0, render_text(text, separator)))
+                .into_any_element();
+        }
+        let mut parts = Vec::new();
+        let mut thumbnails = Vec::new();
+        let mut end = 0;
+        let mut next_separator = separator;
+        for (range, image) in images {
+            let before = text[end..range.start].trim();
+            if !before.is_empty() {
+                if !thumbnails.is_empty() {
+                    parts.push(gallery(std::mem::take(&mut thumbnails)));
+                }
+                parts.push(aligned_text(
+                    parts.len(),
+                    render_text(before, next_separator),
+                ));
+                next_separator = "\n";
+            }
+            thumbnails.push(if let Some(description) = self.description {
+                description
+                    .media
+                    .image(&image.source, &image.alt, image.width)
+            } else {
+                div()
+                    .text_color(p.muted)
+                    .text_sm()
+                    .child(t("Image unavailable", "Изображение недоступно"))
+                    .into_any_element()
+            });
+            end = range.end;
+        }
+        parts.push(gallery(thumbnails));
+        let after = text[end..].trim();
+        if !after.is_empty() {
+            parts.push(aligned_text(
+                parts.len(),
+                render_text(after, next_separator),
+            ));
+        }
+        column.children(parts).into_any_element()
+    }
 }
 
 fn suggestion(
@@ -375,8 +689,9 @@ fn inline(
     code: &CodeTypography,
     document: &mut Option<&mut Document>,
     separator: &str,
+    issue_base: Option<&str>,
 ) -> AnyElement {
-    let Inline { text, spans } = Inline::parse(text);
+    let Inline { text, spans } = Inline::parse(text, issue_base);
     let mut links = Vec::new();
     let runs = spans
         .into_iter()
@@ -495,9 +810,9 @@ struct Inline {
 }
 
 impl Inline {
-    fn parse(text: &str) -> Self {
+    fn parse(text: &str, issue_base: Option<&str>) -> Self {
         let mut parsed = Self::default();
-        parsed.scan(text, InlineStyle::default(), 0);
+        parsed.scan(text, InlineStyle::default(), 0, issue_base);
         parsed
     }
 
@@ -510,11 +825,18 @@ impl Inline {
         self.spans.push(Span { range: start..self.text.len(), style, url: url.map(str::to_owned) });
     }
 
-    fn scan(&mut self, text: &str, style: InlineStyle, depth: usize) {
+    fn scan(&mut self, text: &str, style: InlineStyle, depth: usize, issue_base: Option<&str>) {
         let mut i = 0;
         let mut start = 0;
         while i < text.len() {
             let rest = &text[i..];
+            if issue_base.is_some() && rest.starts_with("\\#") {
+                self.push(&text[start..i], style, None);
+                self.push("#", style, None);
+                i += 2;
+                start = i;
+                continue;
+            }
             if rest.starts_with('`') {
                 let ticks = rest.bytes().take_while(|b| *b == b'`').count();
                 if let Some(end) = code_end(&rest[ticks..], ticks) {
@@ -549,11 +871,20 @@ impl Inline {
                 i += len;
                 continue;
             }
+            if let Some(base) = issue_base {
+                if let Some(number) = issue_reference(rest, previous) {
+                    self.push(&text[start..i], style, None);
+                    i += number.len() + 1;
+                    self.push(&rest[..number.len() + 1], style, Some(&format!("{base}/{number}")));
+                    start = i;
+                    continue;
+                }
+            }
             if depth < 8 {
                 let in_word = previous.is_some_and(char::is_alphanumeric);
                 if let Some((marker, inner, nested)) = emphasis(rest, in_word, style) {
                     self.push(&text[start..i], style, None);
-                    self.scan(inner, nested, depth + 1);
+                    self.scan(inner, nested, depth + 1, issue_base);
                     i += marker.len() * 2 + inner.len();
                     start = i;
                     continue;
@@ -563,6 +894,21 @@ impl Inline {
         }
         self.push(&text[start..], style, None);
     }
+}
+
+fn issue_reference(rest: &str, previous: Option<char>) -> Option<&str> {
+    if previous.is_some_and(|c| !c.is_whitespace() && !matches!(c, '(' | '[' | '{' | '"' | '\'')) {
+        return None;
+    }
+    let rest = rest.strip_prefix('#')?;
+    let end = rest.bytes().take_while(u8::is_ascii_digit).count();
+    let number = &rest[..end];
+    if number.parse::<u64>().ok()? == 0
+        || rest[end..].starts_with(|c: char| c.is_alphanumeric() || c == '_')
+    {
+        return None;
+    }
+    Some(number)
 }
 
 fn code_end(mut text: &str, count: usize) -> Option<usize> {
@@ -615,7 +961,7 @@ fn emphasis(
 
 #[test]
 fn links_keep_unicode_ranges_and_do_not_activate_other_schemes() {
-    let parsed = Inline::parse("α [説明](https://github.com/x(a)) [no](file:///tmp/x) [no](javascript:alert(1)) `https://plain.test` https://ok.test.");
+    let parsed = Inline::parse("α [説明](https://github.com/x(a)) [no](file:///tmp/x) [no](javascript:alert(1)) `https://plain.test` https://ok.test.", None);
     let body = parsed.text;
     let links: Vec<_> = parsed.spans.into_iter().filter_map(|s| Some((s.range, s.url?))).collect();
     assert_eq!(links.len(), 2);
@@ -627,9 +973,30 @@ fn links_keep_unicode_ranges_and_do_not_activate_other_schemes() {
 }
 
 #[test]
+fn issue_references_use_only_the_base_repo_and_skip_explicit_links_and_code() {
+    let source =
+        r"See **#42** and (#7), not `#8`, [#9](https://example.test/9), \#10 or color#123.";
+    let parsed = Inline::parse(source, Some("https://github.com/demo/repo/issues"));
+    let links: Vec<_> = parsed
+        .spans
+        .iter()
+        .filter_map(|span| Some((&parsed.text[span.range.clone()], span.url.as_deref()?)))
+        .collect();
+    assert_eq!(
+        links,
+        [
+            ("#42", "https://github.com/demo/repo/issues/42"),
+            ("#7", "https://github.com/demo/repo/issues/7"),
+            ("#9", "https://example.test/9"),
+        ]
+    );
+    assert!(parsed.text.contains("not #8, #9, #10 or color#123."));
+}
+
+#[test]
 fn inline_formats_text_without_rewriting_source() {
     let source = "**жирный** *курсив* ~~старое~~ ``a_`б`` ***оба*** обычный_текст";
-    let parsed = Inline::parse(source);
+    let parsed = Inline::parse(source, None);
     assert_eq!(parsed.text, "жирный курсив старое a_`б оба обычный_текст");
     let spans: Vec<_> = parsed
         .spans
@@ -671,7 +1038,7 @@ fn markdown_links_only_open_valid_destinations(cx: &mut gpui::TestAppContext) {
                     div()
                         .id(id)
                         .debug_selector(|| id.into())
-                        .child(inline(id, text, &style, p, &code, &mut None, ""))
+                        .child(inline(id, text, &style, p, &code, &mut None, "", None))
                 }),
             )
         }

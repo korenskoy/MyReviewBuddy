@@ -238,16 +238,21 @@ fn drag_keeps_its_anchor_when_the_scroll_view_moves(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn discuss_summary_and_both_descriptions_copy_rendered_markdown(cx: &mut TestAppContext) {
-    let mut fixture = Harness::new();
+    use crate::tests::support::Opts;
+    const ANSWER: &str = "First **answer**\n\n![AI image](ai.png)\n\nSecond `answer`.";
+    let mut fixture = Harness::with(Opts { flaky: true, ..Opts::default() });
+    let fake = fixture.flaky.clone().unwrap();
     fixture.load();
     fixture.app.ui.show_sidebar = false;
     let path = fixture.path(0);
     let store = fixture.s();
     store.show_overview = false;
+    store.detail.as_mut().unwrap().head_repo_name_with_owner = Some("demo/synthetic".into());
+    store.detail.as_mut().unwrap().head_oid = "c".repeat(40);
     store.detail.as_mut().unwrap().body =
         "**First paragraph**\nA hard newline.\n\nSecond `paragraph`.".into();
     store.summary = Some(AISummary {
-        summary: "**Summary prose**".into(),
+        summary: "**Summary prose**\n\n![AI image](summary.png)".into(),
         reading_order: vec![ReadingItem {
             path,
             reason: "Read this `first`.".into(),
@@ -264,7 +269,7 @@ fn discuss_summary_and_both_descriptions_copy_rendered_markdown(cx: &mut TestApp
     store.select(0, DiffSide::Right, first_addition(store, 0), false, None);
     let thread = discuss::start_selected(&mut fixture.app).unwrap();
     let store = fixture.s();
-    let message = DiscussMessage::new(Role::Assistant, "First **answer**\n\nSecond `answer`.");
+    let message = DiscussMessage::new(Role::Assistant, ANSWER);
     let message_id = message.id.clone();
     store.discuss_threads.get_mut(&thread).unwrap().messages = vec![message];
     store.controllers.remove(&thread);
@@ -316,10 +321,196 @@ fn discuss_summary_and_both_descriptions_copy_rendered_markdown(cx: &mut TestApp
     cx.update(|_, app| {
         assert_eq!(
             app.read_from_clipboard().unwrap().text().unwrap(),
-            "First **answer**\n\nSecond `answer`."
+            ANSWER
         )
     });
+    assert!(fake.markdown_image_paths.lock().unwrap().is_empty());
     assert!(fixture.one_shot.configs().is_empty());
+}
+
+#[gpui::test]
+fn pr_markdown_layout_selection_and_media_are_shared_between_surfaces(cx: &mut TestAppContext) {
+    use crate::tests::support::Opts;
+    use image::{codecs::png::PngEncoder, ExtendedColorType, ImageEncoder};
+
+    let mut fixture = Harness::with(Opts {
+        flaky: true,
+        ..Opts::default()
+    });
+    fixture.load();
+    fixture.app.ui.show_sidebar = false;
+    let fake = fixture.flaky.clone().unwrap();
+    let mut png = Vec::new();
+    PngEncoder::new(&mut png)
+        .write_image(&[17, 34, 51, 255].repeat(8), 4, 2, ExtendedColorType::Rgba8)
+        .unwrap();
+    *fake.markdown_image_fixture.lock().unwrap() = Some(png);
+
+    let store = fixture.s();
+    store.show_overview = true;
+    let detail = store.detail.as_mut().unwrap();
+    detail.base_oid = "b".repeat(40);
+    detail.head_oid = "c".repeat(40);
+    detail.head_repo_name_with_owner = Some("demo/synthetic".into());
+    let source = include_str!("fixtures/pr-render-qa.md")
+        .replace("See #42 for background.", "#42 has background.")
+        .replace(
+            "## Before and after",
+            "3. First ordered item.\n4. Second ordered item.\n\n## Before and after",
+        )
+        .replace(
+            "The assertion now passes.",
+            "[Test result](https://example.test/fixture) now passes.",
+        )
+        .replace(
+            "</details>",
+            "\n![Hidden screenshot](hidden.png)\n\n</details>",
+        );
+    detail.body = source.clone();
+    let spare = AppState::new(fixture.services.clone(), fixture.app.spawner.clone());
+    let app = std::mem::replace(&mut fixture.app, spare);
+
+    let platform = cx.clone();
+    cx.update(bind_keys);
+    cx.update(TextEditor::bind_keys);
+    let (root, cx) = cx.add_window_view(move |w, cx| {
+        let (_, jobs) = Spawner::inline();
+        let (_, idle) = async_channel::bounded(1);
+        ReviewBuddyWindow::new(app, jobs, idle, false, w, cx)
+    });
+    cx.simulate_resize(size(px(1200.), px(1300.)));
+    draw(cx);
+    draw(cx);
+
+    let parent = bounds(cx, "markdown-block-[2, 1, 0]");
+    let nested = bounds(cx, "markdown-block-[2, 1, 1, 1, 1, 0, 0]");
+    let after_list = bounds(cx, "markdown-block-[3]");
+    assert!(nested.left() > parent.left());
+    assert!(nested.size.width > px(100.));
+    assert!(nested.top() >= parent.bottom() && nested.bottom() < after_list.top());
+
+    let issue = bounds(cx, "markdown-block-[1]");
+    let issue_link = point(issue.left() + px(2.), issue.top() + px(5.));
+    cx.simulate_mouse_move(issue_link, None, Modifiers::none());
+    cx.simulate_click(issue_link, Modifiers::none());
+    assert_eq!(
+        platform.opened_url().as_deref(),
+        Some("https://github.com/demo/synthetic/issues/42")
+    );
+
+    let before_one = bounds(cx, "markdown-loaded-Before 1");
+    let before_two = bounds(cx, "markdown-loaded-Before 2");
+    let after_one = bounds(cx, "markdown-loaded-After 1");
+    assert_eq!(before_one.top(), before_two.top());
+    assert!(before_one.right() <= before_two.left() && before_two.right() < after_one.left());
+    assert_eq!(fake.markdown_image_paths.lock().unwrap().len(), 4);
+    assert!(cx
+        .debug_bounds("markdown-loaded-Hidden screenshot")
+        .is_none());
+
+    let final_cell = bounds(cx, "markdown-cell-[7]-2-2");
+    drag(
+        cx,
+        point(issue.left() + px(1.), issue.top() + px(5.)),
+        point(final_cell.right() - px(2.), final_cell.center().y),
+    );
+    expect_copy(cx, concat!(
+        "#42 has background. The sample UI opens the safety checklist after the SettingsView transition.\n\n",
+        "The outgoing screen becomes inactive immediately.\nTest the transitions on desktop, then check the next steps.\n\n",
+        "On the base revision, the expect(route).toBe('Backup') check fails.\nOn the new revision, both checks pass.\n\n",
+        "Keep a readable nested list with enough width for inline code and full words.\n",
+        "Record a synthetic test with npm test -- path/to/fixture.\n\n",
+        "First ordered item.\nSecond ordered item.\n\nBefore and after\n\n",
+        "The rows below exercise real table layout with images and normal text.\n\n",
+        "Before\tAfter\n\nCheck\tBase revision\tCurrent revision\n",
+        "Transition\tThe new screen replaces the original in one frame.\tBoth screens are visible during the animation.\n",
+        "Test fixture\tExpected: backup.\tTest result now passes."
+    ));
+    let cell_link = point(final_cell.left() + px(3.), final_cell.center().y);
+    cx.simulate_mouse_move(cell_link, None, Modifiers::none());
+    cx.simulate_click(cell_link, Modifiers::none());
+    assert_eq!(
+        platform.opened_url().as_deref(),
+        Some("https://example.test/fixture")
+    );
+
+    let toggle = "markdown-details-Details of the route";
+    let details_block = "markdown-block-[8]";
+    let collapsed_height = bounds(cx, details_block).size.height;
+    click(cx, toggle);
+    draw(cx);
+    assert!(bounds(cx, details_block).size.height > collapsed_height);
+    assert!(cx
+        .debug_bounds("markdown-loaded-Hidden screenshot")
+        .is_some());
+    assert_eq!(fake.markdown_image_paths.lock().unwrap().len(), 5);
+    click(cx, toggle);
+    assert_eq!(bounds(cx, details_block).size.height, collapsed_height);
+
+    click(cx, "files-tab");
+    cx.simulate_resize(size(px(525.), px(1050.)));
+    click(cx, "pr-description");
+    let parent = bounds(cx, "markdown-block-[2, 1, 0]");
+    let child = bounds(cx, "markdown-block-[2, 1, 1, 1, 1, 0, 0]");
+    let following = bounds(cx, "markdown-block-[3]");
+    assert!(child.size.width > px(150.));
+    assert!(child.top() >= parent.bottom() && child.bottom() < following.top());
+    let description = bounds(cx, "pr-description-body");
+    assert!(description.right() <= px(525.));
+    let viewport = bounds(cx, "markdown-table-[7]");
+    let right_header = bounds(cx, "markdown-cell-[7]-0-2");
+    assert_eq!(
+        right_header.left(),
+        bounds(cx, "markdown-cell-[7]-1-2").left()
+    );
+    assert!(right_header.right() > viewport.right());
+    scroll_pixels(cx, description.center(), 0., -520.);
+    let viewport = bounds(cx, "markdown-table-[7]");
+    assert!(viewport.top() < description.bottom() && viewport.bottom() > description.top());
+    scroll_pixels(
+        cx,
+        point(
+            viewport.center().x,
+            viewport
+                .center()
+                .y
+                .clamp(description.top() + px(2.), description.bottom() - px(2.)),
+        ),
+        -220.,
+        0.,
+    );
+    let right_header = bounds(cx, "markdown-cell-[7]-0-2");
+    assert!(right_header.right() <= viewport.right());
+    assert_eq!(bounds(cx, "pr-description-body"), description);
+    let collapsed_height = bounds(cx, details_block).size.height;
+    click(cx, toggle);
+    assert!(bounds(cx, details_block).size.height > collapsed_height);
+    assert_eq!(fake.markdown_image_paths.lock().unwrap().len(), 5);
+    root.read_with(cx, |root, _| {
+        assert_eq!(
+            root.state
+                .current_pr()
+                .unwrap()
+                .detail
+                .as_ref()
+                .unwrap()
+                .body,
+            source
+        );
+    });
+    assert!(fixture.one_shot.configs().is_empty());
+}
+
+fn scroll_pixels(cx: &mut VisualTestContext, position: Point<Pixels>, x: f32, y: f32) {
+    let modifiers = Modifiers::none();
+    cx.simulate_mouse_move(position, None, modifiers);
+    cx.simulate_event(ScrollWheelEvent {
+        position,
+        delta: ScrollDelta::Pixels(point(px(x), px(y))),
+        modifiers,
+        touch_phase: TouchPhase::Moved,
+    });
+    draw(cx);
 }
 
 fn bounds(cx: &mut VisualTestContext, id: &str) -> Bounds<Pixels> {

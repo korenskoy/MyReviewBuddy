@@ -91,12 +91,10 @@ impl RenderOnce for MarkdownImage {
         let width = self.width.map(|width| px(width as f32));
         if let Some(Ok(image)) = state {
             let image = img(image).max_w_full();
-            return if let Some(width) = width {
-                image.w(width)
-            } else {
-                image
-            }
-            .into_any_element();
+            return image
+                .when_some(width, |image, width| image.w(width))
+                .debug_selector(|| format!("markdown-loaded-{}", self.alt))
+                .into_any_element();
         }
         let label = if state.is_none() {
             t("Loading image…", "Загрузка изображения…")

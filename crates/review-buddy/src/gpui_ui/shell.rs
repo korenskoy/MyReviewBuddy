@@ -145,6 +145,7 @@ pub(crate) struct ReviewBuddyWindow {
     open_invalid: bool,
     compact_inbox: bool,
     description_open: bool,
+    description: Option<super::review::markdown::Description>,
     discuss_width: Pixels,
     close_error: Option<String>,
     stopped: bool,
@@ -241,6 +242,7 @@ impl ReviewBuddyWindow {
             open_invalid: invalid_open,
             compact_inbox: false,
             description_open: false,
+            description: None,
             discuss_width: px(340.),
             close_error: None,
             stopped: false,
@@ -736,6 +738,13 @@ impl ReviewBuddyWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        if let Some((detail, github)) = self.state.current_pr()
+            .and_then(|pr| Some((pr.detail.as_ref()?, &pr.services.github)))
+        {
+            super::review::markdown::Description::update(&mut self.description, detail, github);
+        } else {
+            self.description = None;
+        }
         let Some(pr) = self.state.current_pr() else {
             return div()
                 .flex_1()
@@ -897,6 +906,7 @@ impl ReviewBuddyWindow {
                             super::overview::render(
                                 &mut self.overview,
                                 &mut self.state,
+                                self.description.as_ref(),
                                 window,
                                 cx,
                             ),

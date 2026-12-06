@@ -18,6 +18,7 @@ pub enum MarkdownBlock {
     Quote(Vec<MarkdownBlock>),
     List(MarkdownList),
     Table(MarkdownTable),
+    // An empty summary uses the interface language's default disclosure label.
     Details { summary: String, open: bool, blocks: Vec<MarkdownBlock> },
     Rule,
 }
@@ -350,7 +351,7 @@ fn parse_details(lines: &[String], at: usize, depth: usize) -> Option<(MarkdownB
             next += 1;
         }
     } else {
-        "Details".to_string()
+        String::new()
     };
 
     let mut body = Vec::new();

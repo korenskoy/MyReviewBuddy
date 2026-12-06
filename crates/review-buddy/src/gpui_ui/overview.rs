@@ -271,6 +271,7 @@ fn rule(p: Palette) -> Div {
 pub(crate) fn render(
     view: &mut ViewState,
     state: &mut AppState,
+    description: Option<&markdown::Description>,
     window: &mut Window,
     cx: &mut Context<ReviewBuddyWindow>,
 ) -> AnyElement {
@@ -400,17 +401,16 @@ pub(crate) fn render(
         page = page.child(
             column()
                 .id("overview-description")
+                .w_full().min_w_0()
                 .child(heading(t("Description", "Описание")))
                 .child(if d.body.trim().is_empty() {
                     muted(t("No description provided.", "Нет описания."), p).into_any_element()
-                } else {
-                    markdown::render_selectable(
-                        &d.body,
-                        p,
-                        &typography,
-                        window,
-                        format!("overview-description-selection-{}", pr.pr_ref),
+                } else if let Some(description) = description {
+                    description.render(
+                        p, &typography, window, format!("overview-description-selection-{}", pr.pr_ref),
                     )
+                } else {
+                    div().into_any_element()
                 }),
         );
         page = page

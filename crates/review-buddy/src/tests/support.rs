@@ -380,6 +380,8 @@ pub struct FlakyGitHub {
     /// Replaces file contents (path, ref) -> data.
     pub contents: Mutex<Option<Box<dyn Fn(&str, &str) -> Vec<u8> + Send + Sync>>>,
     pub content_calls: AtomicUsize,
+    pub markdown_image_fixture: Mutex<Option<Vec<u8>>>,
+    pub markdown_image_paths: Mutex<Vec<String>>,
 }
 
 impl FlakyGitHub {
@@ -396,6 +398,8 @@ impl FlakyGitHub {
             after_diff: Mutex::new(None),
             contents: Mutex::new(None),
             content_calls: AtomicUsize::new(0),
+            markdown_image_fixture: Mutex::default(),
+            markdown_image_paths: Mutex::default(),
         }
     }
 }
@@ -442,6 +446,13 @@ impl GitHubAPI for FlakyGitHub {
             return Ok(f(path, git_ref));
         }
         self.base.file_contents(owner, repo, path, git_ref)
+    }
+    fn markdown_image(
+        &self,
+        image: &review_buddy_core::github::markdown_media::RepositoryImage,
+    ) -> GitHubResult<Vec<u8>> {
+        lock(&self.markdown_image_paths).push(image.parts().2.into());
+        lock(&self.markdown_image_fixture).clone().ok_or(GitHubError::NotFound)
     }
     fn confirm_contents_access(&self, owner: &str, repo: &str, commit_oid: &str) -> GitHubResult<()> {
         self.base.confirm_contents_access(owner, repo, commit_oid)

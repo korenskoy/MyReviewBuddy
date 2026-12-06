@@ -44,7 +44,7 @@ fn details_contain_normal_markdown_and_default_to_closed() {
         panic!("missing nested list")
     };
     assert_eq!(nested.items[0].checked, Some(false));
-    assert_eq!(summary, "Details");
+    assert!(summary.is_empty());
     assert_eq!(blocks, &[Paragraph("Logs".into())]);
     assert_eq!(suggestion, "replace()");
 }
