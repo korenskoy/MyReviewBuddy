@@ -1,6 +1,9 @@
 use std::sync::atomic::Ordering;
 
-use gpui::{size, Modifiers, Render, TestAppContext, VisualTestContext};
+use gpui::{
+    size, Bounds, KeyUpEvent, Keystroke, Modifiers, Pixels, Render, TestAppContext,
+    VisualTestContext,
+};
 use review_buddy_core::language::{InterfaceLanguage, Language};
 
 use crate::tests::support::{Harness, Opts};
@@ -9,8 +12,8 @@ use super::*;
 
 struct ReviewHarness {
     root: Entity<ReviewBuddyWindow>,
-    view: ViewState,
-    block: InlineBlockRef,
+    blocks: Vec<InlineBlockRef>,
+    palette: Option<Palette>,
     _observe: Subscription,
     _wake: async_channel::Sender<()>,
 }
@@ -19,15 +22,19 @@ impl Render for ReviewHarness {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.root.update(cx, |root, cx| {
             if root.state.ui.show_submit_review {
-                render(&mut self.view, &mut root.state, window, cx)
+                render(&mut root.review, &mut root.state, window, cx)
             } else {
-                render_inline_block(
-                    &mut self.view,
-                    &self.block,
-                    root.state.current_pr().unwrap(),
-                    window,
-                    cx,
-                )
+                let p = self.palette.unwrap_or_else(|| Palette::for_window(window));
+                let store = root.state.current_pr().unwrap();
+                div()
+                    .bg(p.bg)
+                    .text_color(p.text)
+                    .children(
+                        self.blocks.iter().map(|block| {
+                            inline_block(&mut root.review, block, store, p, window, cx)
+                        }),
+                    )
+                    .into_any_element()
             }
         })
     }
@@ -47,6 +54,150 @@ fn click(cx: &mut VisualTestContext, button: &'static str) {
     cx.simulate_mouse_move(bounds.center(), None, Modifiers::none());
     cx.simulate_click(bounds.center(), Modifiers::none());
     cx.run_until_parked();
+}
+
+#[gpui::test]
+fn adjacent_inline_threads_fit_at_both_widths_in_both_palettes(cx: &mut TestAppContext) {
+    let clipboard = cx.clone();
+    let mut fixture = Harness::new();
+    fixture.load();
+    let store = fixture.s();
+    let mut open = store.threads["T0"].clone();
+    open.id = "open".into();
+    open.is_resolved = false;
+    assert!(!suggestion_lines(store, &open).is_empty());
+    let mut first = open.comments[0].clone();
+    first.id = "plain".into();
+    first.author = "synthetic-reviewer-with-a-long-handle".into();
+    first.body = "Keep the original value here so the error message can explain the input without making the reader inspect the whole request.".into();
+    first.url = Some("https://example.test/review-comment".into());
+    first.viewer_did_author = false;
+    let mut reply = first.clone();
+    reply.id = "answer".into();
+    reply.body = "Thanks, that makes sense.".into();
+    reply.author = "synthetic-author".into();
+    reply.url = None;
+    let mut suggested = reply.clone();
+    suggested.id = "proposal".into();
+    suggested.body =
+        "Here is a replacement.\n\n```suggestion\nlet value = original_value;\n```".into();
+    suggested.is_pending = true;
+    suggested.viewer_did_author = true;
+    open.comments = vec![first, reply, suggested];
+    store.threads.get_mut("T0").unwrap().comments[0].body =
+        "A long resolved excerpt that must yield its space to the disclosure control. ".repeat(4);
+    let blocks = ["T0", "open"]
+        .map(|id| {
+            InlineBlockRef::new(
+                id,
+                InlineBlockKind::ReviewThread,
+                open.side,
+                open.line.unwrap(),
+            )
+        })
+        .into();
+    store.threads.insert(open.id.clone(), open);
+    let demo = fixture.demo.clone();
+    let spare = AppState::new(fixture.services.clone(), fixture.app.spawner.clone());
+    let app = std::mem::replace(&mut fixture.app, spare);
+    let (wrapper, cx) = cx.add_window_view(move |window, cx| {
+        let (wake, idle) = async_channel::bounded(1);
+        let (_, unused_jobs) = crate::rt::Spawner::inline();
+        let root = cx.new(|cx| ReviewBuddyWindow::new(app, unused_jobs, idle, false, window, cx));
+        let observe = cx.observe(&root, |_, _, cx| cx.notify());
+        ReviewHarness {
+            root,
+            blocks,
+            palette: None,
+            _observe: observe,
+            _wake: wake,
+        }
+    });
+    let bounds = |cx: &mut VisualTestContext, id: &'static str| {
+        cx.debug_bounds(id)
+            .unwrap_or_else(|| panic!("missing {id}"))
+    };
+    let inside = |outer: Bounds<Pixels>, inner: Bounds<Pixels>| {
+        assert!(
+            inner.left() >= outer.left() && inner.right() <= outer.right(),
+            "{inner:?} outside {outer:?}"
+        );
+        assert!(
+            inner.top() >= outer.top() && inner.bottom() <= outer.bottom(),
+            "{inner:?} outside {outer:?}"
+        );
+    };
+    for dark in [false, true] {
+        wrapper.update(cx, |wrapper, cx| {
+            wrapper.palette = Some(Palette::new(dark));
+            cx.notify();
+        });
+        let mut narrow_body = None;
+        for width in [400., 1120.] {
+            cx.simulate_resize(size(px(width), px(900.)));
+            draw(cx);
+            let folded = bounds(cx, "resolved-row-T0");
+            let panel = bounds(cx, "review-thread-open");
+            let label = bounds(cx, "resolved-label-T0");
+            let author = bounds(cx, "review-author-plain");
+            let body = bounds(cx, "review-body-plain");
+            let reply_author = bounds(cx, "review-author-answer");
+            let pending = bounds(cx, "review-pending-proposal");
+            let removed = bounds(cx, "suggestion-removed");
+            let added = bounds(cx, "suggestion-added");
+
+            assert_eq!(folded.left(), panel.left());
+            assert_eq!(folded.right(), panel.right());
+            assert!(panel.right() < px(width));
+            assert_eq!(folded.size.height, px(30.));
+            assert!(panel.top() - folded.bottom() >= px(8.));
+            inside(folded, label);
+            for content in [author, body, reply_author, pending, removed, added] {
+                inside(panel, content);
+            }
+            assert_eq!(author.left(), body.left());
+            assert_eq!(reply_author.left(), author.left());
+            assert!(body.top() > author.bottom());
+            assert!(reply_author.top() - body.bottom() >= px(8.));
+            assert!(pending.bottom() < removed.top());
+            assert!(added.top() + px(1.) >= removed.bottom());
+            if let Some(narrow) = narrow_body {
+                assert!(
+                    narrow > body.size.height,
+                    "comment prose did not wrap at 400 pt"
+                );
+            } else {
+                narrow_body = Some(body.size.height);
+            }
+        }
+    }
+
+    click(cx, "copy-comment-link");
+    assert_eq!(
+        clipboard
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .as_deref(),
+        Some("https://example.test/review-comment")
+    );
+    cx.update(|window, _| {
+        window.blur();
+        window.focus_next();
+    });
+    draw(cx);
+    let calls = demo.calls();
+    cx.simulate_event(KeyUpEvent {
+        keystroke: Keystroke::parse("enter").unwrap(),
+    });
+    draw(cx);
+    assert!(cx.debug_bounds("resolved-Hide-T0").is_some());
+    assert_eq!(demo.calls(), calls);
+    cx.simulate_event(KeyUpEvent {
+        keystroke: Keystroke::parse("space").unwrap(),
+    });
+    draw(cx);
+    assert!(cx.debug_bounds("resolved-Show-T0").is_some());
+    assert_eq!(demo.calls(), calls);
 }
 
 #[gpui::test]
@@ -185,7 +336,13 @@ fn exercise_review_widgets(
         let (_, unused_jobs) = crate::rt::Spawner::inline();
         let root = cx.new(|cx| ReviewBuddyWindow::new(app, unused_jobs, idle, false, window, cx));
         let observe = cx.observe(&root, |_, _, cx| cx.notify());
-        ReviewHarness { root, view: ViewState::default(), block, _observe: observe, _wake: wake }
+        ReviewHarness {
+            root,
+            blocks: vec![block],
+            palette: None,
+            _observe: observe,
+            _wake: wake,
+        }
     });
     if language == InterfaceLanguage::Russian {
         cx.simulate_resize(size(px(400.), px(900.)));
@@ -262,7 +419,7 @@ fn exercise_review_widgets(
         thread.id.clone()
     });
     wrapper.update(cx, |wrapper, cx| {
-        wrapper.block = InlineBlockRef::new(
+        wrapper.blocks[0] = InlineBlockRef::new(
             thread_id,
             InlineBlockKind::ReviewThread,
             anchor.side,
@@ -325,7 +482,7 @@ fn exercise_review_widgets(
             store.composers.keys().next().unwrap().clone()
         });
         wrapper.update(cx, |wrapper, cx| {
-            wrapper.block =
+            wrapper.blocks[0] =
                 InlineBlockRef::new(id, InlineBlockKind::Composer, anchor.side, anchor.end_line);
             cx.notify();
         });

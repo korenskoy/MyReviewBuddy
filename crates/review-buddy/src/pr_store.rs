@@ -912,19 +912,31 @@ impl PRStore {
 
     pub fn can_expand_below(&self, file: usize) -> bool {
         let Some(f) = self.files().get(file) else { return false };
-        let Some(last) = f.hunks.last() else { return false };
-        if f.status == FileStatus::Deleted {
-            return false;
-        }
-        if let Some(lines) = self.file_content_cache.get(f.path()) {
-            let shown = last.new_end() as i64 - 1 + self.options.expanded_below.get(&file).copied().unwrap_or(0);
-            return shown < lines.len() as i64;
-        }
-        true
+        !f.hunks.is_empty() && f.status != FileStatus::Deleted && self.hidden_below(file) != Some(0)
+    }
+
+    /// The end of the file is unknown until its contents have been read.
+    pub fn hidden_below(&self, file: usize) -> Option<i64> {
+        let f = self.files().get(file)?;
+        let last = f.hunks.last()?;
+        let lines = self.file_content_cache.get(f.path())?;
+        let shown = i64::from(last.new_end()) - 1
+            + self.options.expanded_below.get(&file).copied().unwrap_or(0);
+        Some((lines.len() as i64 - shown).max(0))
+    }
+
+    #[cfg(feature = "gpui-ui")]
+    pub fn is_expanding(&self, file: usize, hunk: Option<usize>) -> bool {
+        self.pending_expands.iter().any(|(index, request)| {
+            *index == file && match request {
+                Expand::Above { hunk: target, .. } => hunk == Some(*target),
+                Expand::Below { .. } => hunk.is_none(),
+            }
+        })
     }
 
     pub fn expand_above(&mut self, file: usize, hunk: usize, by: i64) {
-        if self.diff.is_none() || self.hidden_above(file, hunk) <= 0 {
+        if self.diff.is_none() || !self.can_expand_above(file, hunk) {
             return;
         }
         self.request_expand(file, Expand::Above { hunk, by });
@@ -958,10 +970,8 @@ impl PRStore {
                 *self.options.expanded_above.entry(DiffLayoutOptions::key(file, hunk)).or_insert(0) += more;
             }
             Expand::Below { by } => {
-                let f = &self.files()[file];
-                let (Some(lines), Some(last)) = (self.file_content_cache.get(f.path()), f.hunks.last()) else { return };
-                let shown_end = last.new_end() as i64 - 1 + self.options.expanded_below.get(&file).copied().unwrap_or(0);
-                let more = by.min(lines.len() as i64 - shown_end);
+                let Some(hidden) = self.hidden_below(file) else { return };
+                let more = by.min(hidden);
                 if more <= 0 {
                     return;
                 }
@@ -974,10 +984,7 @@ impl PRStore {
 
     /// Marks `file` as having nothing left to expand below (its footer is dropped).
     fn sync_below_complete(&mut self, file: usize) -> bool {
-        let Some(f) = self.files().get(file) else { return false };
-        let (Some(lines), Some(last)) = (self.file_content_cache.get(f.path()), f.hunks.last()) else { return false };
-        let shown_end = last.new_end() as i64 - 1 + self.options.expanded_below.get(&file).copied().unwrap_or(0);
-        shown_end >= lines.len() as i64 && self.options.below_complete.insert(file)
+        self.hidden_below(file) == Some(0) && self.options.below_complete.insert(file)
     }
 
     /// Loads the head version of `file` (checkout first, then GitHub) for expanded context.

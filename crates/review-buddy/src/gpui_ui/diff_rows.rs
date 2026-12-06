@@ -20,11 +20,13 @@ use std::{cell::Cell, ops::Range, rc::Rc};
 
 use super::{selection_bar::Tip, visible_file, CodeTypography, ReviewBuddyWindow};
 use crate::gpui_ui::{
-    controls::{button, checkbox, ButtonKind, Palette, Tooltip},
+    controls::{button, checkbox, icon, ButtonKind, Icon, Palette, Tooltip},
     diff_geometry::{line_number, DisplayLine},
     diff_theme::{change_markers, DiffTheme, LineColors},
     i18n::{is_russian, plural, t},
 };
+
+const EXPAND_STEP: i64 = 20;
 
 #[derive(Clone)]
 struct Target {
@@ -345,7 +347,13 @@ pub(super) fn render(
                 .unwrap_or(0);
             let copy = path.clone();
             let compact_russian = is_russian() && window.viewport_size().width < px(520.);
-            let copy_label = t("Copy", "Копировать");
+            let compact_copy = window.viewport_size().width < px(760.);
+            let copy_hint = t("Copy file path", "Копировать путь к файлу");
+            let fold_hint = if collapsed {
+                t("Expand file", "Раскрыть файл")
+            } else {
+                t("Collapse file", "Свернуть файл")
+            };
             base.h(ty.row_height.max(px(30.)))
                 .gap(px(if compact_russian { 3. } else { 7. }))
                 .px(px(7.))
@@ -354,14 +362,17 @@ pub(super) fn render(
                 .border_b_1()
                 .border_color(p.border)
                 .text_size(px(12.))
-                .child(file_button(
-                    "fold-file",
-                    if collapsed { "▸" } else { "▾" },
-                    &path,
-                    p,
-                    |s, f| s.toggle_collapsed(f),
-                    cx,
-                ))
+                .child(
+                    file_button(
+                        "fold-file",
+                        if collapsed { "▸" } else { "▾" },
+                        &path,
+                        p,
+                        |s, f| s.toggle_collapsed(f),
+                        cx,
+                    )
+                    .tooltip(move |_, cx| cx.new(|_| Tooltip(fold_hint.into())).into()),
+                )
                 .child(
                     div()
                         .flex()
@@ -381,14 +392,13 @@ pub(super) fn render(
                 .child(
                     button(
                         "copy-path",
-                        if compact_russian { "⧉" } else { copy_label },
+                        if compact_copy { "" } else { t("Copy path", "Копировать путь") },
                         ButtonKind::Normal,
                         p,
                     )
                     .h(px(22.))
-                    .when(compact_russian, |button| {
-                        button.tooltip(move |_, cx| cx.new(|_| Tooltip(copy_label.into())).into())
-                    })
+                    .when(compact_copy, |node| node.px_1().child(icon(Icon::CopyPath, p.muted)))
+                    .tooltip(move |_, cx| cx.new(|_| Tooltip(copy_hint.into())).into())
                     .on_click(cx.listener(move |root, _, _, cx| {
                         if visible_file(root, &copy).is_some() {
                             cx.write_to_clipboard(ClipboardItem::new_string(copy.to_string()));
@@ -404,7 +414,9 @@ pub(super) fn render(
                 ))
                 .child(div().flex_1())
                 .children((open > 0).then(|| {
-                    let threads = plural(open, "threads", "threads", "ветка", "ветки", "веток");
+                    let threads = plural(
+                        open, "open thread", "open threads", "обсуждение", "обсуждения", "обсуждений",
+                    );
                     div()
                         .min_w_0()
                         .truncate()
@@ -414,7 +426,11 @@ pub(super) fn render(
                 .child(
                     on_file_click(
                         checkbox("view-file", t("Viewed", "Просмотрено"), mark, p)
-                            .debug_selector(|| "view-file".into()),
+                            .debug_selector(|| "view-file".into())
+                            .tooltip(move |_, cx| cx.new(|_| Tooltip(t(
+                                "Sync this file's viewed status with GitHub",
+                                "Синхронизировать отметку просмотра с GitHub",
+                            ).into())).into()),
                         &path,
                         |s, f| s.toggle_viewed(f),
                         cx,
@@ -425,41 +441,73 @@ pub(super) fn render(
         RowKind::HunkHeader => {
             let h = row.a as usize;
             let path: SharedString = data.path().to_owned().into();
-            let label = data.hunks[h].header_text();
-            let expand = store.can_expand_above(f, h).then(|| {
-                file_button(
-                    ("context-above", h),
-                    t("↑ Context", "↑ Контекст"),
+            let hunk = &data.hunks[h];
+            let hidden = store.hidden_above(f, h);
+            let title = if hunk.heading.trim().is_empty() {
+                format!("{} {}", t("From line", "Со строки"), hunk.new_first())
+            } else {
+                hunk.heading.trim().to_owned()
+            };
+            let label = if hidden > EXPAND_STEP {
+                format!("{} {hidden} · {title}", t("Hidden:", "Скрыто:"))
+            } else {
+                title
+            };
+            let raw_header: SharedString = hunk.header_text().into();
+            let expand = (hidden > 0).then(|| {
+                expand_button(
                     &path,
+                    f,
+                    Some(h),
+                    Some(hidden),
+                    store.is_expanding(f, Some(h)),
                     p,
-                    move |s, f| s.expand_above(f, h, 20),
                     cx,
                 )
             });
-            base.h(ty.row_height.max(px(26.)))
+            base.h(ty.row_height.max(px(28.)))
                 .px_2()
-                .gap_1()
+                .gap_2()
                 .bg(p.panel)
+                .border_b_1()
+                .border_color(p.border)
                 .text_size(px(12.))
-                .text_color(p.muted)
                 .children(expand)
-                .child(div().min_w_0().truncate().child(label))
+                .child(
+                    div()
+                        .id("hunk-location")
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(p.muted)
+                        .tooltip(move |_, cx| cx.new(|_| Tooltip(raw_header.clone())).into())
+                        .child(label),
+                )
                 .into_any_element()
         }
         RowKind::ExpandFooter => {
             let path: SharedString = data.path().to_owned().into();
-            base.h(ty.row_height.max(px(27.)))
+            base.h(ty.row_height.max(px(28.)))
                 .px_2()
+                .gap_2()
                 .bg(p.panel)
+                .border_t_1()
+                .border_color(p.border)
+                .text_size(px(12.))
                 .children(store.can_expand_below(f).then(|| {
-                    file_button(
-                        "context-below",
-                        t("↓ Context", "↓ Контекст"),
+                    expand_button(
                         &path,
+                        f,
+                        None,
+                        store.hidden_below(f),
+                        store.is_expanding(f, None),
                         p,
-                        |s, f| s.expand_below(f, 20),
                         cx,
                     )
+                }))
+                .children(store.hidden_below(f).filter(|&n| n > EXPAND_STEP).map(|n| {
+                    div().min_w_0().truncate().text_color(p.muted)
+                        .child(format!("{} {n}", t("Hidden:", "Скрыто:")))
                 }))
                 .into_any_element()
         }
@@ -502,6 +550,102 @@ pub(super) fn render(
                 .into_any_element()
         }
         RowKind::Block => unreachable!(),
+    }
+}
+
+fn expansion_label(hidden: Option<i64>, above: bool) -> String {
+    let direction = if above { t("above", "выше") } else { t("below", "ниже") };
+    if let Some(hidden) = hidden {
+        let count = hidden.min(EXPAND_STEP) as usize;
+        let lines = plural(count, "line", "lines", "строку", "строки", "строк");
+        format!("{} {count} {lines} {direction}", t("Show", "Показать"))
+    } else {
+        format!("{} {direction}", t("Show lines", "Показать строки"))
+    }
+}
+
+#[test]
+fn expansion_labels_explain_direction_and_exact_step() {
+    use crate::gpui_ui::i18n::set_language;
+    use review_buddy_core::language::Language;
+
+    set_language(Language::English);
+    assert_eq!(expansion_label(None, false), "Show lines below");
+    assert_eq!(expansion_label(Some(65), true), "Show 20 lines above");
+    assert_eq!(expansion_label(Some(1), true), "Show 1 line above");
+    set_language(Language::Russian);
+    assert_eq!(expansion_label(None, false), "Показать строки ниже");
+    assert_eq!(expansion_label(Some(4), false), "Показать 4 строки ниже");
+    assert_eq!(expansion_label(Some(21), true), "Показать 20 строк выше");
+    set_language(Language::English);
+}
+
+fn expand_button(
+    path: &SharedString,
+    file: usize,
+    hunk: Option<usize>,
+    hidden: Option<i64>,
+    loading: bool,
+    p: Palette,
+    cx: &Context<ReviewBuddyWindow>,
+) -> gpui::Stateful<Div> {
+    let above = hunk.is_some();
+    let label = if loading {
+        t("Loading lines…", "Загрузка строк…").to_owned()
+    } else {
+        expansion_label(hidden, above)
+    };
+    let id = SharedString::from(match hunk {
+        Some(hunk) => format!("expand-lines-above-{file}-{hunk}"),
+        None => format!("expand-lines-below-{file}"),
+    });
+    let node = div()
+        .id(id.clone())
+        .debug_selector(|| id.to_string())
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap_1()
+        .px_1()
+        .h(px(23.))
+        .rounded_sm()
+        .whitespace_nowrap()
+        .text_color(if loading { p.muted } else { p.accent })
+        .child(if above { "↑" } else { "↓" })
+        .child(label);
+    if loading {
+        node
+    } else {
+        let hint = if above {
+            t(
+                "Reveal unchanged lines before this change.",
+                "Показать неизменённые строки перед этим изменением.",
+            )
+        } else {
+            t(
+                "Reveal unchanged lines after the last change.",
+                "Показать неизменённые строки после последнего изменения.",
+            )
+        };
+        on_file_click(
+            node.tab_index(0)
+                .cursor_pointer()
+                .hover(|view| view.bg(p.hover))
+                .focus(|view| view.bg(p.selected).underline())
+                .tooltip(move |_, cx| cx.new(|_| Tooltip(hint.into())).into()),
+            path,
+            move |store, file| {
+                if store.is_expanding(file, hunk) {
+                    return;
+                }
+                if let Some(hunk) = hunk {
+                    store.expand_above(file, hunk, EXPAND_STEP);
+                } else {
+                    store.expand_below(file, EXPAND_STEP);
+                }
+            },
+            cx,
+        )
     }
 }
 

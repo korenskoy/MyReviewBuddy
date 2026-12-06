@@ -125,6 +125,77 @@ fn russian_files_controls_fit_and_search_keeps_focus(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn expanding_lines_keeps_the_diff_readable_and_clamps_to_the_file_end(cx: &mut TestAppContext) {
+    use crate::tests::support::{Harness, Opts};
+    use review_buddy_core::language::InterfaceLanguage;
+
+    let mut fixture = Harness::with(Opts { threads_every: 0, ..Default::default() });
+    fixture.load();
+    fixture.ensure_worktree().unwrap();
+    let gap = fixture.s().hidden_above(0, 1);
+    let last = fixture.s().files()[0].hunks.last().unwrap().new_end() - 1;
+    *fixture.worktrees.file_contents_text.lock().unwrap() =
+        (1..=last + 4).map(|n| format!("return {n};")).collect::<Vec<_>>().join("\n");
+    assert!(gap > 20);
+    assert_eq!(fixture.s().hidden_below(0), None);
+    fixture.app.ui.show_sidebar = false;
+    fixture.services.update_settings(|s| s.interface_language = InterfaceLanguage::Russian);
+    let spare = AppState::new(fixture.services.clone(), fixture.app.spawner.clone());
+    let state = std::mem::replace(&mut fixture.app, spare);
+    let (_wake, idle) = async_channel::bounded(1);
+    let (_, jobs) = Spawner::inline();
+    let (root, cx) = cx.add_window_view(move |window, cx| {
+        ReviewBuddyWindow::new(state, jobs, idle, false, window, cx)
+    });
+    cx.simulate_resize(size(px(400.), px(1260.)));
+    draw(cx);
+    let click = |cx: &mut VisualTestContext, id| {
+        let control = cx.debug_bounds(id).unwrap_or_else(|| panic!("missing {id}"));
+        let pane = cx.debug_bounds("diff-pane").unwrap();
+        assert!(control.size.width > px(115.) && control.size.height >= px(23.));
+        assert!(control.right() <= pane.right() && pane.contains(&control.center()));
+        cx.simulate_mouse_move(control.center(), None, Modifiers::none());
+        cx.simulate_click(control.center(), Modifiers::none());
+        draw(cx);
+    };
+    click(cx, "expand-lines-above-0-1");
+    root.read_with(cx, |root, _| {
+        let store = root.state.current_pr().unwrap();
+        assert!(store.is_expanding(0, Some(1)));
+        assert_eq!(store.hidden_above(0, 1), gap);
+    });
+    for job in fixture.take_jobs() {
+        root.update(cx, |root, cx| {
+            job(&mut root.state);
+            cx.notify();
+        });
+    }
+    draw(cx);
+    root.update(cx, |root, cx| {
+        let store = root.state.current_pr_mut().unwrap();
+        assert!(!store.is_expanding(0, Some(1)));
+        assert_eq!(store.hidden_above(0, 1), gap - 20);
+        assert_eq!(store.hidden_below(0), Some(4));
+        store.set_mode(DiffViewMode::Split);
+        cx.notify();
+    });
+    draw(cx);
+    click(cx, "expand-lines-below-0");
+    root.read_with(cx, |root, _| {
+        let store = root.state.current_pr().unwrap();
+        assert_eq!(store.hidden_below(0), Some(0));
+        let layout = store.layout.as_ref().unwrap();
+        let rows = &layout.rows[layout.row_range_for_file(0)];
+        assert!(!rows.iter().any(|row| row.kind == RowKind::ExpandFooter));
+        let expanded = rows.iter()
+            .filter(|row| row.kind == RowKind::Expanded && row.a > last)
+            .map(|row| row.a)
+            .collect::<Vec<_>>();
+        assert_eq!(expanded, (last + 1..=last + 4).collect::<Vec<_>>());
+    });
+}
+
+#[gpui::test]
 fn selection_actions_follow_the_visible_endpoint(cx: &mut TestAppContext) {
     const FILE: &str = "Sources/Module0/Feature0/File0.ts";
     let temp = tempfile::tempdir().unwrap();

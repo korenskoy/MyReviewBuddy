@@ -4,8 +4,8 @@ use std::{
 };
 
 use gpui::{
-    div, prelude::*, px, AnyElement, ClipboardItem, Context, Div, Entity, FontWeight, PromptLevel,
-    SharedString, Stateful, Subscription, Window,
+    div, prelude::*, px, transparent_black, AnyElement, ClipboardItem, Context, Div, Entity,
+    FontWeight, PromptLevel, SharedString, Stateful, Subscription, Window,
 };
 use review_buddy_core::{
     diff::layout::{InlineBlockKind, InlineBlockRef},
@@ -121,11 +121,31 @@ fn card(p: Palette) -> Div {
     stack().p_3().border_1().border_color(p.border).rounded_md().bg(p.panel).text_color(p.text)
 }
 
+fn inline_panel(p: Palette) -> Div {
+    stack()
+        .p_2()
+        .rounded_md()
+        .border_1()
+        .border_color(p.border)
+        .bg(p.panel)
+        .text_color(p.text)
+}
+
+fn quiet_button(button: Stateful<Div>, p: Palette) -> Stateful<Div> {
+    button
+        .bg(transparent_black())
+        .border_color(transparent_black())
+        .text_color(p.muted)
+        .h(px(24.))
+}
+
 fn copy_button(id: &'static str, label: &'static str, value: &str, p: Palette) -> Stateful<Div> {
     let value = value.to_owned();
-    button(id, label, ButtonKind::Normal, p).on_click(move |_, _, cx| {
-        cx.write_to_clipboard(ClipboardItem::new_string(value.clone()));
-    })
+    button(id, label, ButtonKind::Normal, p)
+        .debug_selector(|| id.into())
+        .on_click(move |_, _, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(value.clone()));
+        })
 }
 
 fn thread_anchor(thread: &ReviewThread) -> Option<CodeAnchor> {
@@ -166,14 +186,26 @@ pub(crate) fn render_inline_block(
     window: &mut Window,
     cx: &mut Context<ReviewBuddyWindow>,
 ) -> AnyElement {
+    inline_block(view, block, store, Palette::for_window(window), window, cx)
+}
+
+fn inline_block(
+    view: &mut ViewState,
+    block: &InlineBlockRef,
+    store: &PRStore,
+    p: Palette,
+    window: &mut Window,
+    cx: &mut Context<ReviewBuddyWindow>,
+) -> AnyElement {
     view.sync_pr(store);
-    let p = Palette::for_window(window);
-    match block.kind {
+    let content = match block.kind {
         InlineBlockKind::Composer => {
             let Some(draft) = store.composers.get(&block.id) else {
                 return div().into_any_element();
             };
-            card(p).child(composer(view, store, draft, p, window, cx)).into_any_element()
+            inline_panel(p)
+                .child(composer(view, store, draft, p, window, cx))
+                .into_any_element()
         }
         InlineBlockKind::ReviewThread => {
             let Some(thread) = store.threads.get(&block.id) else {
@@ -181,8 +213,17 @@ pub(crate) fn render_inline_block(
             };
             thread_card(view, store, thread, p, window, cx)
         }
-        _ => div().into_any_element(),
-    }
+        _ => return div().into_any_element(),
+    };
+    div()
+        .id(SharedString::from(block.id.clone()))
+        .w_full()
+        .min_w_0()
+        .max_w(px(784.))
+        .px_3()
+        .py_1()
+        .child(content)
+        .into_any_element()
 }
 
 fn thread_card(
@@ -195,49 +236,48 @@ fn thread_card(
 ) -> AnyElement {
     let expanded = view.resolved_expanded(store, thread);
     if thread.is_resolved && !expanded {
-        return div()
-            .px_2()
-            .child(resolved_header(store, thread, false, p, cx))
-            .into_any_element();
+        return resolved_header(store, thread, false, p, cx).into_any_element();
     }
 
     let code = CodeTypography::from_settings(&store.services.settings(), window);
-    let mut panel = if expanded {
-        card(p).child(resolved_header(store, thread, true, p, cx))
-    } else {
-        let status = if thread.is_outdated {
-            t("Outdated", "Устарело")
-        } else {
-            t("Open conversation", "Открытое обсуждение")
-        };
-        card(p).child(div().text_color(p.muted).child(status))
-    };
+    let mut panel = inline_panel(p)
+        .debug_selector(|| format!("review-thread-{}", thread.id))
+        .when(expanded, |panel| {
+            panel.child(resolved_header(store, thread, true, p, cx))
+        })
+        .when(thread.is_outdated && !expanded, |panel| {
+            panel.child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(p.muted)
+                    .child(t("Outdated", "Устарело")),
+            )
+        });
     let original = std::cell::OnceCell::new();
     for comment in &thread.comments {
-        let mut tools = bar()
-            .child(div().font_weight(FontWeight::SEMIBOLD).child(format!("@{}", comment.author)))
+        let identity = bar()
+            .min_w_0()
             .child(
                 div()
+                    .debug_selector(|| format!("review-author-{}", comment.id))
+                    .min_w_0()
+                    .truncate()
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(format!("@{}", comment.author)),
             )
-            .child(
-                div()
-                    .text_color(if comment.is_pending {
-                        p.accent
-                    } else {
-                        p.muted
-                    })
-                    .child(if comment.is_pending {
-                        t("Pending review", "Ревью не опубликовано")
-                    } else {
-                        t("Published", "Опубликовано")
-                    }),
-            );
+            .when(comment.is_pending, |identity| {
+                identity.child(
+                    div()
+                        .debug_selector(|| format!("review-pending-{}", comment.id))
+                        .text_color(p.accent)
+                        .child(t("Pending review", "Ревью не опубликовано")),
+                )
+            });
+        let mut tools = bar().gap_1();
         let edit = store.composer_for_edit(&comment.id);
         if comment.viewer_did_author && edit.is_none() {
             let (thread_id, comment_id) = (thread.id.clone(), comment.id.clone());
-            tools = tools.child(action(
+            let edit_button = action(
                 "edit-comment",
                 t("Edit", "Изменить"),
                 ButtonKind::Normal,
@@ -261,11 +301,12 @@ fn thread_card(
                         }
                     }
                 },
-            ));
+            );
+            tools = tools.child(quiet_button(edit_button, p));
         }
         if comment.viewer_did_author && !store.review_mutation_running() {
             let (thread_id, comment_id) = (thread.id.clone(), comment.id.clone());
-            tools = tools.child(action(
+            let delete_button = action(
                 "delete-comment",
                 t("Delete comment", "Удалить комментарий"),
                 ButtonKind::Normal,
@@ -284,15 +325,17 @@ fn thread_card(
                         store.delete_comment(&thread_id, &comment_id);
                     }
                 },
-            ));
+            );
+            tools = tools.child(quiet_button(delete_button, p));
         }
         if let Some(url) = &comment.url {
-            tools = tools.child(copy_button(
+            let copy_link = copy_button(
                 "copy-comment-link",
                 t("Copy link", "Копировать ссылку"),
                 url,
                 p,
-            ));
+            );
+            tools = tools.child(quiet_button(copy_link, p));
         }
         let body = if let Some(edit) = edit {
             composer(view, store, edit, p, window, cx)
@@ -310,19 +353,38 @@ fn thread_card(
         panel = panel.child(
             stack()
                 .id(SharedString::from(comment.id.clone()))
-                .border_b_1()
-                .border_color(p.border)
-                .pb_2()
-                .child(tools)
-                .child(body),
+                .gap_1()
+                .child(
+                    bar()
+                        .gap_1()
+                        .justify_between()
+                        .text_size(px(12.))
+                        .child(identity)
+                        .child(tools),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .debug_selector(|| format!("review-body-{}", comment.id))
+                        .child(body),
+                ),
         );
     }
     if let Some(reply) = store.composer_for_reply(&thread.id) {
-        panel = panel.child(composer(view, store, reply, p, window, cx));
+        panel = panel.child(
+            div()
+                .border_t_1()
+                .border_color(p.border)
+                .pt_2()
+                .child(composer(view, store, reply, p, window, cx)),
+        );
     } else {
         let id = thread.id.clone();
         panel = panel.child(
             bar()
+                .border_t_1()
+                .border_color(p.border)
+                .pt_2()
                 .child(action(
                     "reply",
                     t("Reply", "Ответить"),
@@ -339,11 +401,11 @@ fn thread_card(
                 .when(!thread.is_pending(), |bar| {
                     let id = thread.id.clone();
                     let title = if thread.is_resolved {
-                        t("Reopen conversation", "Возобновить обсуждение")
+                        t("Reopen thread", "Возобновить обсуждение")
                     } else {
-                        t("Resolve conversation", "Закрыть обсуждение")
+                        t("Resolve thread", "Закрыть обсуждение")
                     };
-                    bar.child(action(
+                    let resolve_button = action(
                         "resolve",
                         title,
                         ButtonKind::Normal,
@@ -359,7 +421,8 @@ fn thread_card(
                                 store.set_resolved(&id, resolve);
                             }
                         },
-                    ))
+                    );
+                    bar.child(quiet_button(resolve_button, p).h(px(28.)))
                 }),
         );
     }
@@ -377,26 +440,32 @@ fn resolved_header(
     let id = thread.id.clone();
     let disclosure = if expanded { "Hide" } else { "Show" };
     let label = if expanded {
-        t("Hide", "Скрыть")
+        t("Hide resolved thread", "Скрыть закрытое обсуждение")
     } else {
-        t("Show", "Показать")
+        t("Show resolved thread", "Показать закрытое обсуждение")
     };
     let excerpt = if expanded { None } else { thread_excerpt(thread) };
     div()
         .id(SharedString::from(format!("resolved-{}", thread.id)))
         .debug_selector(|| format!("resolved-row-{}", thread.id))
-        .h(px(30.))
+        .w_full()
+        .min_w_0()
+        .h(px(if expanded { 24. } else { 30. }))
         .flex()
         .items_center()
         .gap_2()
-        .px_2()
         .text_size(px(12.))
         .when(!expanded, |row| {
-            row.bg(p.panel).border_1().border_color(p.border).rounded_md()
+            row.px_2()
+                .bg(p.bg)
+                .border_1()
+                .border_color(p.border)
+                .rounded_md()
         })
         .child(
             div()
                 .flex_shrink_0()
+                .text_color(p.muted)
                 .font_weight(FontWeight::SEMIBOLD)
                 .child(t("✓ Resolved", "✓ Закрыто")),
         )
@@ -424,11 +493,18 @@ fn resolved_header(
                 .h_full()
                 .flex()
                 .items_center()
+                .gap_1()
                 .px_1()
                 .text_color(p.accent)
                 .hover(|style| style.underline())
                 .focus(|style| style.underline())
-                .child(label)
+                .child(if expanded { "▾" } else { "▸" })
+                .child(
+                    div()
+                        .whitespace_nowrap()
+                        .debug_selector(|| format!("resolved-label-{}", thread.id))
+                        .child(label),
+                )
                 .on_click(cx.listener(move |root, _, _, cx| {
                     let Some(store) = active_store(&mut root.state, &pr) else { return };
                     if !store.threads.get(&id).is_some_and(|thread| thread.is_resolved) {

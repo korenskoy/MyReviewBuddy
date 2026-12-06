@@ -278,14 +278,17 @@ impl Renderer<'_> {
                         &mut self.document,
                         separator,
                     ),
-                    MarkdownBlock::Suggestion(text) => suggestion(
-                        self.original,
-                        text,
-                        p,
-                        self.code,
-                        &mut self.document,
-                        separator,
-                    ),
+                    MarkdownBlock::Suggestion(text) => div()
+                        .py(px(2.))
+                        .child(suggestion(
+                            self.original,
+                            text,
+                            p,
+                            self.code,
+                            &mut self.document,
+                            separator,
+                        ))
+                        .into_any_element(),
                     MarkdownBlock::Quote(inner) => div()
                         .border_l_2()
                         .border_color(p.border)
@@ -631,7 +634,9 @@ fn suggestion(
             div()
                 .px(px(8.))
                 .py_1()
-                .bg(p.panel)
+                .bg(p.bg)
+                .text_size(px(12.))
+                .text_color(p.muted)
                 .font_weight(FontWeight::SEMIBOLD)
                 .child(t("Suggested change", "Предложенная правка")),
         )

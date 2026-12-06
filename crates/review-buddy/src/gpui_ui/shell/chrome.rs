@@ -3,7 +3,7 @@ use review_buddy_core::{ai::Action, diff::layout::DiffViewMode, PRDetail};
 
 use super::{ButtonKind, Palette, ReviewBuddyWindow};
 use crate::gpui_ui::{
-    controls::{button, icon, Icon},
+    controls::{button, icon, Icon, Tooltip},
     i18n::{plural, t},
     settings::font::CodeTypography,
 };
@@ -189,12 +189,17 @@ impl ReviewBuddyWindow {
                                     ("diff-split", t("Split", "Раздельно"), DiffViewMode::Split),
                                 ]
                                 .map(|(id, label, mode)| {
-                                    quiet(id, label, mode == pr.view_mode(), p).on_click(
-                                        cx.listener(move |root, _, _, cx| {
+                                    let hint = if mode == DiffViewMode::Split {
+                                        t("Old lines on the left, new lines on the right", "Старые строки слева, новые справа")
+                                    } else {
+                                        t("Old and new lines in one column", "Старые и новые строки в одной колонке")
+                                    };
+                                    quiet(id, label, mode == pr.view_mode(), p)
+                                        .tooltip(move |_, cx| cx.new(|_| Tooltip(hint.into())).into())
+                                        .on_click(cx.listener(move |root, _, _, cx| {
                                             crate::gpui_ui::files_changed::set_mode(root, mode);
                                             cx.notify();
-                                        }),
-                                    )
+                                        }))
                                 }),
                             ),
                         )

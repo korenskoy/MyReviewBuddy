@@ -160,6 +160,7 @@ pub(super) enum Icon {
     Description,
     Summary,
     Check,
+    CopyPath,
 }
 
 pub(super) fn icon(mark: Icon, color: Rgba) -> impl IntoElement {
@@ -190,6 +191,16 @@ pub(super) fn icon(mark: Icon, color: Rgba) -> impl IntoElement {
                     path.move_to(at(3.2, 7.));
                     path.line_to(at(5.8, 9.5));
                     path.line_to(at(10.8, 4.5));
+                }
+                Icon::CopyPath => {
+                    path.move_to(at(1.75, 9.));
+                    path.line_to(at(1.75, 1.75));
+                    path.line_to(at(9., 1.75));
+                    path.move_to(at(5., 5.));
+                    path.line_to(at(12.25, 5.));
+                    path.line_to(at(12.25, 12.25));
+                    path.line_to(at(5., 12.25));
+                    path.close();
                 }
             }
             if let Ok(path) = path.build() {

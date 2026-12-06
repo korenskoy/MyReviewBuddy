@@ -1,6 +1,6 @@
 use gpui::{px, Pixels, ShapedLine};
 use review_buddy_core::{
-    diff::layout::{DiffLayout, LayoutRow, RowKind},
+    diff::layout::{DiffLayout, DiffLayoutOptions, LayoutRow, RowKind},
     CodeAnchor, DiffSide, LineKind,
 };
 use std::ops::Range;
@@ -114,11 +114,13 @@ pub(super) struct ReadingPosition {
 enum RowKey {
     Line(DiffSide, i64),
     Block(String),
-    Structural(RowKind, i32),
+    Structural(RowKind, i32, Option<i64>),
 }
 
 impl ReadingPosition {
     pub fn at(layout: &DiffLayout, row: LayoutRow, offset: Pixels) -> Self {
+        let file = row.file as usize;
+        let diff = &layout.diff.files[file];
         let line = [DiffSide::Right, DiffSide::Left]
             .into_iter()
             .find_map(|side| line_number(layout, row, side).map(|n| RowKey::Line(side, n)));
@@ -126,11 +128,22 @@ impl ReadingPosition {
             if row.kind == RowKind::Block {
                 RowKey::Block(layout.blocks[row.a as usize].id.clone())
             } else {
-                RowKey::Structural(row.kind, row.a)
+                let revealed_line = match row.kind {
+                    RowKind::HunkHeader => {
+                        let h = row.a as usize;
+                        let expanded = layout.options.expanded_above
+                            .get(&DiffLayoutOptions::key(file, h)).copied().unwrap_or(0);
+                        Some(i64::from(diff.hunks[h].new_first()) - expanded - i64::from(row.b))
+                    }
+                    RowKind::ExpandFooter => diff.hunks.last()
+                        .map(|hunk| i64::from(hunk.new_end()) + i64::from(row.b)),
+                    _ => None,
+                };
+                RowKey::Structural(row.kind, row.a, revealed_line)
             }
         });
         Self {
-            path: layout.diff.files[row.file as usize].path().to_owned(),
+            path: diff.path().to_owned(),
             key,
             offset,
         }
@@ -150,11 +163,23 @@ impl ReadingPosition {
                 let row = layout.rows[r];
                 row.kind == RowKind::Block && layout.blocks[row.a as usize].id == *id
             }),
-            RowKey::Structural(RowKind::FileHeader, _) => return Some((header, px(0.))),
-            RowKey::Structural(kind, a) => layout.row_range_for_file(f).find(|&r| {
-                let row = layout.rows[r];
-                row.kind == *kind && row.a == *a
-            }),
+            RowKey::Structural(RowKind::FileHeader, _, _) => return Some((header, px(0.))),
+            RowKey::Structural(kind, a, revealed_line) => layout.row_range_for_file(f)
+                .find(|&r| {
+                    let row = layout.rows[r];
+                    row.kind == *kind && row.a == *a
+                })
+                // Once the last hidden lines are revealed, the gap row is gone.
+                // Keep reading at those lines instead of jumping to the file header.
+                .or_else(|| revealed_line.and_then(|n| {
+                    layout.row(f, DiffSide::Right, n).or_else(|| {
+                        if *kind == RowKind::ExpandFooter {
+                            layout.row(f, DiffSide::Right, n - 1)
+                        } else {
+                            None
+                        }
+                    })
+                })),
         };
         let row = target.and_then(|r| rows.index(f, r));
         Some((
@@ -279,6 +304,40 @@ mod tests {
             assert_eq!(split_row.file as usize, f);
             assert_eq!(line_number(&split, split_row, DiffSide::Left), Some(13));
             assert_eq!(offset, px(3.));
+        }
+    }
+
+    #[test]
+    fn revealing_the_last_hidden_lines_preserves_the_reading_position() {
+        let diff = Arc::new(UnifiedDiffParser::parse(&SyntheticDiff::make(Shape::new(1, 2, 20))));
+        let hunks = &diff.files[0].hunks;
+        let first_hidden_above = i64::from(hunks[0].new_end());
+        let first_hidden_below = i64::from(hunks[1].new_end()) + 6;
+        let mut options = DiffLayoutOptions::with_mode(DiffViewMode::Split);
+        options.show_expand_footer = true;
+        options.expanded_above.insert(DiffLayoutOptions::key(0, 1), 20);
+        options.expanded_below.insert(0, 6);
+        let before = DiffLayout::new(diff.clone(), options.clone());
+        let position = |kind, a| {
+            let row = before.rows.iter().find(|r| r.kind == kind && r.a == a).unwrap();
+            ReadingPosition::at(&before, *row, px(2.))
+        };
+        let middle = position(RowKind::HunkHeader, 1);
+        let bottom = position(RowKind::ExpandFooter, -1);
+        options.expanded_above.insert(
+            DiffLayoutOptions::key(0, 1),
+            i64::from(hunks[1].new_first()) - first_hidden_above,
+        );
+        options.expanded_below.insert(0, 8);
+        options.below_complete.insert(0);
+        let after = DiffLayout::new(diff, options);
+        let rows = VisibleRows::new(&after, "");
+        for (saved, expected) in [(middle, first_hidden_above), (bottom, first_hidden_below)] {
+            let (index, offset) = saved.restore(&after, &rows, px(21.)).unwrap();
+            assert_eq!(offset, px(2.));
+            let row = after.rows[rows.row(index).unwrap()];
+            assert_eq!(row.kind, RowKind::Expanded);
+            assert_eq!(line_number(&after, row, DiffSide::Right), Some(expected));
         }
     }
 
