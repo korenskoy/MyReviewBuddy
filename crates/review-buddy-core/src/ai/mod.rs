@@ -18,6 +18,8 @@ use std::sync::{
     Arc,
 };
 
+use crate::language::Language;
+
 pub use events::{ContentBlock, Event, RunResult, ToolResult};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -105,11 +107,22 @@ pub struct RunKey {
     pub action: Action,
     pub profile: Profile,
     pub prompt_format: u32,
+    /// The requested prose language, not a detection of the provider's output.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_language: Option<Language>,
 }
 
 impl RunKey {
     pub fn new(detail: &crate::PRDetail, action: Action, profile: Profile) -> Self {
-        Self { base_oid: detail.base_oid.clone(), head_oid: detail.head_oid.clone(), action, profile, prompt_format: PROMPT_FORMAT }
+        Self {
+            base_oid: detail.base_oid.clone(), head_oid: detail.head_oid.clone(), action, profile,
+            prompt_format: PROMPT_FORMAT, response_language: None,
+        }
+    }
+
+    pub fn with_response_language(mut self, language: Option<Language>) -> Self {
+        self.response_language = language;
+        self
     }
 
     pub fn matches_revision(&self, detail: &crate::PRDetail) -> bool {
@@ -336,6 +349,25 @@ pub trait ProviderAdapter: Send + Sync {
 mod tests {
     use super::*;
     use crate::persistence::AppSettings;
+
+    #[test]
+    fn run_key_language_is_optional_in_legacy_states_and_distinguishes_explicit_runs() {
+        let legacy = concat!(
+            r#"{"baseOid":"base","headOid":"head","action":"summary","#,
+            r#""profile":{"provider":"claude","model":null,"effort":null},"promptFormat":1}"#,
+        );
+        let automatic: RunKey = serde_json::from_str(legacy).unwrap();
+        assert_eq!(automatic.response_language, None);
+        assert_eq!(serde_json::to_string(&automatic).unwrap(), legacy);
+
+        let english = automatic.clone().with_response_language(Some(Language::English));
+        let russian = automatic.clone().with_response_language(Some(Language::Russian));
+        assert_ne!(automatic, english);
+        assert_ne!(english, russian);
+        let encoded = serde_json::to_value(&russian).unwrap();
+        assert_eq!(encoded["responseLanguage"], "russian");
+        assert_eq!(serde_json::from_value::<RunKey>(encoded).unwrap(), russian);
+    }
 
     #[test]
     fn legacy_model_migrates_with_default_effort_and_override_precedence() {

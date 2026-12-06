@@ -107,7 +107,9 @@ impl DiscussController {
             return;
         }
         let (Some(thread), Some(detail)) = (pr.discuss_threads.get(&self.thread_id), pr.detail.as_ref()) else { return };
-        let run = RunKey::new(detail, action, self.profile(pr, action));
+        let settings = pr.services.settings();
+        let profile = settings.profile(action, self.profiles.get(&action));
+        let run = RunKey::new(detail, action, profile).with_response_language(settings.resolved_ai_language());
         if let Err(e) = pr.services.adapter(run.profile.provider) {
             self.failure = Some(Failure::new(action, run.profile, "prepare", e));
             if action == Action::Discuss {
@@ -231,7 +233,7 @@ impl DiscussController {
                         }
                         before = Some(git.head_sha(&wt).map_err(ProviderError::Failed)?);
                     }
-                    let prompt = if first {
+                    let mut prompt = if first {
                         let (anchor, sha, selected, surrounding) = anchored_context(&env, &wt, &thread).map_err(ProviderError::Failed)?;
                         let context = before.as_ref().and_then(|head| {
                             let git = env.worktrees.as_ref()?;
@@ -247,6 +249,7 @@ impl DiscussController {
                     } else {
                         prompt_text
                     };
+                    prompts::append_response_language(&mut prompt, &run);
                     Ok((wt, before, prompt))
                 })();
                 with_pr(&env.pr_ref, move |s| {
@@ -322,7 +325,9 @@ impl DiscussController {
                         system_prompt: Some(prompts::system_prompt(&detail)),
                         json_schema: None,
                     };
-                    let result = adapter.run(request, &with_transcript(&transcript, &question), &cancel)?;
+                    let mut prompt = with_transcript(&transcript, &question);
+                    prompts::append_response_language(&mut prompt, &run);
+                    let result = adapter.run(request, &prompt, &cancel)?;
                     let body = clean_draft(result.text.as_deref().unwrap_or(""));
                     if body.is_empty() {
                         return Err(ProviderError::BadOutput);
@@ -380,6 +385,8 @@ impl DiscussController {
         run: RunKey,
         resume: Option<String>,
     ) -> Result<(), ProviderError> {
+        // The language belongs to the turn, not to the provider session.
+        let run = run.with_response_language(None);
         if self.session.as_ref().is_some_and(|(_, key, _)| *key == run) {
             return Ok(());
         }

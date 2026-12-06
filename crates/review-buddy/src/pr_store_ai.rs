@@ -216,16 +216,17 @@ impl PRStore {
             if current.is_some_and(|r| r.key.matches_revision(detail)) {
                 continue;
             }
-            let run = RunKey::new(detail, action, settings.profile(action, None));
+            let run = RunKey::new(detail, action, settings.profile(action, None))
+                .with_response_language(settings.resolved_ai_language());
             let exact = self.ai_cache.iter().find(|r| r.run().is_some_and(|r| r.key == run));
             let previous = self.ai_cache.iter().rev().find(|r| r.run().is_some_and(|r|
                 r.key.action == action && r.key.matches_revision(detail)));
             if let Some(result) = exact.or(previous).cloned() {
                 self.show_ai_result(result);
             } else {
-                let attempt = (action, run.base_oid, run.head_oid);
+                let attempt = (action, run.base_oid.clone(), run.head_oid.clone());
                 if self.auto_ai_attempted.insert(attempt) {
-                    self.start_ai(action, run.profile);
+                    self.start_ai(run);
                 }
             }
         }
@@ -243,11 +244,19 @@ impl PRStore {
     }
 
     pub fn start_summarize(&mut self) {
-        self.start_ai(Action::Summary, self.ai_profile(Action::Summary));
+        self.start_manual_ai(Action::Summary);
     }
 
     pub fn start_pre_review(&mut self) {
-        self.start_ai(Action::PreReview, self.ai_profile(Action::PreReview));
+        self.start_manual_ai(Action::PreReview);
+    }
+
+    fn start_manual_ai(&mut self, action: Action) {
+        let Some(detail) = self.detail.as_ref() else { return };
+        let settings = self.services.settings();
+        let profile = settings.profile(action, self.ai_overrides.get(&action));
+        let run = RunKey::new(detail, action, profile).with_response_language(settings.resolved_ai_language());
+        self.start_ai(run);
     }
 
     fn set_ai_state(&mut self, action: Action, state: TaskState) {
@@ -258,13 +267,14 @@ impl PRStore {
         }
     }
 
-    fn start_ai(&mut self, action: Action, profile: Profile) {
+    fn start_ai(&mut self, run: RunKey) {
+        let action = run.action;
         if self.ai_cancellations.contains_key(&action) {
             return;
         }
         let Some(detail) = self.detail.clone() else { return };
-        let run = RunKey::new(&detail, action, profile.clone());
         self.auto_ai_attempted.insert((action, run.base_oid.clone(), run.head_oid.clone()));
+        let profile = run.profile.clone();
         let fail = move |stage, error| TaskState::AiFailed(Failure::new(action, profile.clone(), stage, error));
         let adapter = match self.services.adapter(run.profile.provider) {
             Ok(adapter) => adapter,
@@ -309,6 +319,7 @@ impl PRStore {
                         Action::Summary => (prompts::SUMMARY_SCHEMA, prompts::summary(&detail)),
                         _ => (prompts::PRE_REVIEW_SCHEMA, prompts::pre_review(&detail)),
                     };
+                    prompts::append_response_language(&mut prompt, &run);
                     prompt.push_str(&format!("\n\nThe exact published diff at {}...{} follows. Use this diff for all paths and line numbers.\n<pr_diff>\n", run.base_oid, run.head_oid));
                     prompt.push_str(&String::from_utf8_lossy(&diff));
                     prompt.push_str("\n</pr_diff>");

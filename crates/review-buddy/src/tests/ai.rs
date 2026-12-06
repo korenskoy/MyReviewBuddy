@@ -9,6 +9,7 @@ use review_buddy_core::claude::session::{ClaudeError, SessionOutput};
 use review_buddy_core::claude::stream_events::{ClaudeEvent, ContentBlock, ToolResult};
 use review_buddy_core::claude::transcript::Role;
 use review_buddy_core::diff::layout::InlineBlockKind;
+use review_buddy_core::language::{AiResponseLanguage, InterfaceLanguage, Language};
 use review_buddy_core::persistence::AppSettings;
 use review_buddy_core::*;
 
@@ -322,12 +323,90 @@ fn pre_review_failure() {
 
 #[test]
 fn auto_run_ai_when_enabled() {
-    let settings = AppSettings { auto_summarize: true, auto_pre_review_max_lines: 100_000, ..Default::default() };
+    let settings = AppSettings {
+        auto_summarize: true, auto_pre_review_max_lines: 100_000,
+        interface_language: InterfaceLanguage::Russian, ai_response_language: AiResponseLanguage::Interface,
+        ..Default::default()
+    };
     let mut h = Harness::with(Opts { settings, ..Default::default() });
     h.one_shot.set_structured(r#"{"summary":"auto","readingOrder":[],"risks":[],"findings":[]}"#);
     h.load();
     assert_eq!(h.one_shot.configs().len(), 2);
-    assert_eq!(h.s().summary.as_ref().unwrap().summary, "auto");
+    let summary = h.s().summary.as_ref().unwrap();
+    assert_eq!(summary.summary, "auto");
+    assert_eq!(summary.run.as_ref().unwrap().key.response_language, Some(Language::Russian));
+    assert_eq!(h.s().findings_run.as_ref().unwrap().key.response_language, Some(Language::Russian));
+    h.services.update_settings(|s| s.ai_response_language = AiResponseLanguage::English);
+    h.act(|s| s.auto_run_ai());
+    assert_eq!(h.one_shot.configs().len(), 2);
+    assert_eq!(h.s().findings_run.as_ref().unwrap().key.response_language, Some(Language::Russian));
+}
+
+fn language_harness(provider: Provider) -> Harness {
+    let settings = AppSettings {
+        interface_language: InterfaceLanguage::Russian,
+        ai_response_language: AiResponseLanguage::Interface,
+        ai_profile: Some(Profile { provider, ..Default::default() }),
+        ..Default::default()
+    };
+    Harness::with_adapters(Opts { settings, ..Default::default() }, |s| {
+        let fake = s.adapters[&Provider::Codex].clone();
+        s.adapters.insert(Provider::OpenCode, fake.clone());
+        s.adapters.insert(Provider::Antigravity, fake);
+    })
+}
+
+#[test]
+fn summary_and_pre_review_pin_language_without_changing_schema_or_diff() {
+    for provider in Provider::ALL {
+        let mut h = language_harness(provider);
+        h.one_shot.set_structured(r#"{"summary":"Описание","readingOrder":[],"risks":[],"findings":[]}"#);
+        h.load();
+        let diff = h.worktrees.compare_diff.lock().unwrap().clone();
+        for language in [Language::Russian, Language::English] {
+            if language == Language::English {
+                h.services.update_settings(|s| s.ai_response_language = AiResponseLanguage::English);
+            }
+            h.act(|s| s.start_summarize());
+            assert_eq!(h.one_shot.last_config().json_schema.as_deref(), Some(prompts::SUMMARY_SCHEMA));
+            let summary = h.one_shot.last_prompt();
+            assert!(summary.contains(&format!("use {} for the summary, readingOrder[].reason and risks[].description", language.english_name())));
+            h.act(|s| s.start_pre_review());
+            assert_eq!(h.one_shot.last_config().json_schema.as_deref(), Some(prompts::PRE_REVIEW_SCHEMA));
+            let review = h.one_shot.last_prompt();
+            assert!(review.contains(&format!("use {} for the finding titles and body explanations", language.english_name())));
+            for prompt in [summary, review] {
+                let (instructions, sent) = prompt.split_once("<pr_diff>\n").unwrap();
+                assert!(instructions.contains("Keep schema keys, enum values, repository identifiers, paths, code (including suggestions), and quoted original text unchanged"));
+                assert_eq!(sent.strip_suffix("\n</pr_diff>").unwrap().as_bytes(), diff);
+            }
+        }
+        let mut state = h.services.store.load(&pr_ref());
+        assert_eq!(state.ai_cache.len(), 4);
+        for action in [Action::Summary, Action::PreReview] {
+            for language in [Language::Russian, Language::English] {
+                assert!(state.ai_cache.iter().any(|entry| entry.run().is_some_and(|run|
+                    run.key.action == action && run.key.profile.provider == provider && run.key.response_language == Some(language)
+                )));
+            }
+        }
+        // Prefer the exact cached language when no result is already displayed.
+        state.summary = None;
+        state.pre_review = None;
+        h.services.update_settings(|s| {
+            s.ai_response_language = AiResponseLanguage::Russian;
+            s.auto_summarize = true;
+            s.auto_pre_review_max_lines = 100_000;
+        });
+        h.act(move |s| {
+            s.apply_local(state);
+            s.auto_run_ai();
+        });
+        assert_eq!(h.one_shot.configs().len(), 4);
+        let summary = h.s().summary.as_ref().unwrap().run.as_ref().unwrap();
+        assert_eq!(summary.key.response_language, Some(Language::Russian));
+        assert_eq!(h.s().findings_run.as_ref().unwrap().key.response_language, Some(Language::Russian));
+    }
 }
 
 // MARK: - Discuss controller
@@ -397,6 +476,63 @@ fn first_message_wraps_context_then_raw() {
     assert_eq!(h.sessions.count(), 1); // same process reused
     send(&mut h, &id, "   ");
     assert_eq!(session.sent().len(), 2);
+}
+
+#[test]
+fn language_switch_keeps_discuss_reuse_resume_and_draft_fork() {
+    for provider in Provider::ALL {
+        let mut h = language_harness(provider);
+        h.load();
+        let anchor = h.anchor(0, 13);
+        let id = h.act(|s| s.start_discuss(Some(anchor), None)).unwrap();
+        send(&mut h, &id, "Explain `original_name`.");
+        let session = h.sessions.get(0);
+        assert!(session.sent()[0].contains("Explain `original_name`."));
+        assert!(session.sent()[0].contains("use Russian for the prose that answers the reviewer"));
+        session.reply("Ответ.", "test-thread");
+        h.drain();
+
+        h.services.update_settings(|s| s.ai_response_language = AiResponseLanguage::English);
+        send(&mut h, &id, "Can you elaborate?");
+        assert_eq!(h.sessions.count(), 1);
+        assert!(session.sent()[1].starts_with("Question:\nCan you elaborate?\n\n"));
+        assert!(session.sent()[1].contains("use English for the prose"));
+        assert!(!session.sent()[1].contains("use Russian"));
+        session.reply("It changes this line.", "test-thread");
+        h.drain();
+        session.emit(SessionOutput::Exited { status: 0, stderr: String::new() });
+        h.drain();
+
+        h.services.update_settings(|s| s.ai_response_language = AiResponseLanguage::Russian);
+        send(&mut h, &id, "What about this edge case?");
+        let resumed = h.sessions.get(1);
+        assert_eq!(resumed.config.resume_session_id.as_deref(), Some("test-thread"));
+        assert_eq!(resumed.config.append_system_prompt, session.config.append_system_prompt);
+        assert!(!resumed.config.append_system_prompt.as_deref().unwrap().contains("For this response only"));
+        assert!(resumed.sent()[0].starts_with("Question:\nWhat about this edge case?\n\n"));
+        assert!(resumed.sent()[0].contains("use Russian for the prose"));
+        resumed.reply("Риск есть.", "test-thread");
+        h.drain();
+
+        h.services.update_settings(|s| s.ai_response_language = AiResponseLanguage::English);
+        h.one_shot.set_text(Some("Please keep this check.\n\n```suggestion\noriginal_name();\n```"));
+        h.ctl(&id, |c, s| c.convert_to_comment(s));
+        let cfg = h.one_shot.last_config();
+        assert_eq!(cfg.resume_session_id.as_deref(), Some("test-thread"));
+        assert!(cfg.fork_session);
+        assert_eq!(cfg.append_system_prompt, resumed.config.append_system_prompt);
+        assert!(h.one_shot.last_prompt().contains("use English for the prose of the draft comment"));
+        assert!(h.s().composers.values().any(|c| c.text.contains("```suggestion\noriginal_name();\n```")));
+        assert_eq!(h.controller(&id).draft_run.as_ref().unwrap().key.response_language, Some(Language::English));
+        let thread = &h.s().discuss_threads[&id];
+        assert_eq!(thread.session_run.as_ref().unwrap().key.response_language, Some(Language::Russian));
+        assert_eq!(thread.messages.iter().find(|m| m.role == Role::User).unwrap().text, "Explain `original_name`.");
+
+        h.services.update_settings(|s| s.ai_response_language = AiResponseLanguage::Automatic);
+        send(&mut h, &id, "One last thing.");
+        assert_eq!(h.sessions.count(), 2);
+        assert_eq!(resumed.sent()[1], "Question:\nOne last thing.");
+    }
 }
 
 #[test]
@@ -674,29 +810,46 @@ fn queued_fix_from_an_old_revision_does_not_run() {
 
 #[test]
 fn queued_fix_pins_profile_and_context_even_when_settings_change() {
-    let (mut h, id1) = setup();
-    let a = h.anchor(1, 13);
-    let id2 = h.act(|s| s.start_discuss(Some(a), None)).unwrap();
-    send(&mut h, &id1, "first");
-    h.sessions.get(0).reply("Answer 1", "s1");
-    send(&mut h, &id2, "second");
-    h.sessions.get(1).reply("Answer 2", "s2");
-    h.drain();
-    h.ctl(&id1, |c, s| c.fix_it(s));
-    h.ctl(&id2, |c, s| {
-        c.profiles.insert(Action::Fix, Profile { model: Some("opus".into()), effort: Some("high".into()), ..Default::default() });
-        c.fix_it(s);
-        c.profiles.remove(&Action::Fix);
-    });
-    h.services.update_settings(|s| s.claude_model = "haiku".into());
-    h.worktrees.set_head("fix1");
-    h.sessions.get(2).reply("done", "writer1");
-    h.drain();
-    let writer = h.sessions.get(3);
-    assert_eq!(writer.config.model.as_deref(), Some("opus"));
-    assert_eq!(writer.config.effort.as_deref(), Some("high"));
-    assert!(writer.sent()[0].contains("Answer 2"));
-    assert_eq!(h.s().fix_status(&id2).unwrap().status, FixStatus::Running);
+    for provider in Provider::ALL {
+        let mut h = language_harness(provider);
+        h.load();
+        let a = h.anchor(0, 13);
+        let id1 = h.act(|s| s.start_discuss(Some(a), None)).unwrap();
+        let a = h.anchor(1, 13);
+        let id2 = h.act(|s| s.start_discuss(Some(a), None)).unwrap();
+        send(&mut h, &id1, "first");
+        h.sessions.get(0).reply("Answer 1", "s1");
+        send(&mut h, &id2, "second");
+        h.sessions.get(1).reply("Answer 2", "s2");
+        h.drain();
+        h.ctl(&id1, |c, s| c.fix_it(s));
+        assert!(h.sessions.get(2).sent()[0].contains("use Russian for the explanation of the fix only"));
+        h.ctl(&id2, |c, s| {
+            c.profiles.insert(Action::Fix, Profile { provider, model: Some("opus".into()), effort: Some("high".into()) });
+            c.fix_it(s);
+            c.profiles.remove(&Action::Fix);
+        });
+        let request = h.s().fix_status(&id2).unwrap();
+        assert_eq!(request.status, FixStatus::Queued);
+        assert_eq!(request.run.as_ref().unwrap().key.response_language, Some(Language::Russian));
+        h.services.update_settings(|s| {
+            s.ai_profile = Some(Profile { provider, model: Some("haiku".into()), effort: None });
+            s.ai_response_language = AiResponseLanguage::English;
+        });
+        h.worktrees.set_head("fix1");
+        h.sessions.get(2).reply("done", "writer1");
+        h.drain();
+        let writer = h.sessions.get(3);
+        assert_eq!(writer.config.model.as_deref(), Some("opus"));
+        assert_eq!(writer.config.effort.as_deref(), Some("high"));
+        assert_eq!(writer.config.resume_session_id, None);
+        let sent = writer.sent();
+        assert!(sent[0].contains("Answer 2"));
+        assert!(sent[0].contains(prompts::FIX_INSTRUCTION));
+        assert!(sent[0].contains("use Russian for the explanation of the fix only"));
+        assert!(sent[0].contains("existing conventions for source, comments, documentation and commit messages"));
+        assert_eq!(h.s().fix_status(&id2).unwrap().status, FixStatus::Running);
+    }
 }
 
 #[test]

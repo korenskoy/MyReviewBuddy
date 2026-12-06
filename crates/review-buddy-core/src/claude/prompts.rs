@@ -1,5 +1,6 @@
-//! All text sent to Claude lives here so it is reviewable and testable.
+//! Product prompts shared by AI providers.
 
+use crate::ai::{Action, RunKey};
 use crate::models::{CodeAnchor, DiffSide, PRDetail, ReviewThread};
 
 fn prefix(s: &str, n: usize) -> &str {
@@ -25,6 +26,22 @@ pub fn system_prompt(pr: &PRDetail) -> String {
         base = pr.base_ref_name,
         range = diff_range(pr),
     )
+}
+
+pub fn append_response_language(prompt: &mut String, run: &RunKey) {
+    let Some(language) = run.response_language else { return };
+    let prose = match run.action {
+        Action::Summary => "the summary, readingOrder[].reason and risks[].description",
+        Action::PreReview => "the finding titles and body explanations",
+        Action::Discuss => "the prose that answers the reviewer",
+        Action::DraftComment => "the prose of the draft comment",
+        Action::Fix => "the explanation of the fix only. Follow the repository's existing conventions for source, comments, documentation and commit messages",
+    };
+    prompt.push_str(&format!(
+        "\n\nFor this response only, use {} for {prose}. Do not carry this language instruction into future turns. \
+         Keep schema keys, enum values, repository identifiers, paths, code (including suggestions), and quoted original text unchanged by this instruction.",
+        language.english_name(),
+    ));
 }
 
 /// Wraps the reviewer's first question with the code context they selected.
