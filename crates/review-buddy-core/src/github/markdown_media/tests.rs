@@ -79,6 +79,42 @@ fn scoped_screenshots_use_bounded_read_only_contents_requests() {
 }
 
 #[test]
+fn explicit_pinned_raster_uses_another_commit_only_in_a_pr_repository() {
+    let scope = MarkdownImageScope::new(&detail());
+    let transport = Arc::new(Transport::default());
+    let client = GitHubClient::with(
+        transport.clone(),
+        Arc::new(StaticTokenProvider::new("fake")),
+        "https://api.github.com",
+    );
+    let pinned = "c".repeat(40);
+    for repo in ["example/product", "contributor/product"] {
+        let path = format!("https://github.com/{repo}/blob/{pinned}/shots/sample.JPEG?raw=true");
+        assert_eq!(scope.resolve(&path).unwrap().read(&client).unwrap(), b"fixture");
+    }
+    for (repo, path) in [
+        ("other/product", "shots/sample.jpg?raw=true"),
+        ("example/product", "shots/sample.svg?raw=true"),
+        ("contributor/product", "shots/sample.png?raw=1"),
+        ("contributor/product", "shots/sample.png"),
+        ("example/product", "shots/%2e%2e/sample.jpg?raw=true"),
+    ] {
+        let path = format!("https://github.com/{repo}/blob/{pinned}/{path}");
+        assert!(scope.resolve(&path).is_none(), "{path}");
+    }
+    let requests = transport.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    for (request, repo) in requests.iter().zip(["example/product", "contributor/product"]) {
+        assert_eq!(
+            request.url,
+            format!("https://api.github.com/repos/{repo}/contents/shots/sample.JPEG?ref={pinned}")
+        );
+        assert_eq!(request.header("Authorization"), Some("Bearer fake"));
+        assert!(request.bounded_media);
+    }
+}
+
+#[test]
 fn rejects_unknown_repositories_revisions_and_ambiguous_paths() {
     let scope = MarkdownImageScope::new(&detail());
     for src in [

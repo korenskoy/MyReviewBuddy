@@ -89,7 +89,8 @@ impl ImageTarget {
     }
 }
 
-/// Only a PR's exact base and head repository/revision pairs can use the authenticated API.
+/// Only a PR's base and head repositories can use the authenticated API.
+/// Relative paths use the head revision. Explicit raster URLs may pin a different commit.
 #[derive(Clone)]
 pub struct MarkdownImageScope {
     base: Option<RepositoryRevision>,
@@ -119,34 +120,46 @@ impl MarkdownImageScope {
             if !host.eq_ignore_ascii_case("github.com") {
                 return None;
             }
-            let path = match tail.split_once('?') {
-                Some((path, "raw=true" | "raw=1")) => path,
+            let (path, pinned_raster) = match tail.split_once('?') {
+                Some((path, "raw=true")) => (path, true),
+                Some((path, "raw=1")) => (path, false),
                 Some(_) => return None,
-                None => tail,
+                None => (tail, false),
             };
             let mut segments = path.splitn(5, '/');
             let (owner, repo) = (segments.next()?, segments.next()?);
             if segments.next()? != "blob" {
                 return None;
             }
-            let oid = segments.next()?;
-            let revision = [&self.base, &self.head].into_iter().flatten().find(|r| {
-                r.owner.eq_ignore_ascii_case(owner)
-                    && r.repo.eq_ignore_ascii_case(repo)
-                    && r.oid.eq_ignore_ascii_case(oid)
-            })?;
-            (revision, segments.next()?)
+            let candidate = RepositoryRevision::new(owner, repo, segments.next()?)?;
+            let path = decode_path(segments.next()?)?;
+            let mut revisions = [&self.base, &self.head].into_iter().flatten();
+            if !revisions.any(|r| {
+                r.owner == candidate.owner
+                    && r.repo == candidate.repo
+                    && (r.oid == candidate.oid || (pinned_raster && raster_suffix(&path)))
+            }) {
+                return None;
+            }
+            (candidate, path)
         } else {
             if src.contains('?') {
                 return None;
             }
-            (self.head.as_ref()?, src.strip_prefix("./").unwrap_or(src))
+            (
+                self.head.as_ref()?.clone(),
+                decode_path(src.strip_prefix("./").unwrap_or(src))?,
+            )
         };
-        Some(ImageTarget(Target::Repository(RepositoryImage {
-            revision: revision.clone(),
-            path: decode_path(path)?,
-        })))
+        Some(ImageTarget(Target::Repository(RepositoryImage { revision, path })))
     }
+}
+
+fn raster_suffix(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or_default();
+    name.rsplit_once('.').is_some_and(|(_, ext)| {
+        ["png", "jpg", "jpeg", "webp"].iter().any(|allowed| ext.eq_ignore_ascii_case(allowed))
+    })
 }
 
 fn decode_path(path: &str) -> Option<String> {
