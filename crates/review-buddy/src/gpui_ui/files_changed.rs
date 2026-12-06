@@ -1,7 +1,7 @@
 use gpui::{
     canvas, div, list, px, AnyElement, ClipboardItem, Context, DispatchPhase, FocusHandle,
     InteractiveElement, IntoElement, KeyDownEvent, ListAlignment, ListOffset, ListState,
-    MouseButton, ParentElement, Pixels, StatefulInteractiveElement, Styled, Window,
+    MouseButton, ParentElement, Pixels, Styled, Window,
 };
 use review_buddy_core::{
     diff::layout::{DiffViewMode, InlineBlockKind, RowKind},
@@ -11,7 +11,7 @@ use review_buddy_core::{
 use std::{collections::HashMap, sync::Arc};
 
 use super::{
-    controls::{button, ButtonKind, Palette},
+    controls::Palette,
     diff_geometry::{visible_anchor, ReadingPosition, VisibleRows},
     files_tree::FileTreeView,
     settings::font::CodeTypography,
@@ -120,10 +120,10 @@ impl FilesChangedView {
             self.drag = None;
             if store.selection.as_ref().is_some_and(|s| {
                 store.files().get(s.file).is_none_or(|f| f.path() != s.path)
-                    || store.layout.as_ref().is_none_or(|layout| {
-                        visible_anchor(layout, &self.rows, s.anchor()).is_none()
-                    })
+                    || self.rows.file_start(s.file).is_none()
             }) {
+                // Overview can select lines outside the loaded hunks. Only the
+                // action bar requires both endpoints to be present in the diff.
                 store.clear_selection();
             }
         }
@@ -386,6 +386,13 @@ pub(super) fn review_action(root: &mut ReviewBuddyWindow, action: ReviewAction) 
     true
 }
 
+pub(super) fn set_mode(root: &mut ReviewBuddyWindow, mode: DiffViewMode) {
+    if let Some(store) = root.state.current_pr_mut() {
+        root.files.report_position(store);
+        store.set_mode(mode);
+    }
+}
+
 fn on_key(
     root: &mut ReviewBuddyWindow,
     event: &KeyDownEvent,
@@ -461,6 +468,7 @@ pub(crate) fn render(
     state: &mut AppState,
     window: &mut Window,
     cx: &mut Context<ReviewBuddyWindow>,
+    header: AnyElement,
 ) -> AnyElement {
     let p = Palette::for_window(window);
     let settings = state.services.settings();
@@ -477,57 +485,8 @@ pub(crate) fn render(
         window.focus(&focus);
         store.wants_focus = false;
     }
-    let stats = if view.rows.file_count() == store.files().len() {
-        format!("{} files", view.rows.file_count())
-    } else {
-        format!(
-            "{} of {} files",
-            view.rows.file_count(),
-            store.files().len()
-        )
-    };
-    let mode = store.view_mode();
-    let toolbar = div()
-        .flex()
-        .flex_wrap()
-        .flex_shrink_0()
-        .items_center()
-        .gap_1()
-        .px_2()
-        .py_1()
-        .bg(p.panel)
-        .border_b_1()
-        .border_color(p.border)
-        .child(div().min_w_0().truncate().text_color(p.muted).child(stats))
-        .child(div().flex_1())
-        .children(
-            [
-                ("Unified", DiffViewMode::Unified),
-                ("Split", DiffViewMode::Split),
-            ]
-            .map(|(label, value)| {
-                button(
-                    label,
-                    label,
-                    if mode == value {
-                        ButtonKind::Selected
-                    } else {
-                        ButtonKind::Normal
-                    },
-                    p,
-                )
-                .tab_index(0)
-                .focus(move |d| d.border_color(p.accent))
-                .on_click(cx.listener(move |root, _, _, cx| {
-                    if let Some(store) = root.state.current_pr_mut() {
-                        root.files.report_position(store);
-                        store.set_mode(value);
-                        cx.notify();
-                    }
-                }))
-            }),
-        );
-    let tree = super::files_tree::render(&mut view.tree, store, p, window, cx);
+    let tree =
+        super::files_tree::render(&mut view.tree, store, view.rows.file_count(), p, window, cx);
     let body = if view.rows.len() > 0 {
         view.code_width = px(0.);
         let selection = (view.drag.is_none())
@@ -656,20 +615,28 @@ pub(crate) fn render(
                 cx.notify();
             }
         }))
-        .child(toolbar)
         .child(
             div().flex().flex_1().min_h_0().child(tree).child(
                 div()
-                    .id("diff-pane")
-                    .track_focus(&focus)
-                    .relative()
+                    .flex()
+                    .flex_col()
                     .flex_1()
                     .min_w_0()
-                    .h_full()
-                    .border_1()
-                    .border_color(p.bg)
-                    .focus(move |d| d.border_color(p.accent))
-                    .child(body),
+                    .min_h_0()
+                    .child(header)
+                    .child(
+                        div()
+                            .id("diff-pane")
+                            .debug_selector(|| "diff-pane".into())
+                            .track_focus(&focus)
+                            .relative()
+                            .flex_1()
+                            .min_h_0()
+                            .border_1()
+                            .border_color(p.bg)
+                            .focus(move |d| d.border_color(p.accent))
+                            .child(body),
+                    ),
             ),
         )
         .into_any_element()

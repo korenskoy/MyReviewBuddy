@@ -760,33 +760,41 @@ impl ReviewBuddyWindow {
                             ),
                         );
                     } else {
-                        if let Some(detail) =
-                            self.state.current_pr().and_then(|pr| pr.detail.as_ref())
-                        {
-                            let width = workspace_width
-                                - discuss_width.filter(|_| discussing).unwrap_or_default();
-                            primary = primary.child(self.pr_metadata(detail, width, palette, cx));
-                        }
-                        primary = primary
+                        let width = workspace_width
+                            - discuss_width.filter(|_| discussing).unwrap_or_default()
+                            - super::files_tree::pane_width(window.viewport_size().width);
+                        let metadata = self
+                            .state
+                            .current_pr()
+                            .and_then(|pr| pr.detail.as_ref())
+                            .map(|detail| self.pr_metadata(detail, width, palette, cx));
+                        let header = div()
+                            .flex()
+                            .flex_col()
+                            .flex_none()
+                            .children(metadata)
                             .children(self.disclosures(palette, window, cx))
-                            .child(
-                                div()
-                                    .id("files-surface")
-                                    .debug_selector(|| "files-surface".into())
-                                    .flex_1()
-                                    .min_h_0()
-                                    .min_w_0()
-                                    .child(super::files_changed::render(
-                                        &mut self.files,
-                                        &mut self.state,
-                                        window,
-                                        cx,
-                                    )),
-                            );
+                            .into_any_element();
+                        primary = primary.child(
+                            div()
+                                .id("files-surface")
+                                .debug_selector(|| "files-surface".into())
+                                .flex_1()
+                                .min_h_0()
+                                .min_w_0()
+                                .child(super::files_changed::render(
+                                    &mut self.files,
+                                    &mut self.state,
+                                    window,
+                                    cx,
+                                    header,
+                                )),
+                        );
                     }
                     row = row.child(primary);
                 }
                 if discussing {
+                    self.discuss.set_replaces_diff(discuss_width.is_none());
                     if discuss_width.is_some() {
                         row = row.child(chrome::discuss_grip(palette));
                     }

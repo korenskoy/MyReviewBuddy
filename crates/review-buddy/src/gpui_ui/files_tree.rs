@@ -1,7 +1,7 @@
 use gpui::prelude::FluentBuilder;
 use gpui::{
     div, px, uniform_list, AnyElement, AppContext, Context, Div, Entity, FocusHandle, Focusable,
-    InteractiveElement, IntoElement, ParentElement, ScrollStrategy, SharedString, Stateful,
+    InteractiveElement, IntoElement, ParentElement, Pixels, ScrollStrategy, SharedString, Stateful,
     StatefulInteractiveElement, Styled, UniformListScrollHandle, Window,
 };
 use review_buddy_core::{codeowners::CodeOwners, DiffSet, FileStatus};
@@ -203,9 +203,14 @@ pub(super) fn key(root: &mut ReviewBuddyWindow, key: &str) -> bool {
     true
 }
 
+pub(super) fn pane_width(window_width: Pixels) -> Pixels {
+    px((f32::from(window_width) * 0.18).clamp(156., 246.))
+}
+
 pub(super) fn render(
     view: &mut FileTreeView,
     store: &PRStore,
+    count: usize,
     p: Palette,
     window: &mut Window,
     cx: &mut Context<ReviewBuddyWindow>,
@@ -278,9 +283,14 @@ pub(super) fn render(
         root.files.tree.owners_open = false;
         cx.notify();
     }));
-    let width = px((f32::from(window.viewport_size().width) * 0.23).clamp(156., 270.));
+    let total = store.files().len();
+    let stats = if count < total {
+        format!("{count} of {total} files · {} viewed", store.viewed_count())
+    } else {
+        format!("{} / {total} files viewed", store.viewed_count())
+    };
     div()
-        .w(width)
+        .w(pane_width(window.viewport_size().width))
         .h_full()
         .flex_shrink_0()
         .flex()
@@ -358,6 +368,7 @@ pub(super) fn render(
         .child(
             div()
                 .id("files-tree")
+                .debug_selector(|| "files-tree".into())
                 .track_focus(&focus)
                 .flex_1()
                 .min_h_0()
@@ -377,11 +388,7 @@ pub(super) fn render(
                 .text_size(px(11.))
                 .text_color(p.muted)
                 .truncate()
-                .child(format!(
-                    "{} / {} files viewed",
-                    store.viewed_count(),
-                    store.files().len()
-                )),
+                .child(stats),
         )
 }
 

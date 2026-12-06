@@ -441,15 +441,18 @@ fn shell_summary_keeps_live_diff_filters_and_keyboard_focus(cx: &mut TestAppCont
     edit_pr(&root, cx, |store| store.wants_focus = true);
     draw(cx);
     let diff_focus = cx.update(|w, app| w.focused(app)).unwrap();
-    let original_diff = cx.debug_bounds("files-surface").unwrap();
+    let original_diff = cx.debug_bounds("diff-pane").unwrap();
+    let original_tree = cx.debug_bounds("files-tree").unwrap();
     assert!(cx.debug_bounds("ai-panel").is_none());
     assert!(fixture.one_shot.configs().is_empty());
 
     click(cx, "pr-description");
     click(cx, "ai-summary-tab");
     draw(cx);
-    let diff = cx.debug_bounds("files-surface").unwrap();
+    let diff = cx.debug_bounds("diff-pane").unwrap();
     assert!(diff.size.height > original_diff.size.height / 2.);
+    assert!(diff.origin.y > original_diff.origin.y);
+    assert_eq!(cx.debug_bounds("files-tree").unwrap(), original_tree);
     assert!(cx.debug_bounds("pr-description-body").unwrap().size.height <= px(180.));
     assert!(cx.debug_bounds("ai-panel").unwrap().size.height <= px(180.));
     assert!(cx.debug_bounds("ai-summary-outdated").is_some());
@@ -487,7 +490,7 @@ fn shell_summary_keeps_live_diff_filters_and_keyboard_focus(cx: &mut TestAppCont
     draw(cx);
     assert!(!root.read_with(cx, |root, _| root.ai.summary_open()));
     assert_eq!(
-        cx.debug_bounds("files-surface").unwrap().size,
+        cx.debug_bounds("diff-pane").unwrap().size,
         original_diff.size
     );
     click(cx, "overview-tab");
@@ -516,6 +519,21 @@ fn shell_summary_keeps_live_diff_filters_and_keyboard_focus(cx: &mut TestAppCont
 fn shell_discuss_falls_back_to_one_pane_and_resizes_when_wide(cx: &mut TestAppContext) {
     let mut fixture = Harness::new();
     fixture.load();
+    let store = fixture.s();
+    let line = first_addition(store, 0);
+    let thread = review_buddy_core::DiscussThread::new(
+        store.pr_ref.clone(),
+        review_buddy_core::CodeAnchor::new(
+            store.files()[0].path().to_owned(),
+            DiffSide::Right,
+            line,
+            line,
+        ),
+        store.detail.as_ref().unwrap().head_oid.clone(),
+        0,
+    );
+    store.active_discuss_id = Some(thread.id.clone());
+    store.update_discuss_thread(thread);
     fixture.app.ui.show_discuss_panel = true;
     let (root, cx) = mount_shell(&mut fixture, cx);
     cx.simulate_resize(size(px(680.), px(620.)));
@@ -526,7 +544,7 @@ fn shell_discuss_falls_back_to_one_pane_and_resizes_when_wide(cx: &mut TestAppCo
         px(680.)
     );
 
-    click(cx, "files-tab");
+    click(cx, "discuss-anchor");
     draw(cx);
     assert!(!root.read_with(cx, |root, _| root.state.ui.show_discuss_panel));
     assert!(cx.debug_bounds("files-surface").is_some());

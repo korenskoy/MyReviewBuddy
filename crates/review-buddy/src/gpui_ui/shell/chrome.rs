@@ -1,5 +1,5 @@
 use gpui::{prelude::*, *};
-use review_buddy_core::{ai::Action, PRDetail};
+use review_buddy_core::{ai::Action, diff::layout::DiffViewMode, PRDetail};
 
 use super::{ButtonKind, Palette, ReviewBuddyWindow};
 use crate::gpui_ui::{controls::button, review::markdown, settings::font::CodeTypography};
@@ -149,6 +149,27 @@ impl ReviewBuddyWindow {
                                 ))
                             }),
                         ),
+                )
+                .when(
+                    pr.diff.is_some() && !pr.show_overview && !reviewing && !pre_review,
+                    |row| {
+                        row.child(
+                            div().flex().items_center().rounded_md().bg(p.bg).children(
+                                [
+                                    ("diff-unified", "Unified", DiffViewMode::Unified),
+                                    ("diff-split", "Split", DiffViewMode::Split),
+                                ]
+                                .map(|(id, label, mode)| {
+                                    quiet(id, label, mode == pr.view_mode(), p).on_click(
+                                        cx.listener(move |root, _, _, cx| {
+                                            crate::gpui_ui::files_changed::set_mode(root, mode);
+                                            cx.notify();
+                                        }),
+                                    )
+                                }),
+                            ),
+                        )
+                    },
                 )
                 .when(pr.detail.is_some(), |row| {
                     let pending = pr.pending_comment_count();
