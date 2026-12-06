@@ -180,7 +180,8 @@ cargo run --locked --no-default-features --features egui-ui -- --synthetic small
   --ui-script "selectfirst;comment;typecomment:Hello;snap:comment;split;snap:split;quit"
 ```
 
-`Resources/AppIcon.png` contains the full-square app artwork. After changing it, run
+`Resources/AppIcon.svg` is the editable app icon. After changing it, export the PNG with
+`rsvg-convert Resources/AppIcon.svg -o Resources/AppIcon.png`, then run
 `swift Scripts/make-icon.swift` to rebuild the bundled macOS icon at all supported sizes.
 
 ## Project layout

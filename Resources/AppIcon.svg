@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <title>Review Buddy</title>
+  <path fill="#212735" stroke="#394458" stroke-width="10" d="M512 100C886 100 924 138 924 512S886 924 512 924 100 886 100 512 138 100 512 100Z"/>
+  <path fill="#DFE9FF" d="M342 251H682C760 251 802 293 802 371V560C802 638 760 680 682 680H436L332 779Q315 793 315 771V678C253 670 222 628 222 560V371C222 293 264 251 342 251Z"/>
+  <g fill="none" stroke-linecap="round">
+    <path stroke="#B73B4D" stroke-width="34" d="M337 393h64"/>
+    <path stroke="#B73B4D" stroke-width="43" d="M461 393h225"/>
+    <path stroke="#087D59" stroke-width="34" d="M337 538h64m-32-32v64"/>
+    <path stroke="#087D59" stroke-width="43" d="M461 538h172"/>
+  </g>
+</svg>
