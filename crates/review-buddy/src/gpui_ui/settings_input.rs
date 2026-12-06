@@ -53,19 +53,23 @@ pub(super) fn command(
     action: impl Fn(&mut Root, &mut Window, &mut Cx<'_>) + Clone + 'static,
 ) -> Stateful<Div> {
     let id = id.into();
-    focusable(button(id.clone(), label, kind, p), &view.focus(id, cx))
-        .on_click(cx.listener({
-            let action = action.clone();
-            move |root, _, window, cx| action(root, window, cx)
-        }))
-        .on_key_down(
-            cx.listener(move |root, event: &gpui::KeyDownEvent, window, cx| {
-                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                    cx.stop_propagation();
-                    action(root, window, cx);
-                }
-            }),
-        )
+    focusable(
+        button(id.clone(), label, kind, p),
+        &view.focus(id.clone(), cx),
+    )
+    .debug_selector(move || id.to_string())
+    .on_click(cx.listener({
+        let action = action.clone();
+        move |root, _, window, cx| action(root, window, cx)
+    }))
+    .on_key_down(
+        cx.listener(move |root, event: &gpui::KeyDownEvent, window, cx| {
+            if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                cx.stop_propagation();
+                action(root, window, cx);
+            }
+        }),
+    )
 }
 
 pub(super) fn choices<T: Clone + PartialEq + 'static>(
@@ -80,15 +84,28 @@ pub(super) fn choices<T: Clone + PartialEq + 'static>(
 ) -> Div {
     let id = id.into();
     let current = current.into();
+    #[cfg(all(test, feature = "gpui-test-support"))]
+    view.choice_captions.insert(id.clone(), current.clone());
     let open = view.open_choice.as_ref().filter(|open| open.id == id);
     let shown = open.is_some();
-    let mut list = div().flex().flex_col().gap_0p5().w(px(250.)).max_w_full();
+    let mut list = div()
+        .flex()
+        .flex_col()
+        .gap_0p5()
+        .w(px(250.))
+        .min_w_0()
+        .max_w_full();
     let toggle = button(id.clone(), "", ButtonKind::Normal, p)
+        .debug_selector({
+            let id = id.clone();
+            move || id.to_string()
+        })
         .w_full()
         .justify_between()
-        .child(div().truncate().child(current))
+        .child(div().min_w_0().truncate().child(current))
         .child(
             div()
+                .flex_none()
                 .text_color(p.muted)
                 .child(if shown { "▴" } else { "▾" }),
         );
@@ -132,6 +149,7 @@ pub(super) fn choices<T: Clone + PartialEq + 'static>(
         for (index, option) in options.iter().enumerate() {
             let item = div()
                 .id((id.clone(), index))
+                .debug_selector(|| format!("{id}-option-{index}"))
                 .px_2()
                 .py_1()
                 .flex_shrink_0()
@@ -237,7 +255,7 @@ pub(super) fn row(label: impl Into<SharedString>, control: impl IntoElement) -> 
         .justify_between()
         .gap_3()
         .py_1()
-        .child(div().pt_1().flex_1().child(label.into()))
+        .child(div().pt_1().flex_1().min_w_0().child(label.into()))
         .child(control)
 }
 

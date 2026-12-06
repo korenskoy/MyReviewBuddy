@@ -86,6 +86,20 @@ impl TextEditor {
         self
     }
 
+    pub(crate) fn set_placeholder(&mut self, placeholder: &'static str, cx: &mut Context<Self>) {
+        if let Some((current, _)) = &mut self.prompt {
+            if *current != placeholder {
+                *current = placeholder;
+                cx.notify();
+            }
+        }
+    }
+
+    #[cfg(all(test, feature = "gpui-test-support"))]
+    pub(super) fn placeholder(&self) -> Option<&'static str> {
+        self.prompt.map(|(placeholder, _)| placeholder)
+    }
+
     pub(crate) fn bind_keys(cx: &mut App) {
         const SCOPE: Option<&str> = Some("ReviewTextEditor");
         let (submit, all, copy, cut, paste) = if cfg!(target_os = "macos") {

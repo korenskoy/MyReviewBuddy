@@ -13,6 +13,7 @@ use gpui::{
 use review_buddy_core::{
     ai::{Action, Effort, Profile, Provider},
     diff::layout::DiffViewMode,
+    language::{AiResponseLanguage, InterfaceLanguage},
     persistence::{AppSettings, CODE_LINE_HEIGHT_RANGE, CODE_SIZE_RANGE},
 };
 
@@ -20,6 +21,7 @@ use crate::{app::AppState, services::Catalog as ModelCatalog};
 
 use super::{
     controls::{button, ButtonKind, Palette, TextInput, TextInputEvent},
+    i18n::{self, plural, t},
     shell::ReviewBuddyWindow as Root,
 };
 #[path = "settings_font.rs"]
@@ -39,12 +41,21 @@ enum Tab {
 }
 
 impl Tab {
-    fn label(self) -> &'static str {
+    fn id(self) -> &'static str {
         match self {
             Self::Review => "Review",
             Self::Accounts => "Accounts",
             Self::Ai => "AI",
             Self::Repositories => "Repositories",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Review => t("Review", "Ревью"),
+            Self::Accounts => t("Accounts", "Аккаунты"),
+            Self::Ai => "AI",
+            Self::Repositories => t("Repositories", "Репозитории"),
         }
     }
 }
@@ -56,8 +67,10 @@ pub(crate) struct SettingsView {
     open_choice: Option<OpenChoice>,
     accounts: Accounts,
     new_repo: Option<Field>,
-    repo_error: Option<&'static str>,
+    repo_error: Option<RepoError>,
     clone_edit: Option<CloneEdit>,
+    #[cfg(all(test, feature = "gpui-test-support"))]
+    choice_captions: HashMap<SharedString, SharedString>,
 }
 
 impl Default for SettingsView {
@@ -87,6 +100,8 @@ impl SettingsView {
             new_repo: None,
             repo_error: None,
             clone_edit: None,
+            #[cfg(all(test, feature = "gpui-test-support"))]
+            choice_captions: HashMap::new(),
         }
     }
 
@@ -117,6 +132,7 @@ pub(crate) fn render(
     let p = Palette::for_window(window);
     let nav = div()
         .flex()
+        .flex_wrap()
         .gap_1()
         .px_4()
         .py_2()
@@ -131,7 +147,7 @@ pub(crate) fn render(
                 };
                 command(
                     view,
-                    tab.label(),
+                    tab.id(),
                     tab.label(),
                     kind,
                     p,
@@ -191,6 +207,26 @@ fn review_tab(
     p: Palette,
     cx: &mut Cx<'_>,
 ) -> Div {
+    use InterfaceLanguage::*;
+    let languages = [
+        (System, t("System", "Язык системы")),
+        (English, "English"),
+        (Russian, "Русский"),
+    ];
+    let language = row(
+        t("Interface language", "Язык интерфейса"),
+        language_choices(
+            view,
+            "interface-language",
+            s.interface_language,
+            languages,
+            p,
+            cx,
+            |s, value| {
+                s.interface_language = value;
+            },
+        ),
+    );
     let catalog = Catalog::installed();
     let saved_face = s.code_font_face.as_deref();
     let saved_style = s.code_font_style.as_deref();
@@ -201,13 +237,15 @@ fn review_tab(
     let (typography, limit) = CodeTypography::resolve(s, window);
     let mut font_rows = vec![
         row(
-            "Face",
+            t("Face", "Гарнитура"),
             choices(
                 view,
                 "code-face",
-                saved_face.unwrap_or(SYSTEM).to_owned(),
+                saved_face
+                    .unwrap_or(t(SYSTEM, "Системный шрифт"))
+                    .to_owned(),
                 s.code_font_face.clone(),
-                std::iter::once(Choice::new(None, SYSTEM))
+                std::iter::once(Choice::new(None, t(SYSTEM, "Системный шрифт")))
                     .chain(catalog.families().map(|name| {
                         let item = Choice::new(Some(name.to_owned()), name.to_owned());
                         if catalog
@@ -235,7 +273,7 @@ fn review_tab(
         )
         .into_any_element(),
         row(
-            "Style",
+            t("Style", "Начертание"),
             choices(
                 view,
                 "code-style",
@@ -247,8 +285,11 @@ fn review_tab(
                         if font::style_is_selectable(family, name, window) {
                             Choice::new(name.to_owned(), name.to_owned())
                         } else {
-                            Choice::new(name.to_owned(), format!("{name} (unavailable)"))
-                                .unavailable()
+                            Choice::new(
+                                name.to_owned(),
+                                format!("{name} ({})", t("unavailable", "недоступно")),
+                            )
+                            .unavailable()
                         }
                     })
                     .collect(),
@@ -267,11 +308,11 @@ fn review_tab(
         )
         .into_any_element(),
         row(
-            "Size",
+            t("Size", "Размер"),
             stepper(
                 view,
                 "code-size",
-                format!("{:.1} pt", s.code_size()),
+                format!("{:.1} {}", s.code_size(), t("pt", "пт")),
                 CODE_SIZE_RANGE,
                 0.5,
                 AppSettings::code_size,
@@ -283,7 +324,7 @@ fn review_tab(
         )
         .into_any_element(),
         row(
-            "Line height",
+            t("Line height", "Высота строки"),
             stepper(
                 view,
                 "code-spacing",
@@ -309,7 +350,7 @@ fn review_tab(
     }) {
         font_rows.push(
             note(
-                "GPUI 0.2.2 cannot apply the axis values of a named variable style.",
+                t("GPUI 0.2.2 cannot apply the axis values of a named variable style.", "GPUI 0.2.2 не поддерживает параметры именованных начертаний вариативных шрифтов."),
                 p,
             )
             .into_any_element(),
@@ -317,15 +358,26 @@ fn review_tab(
     }
 
     form()
-        .child(section("Code font", p, font_rows))
         .child(section(
-            "Automation",
+            t("Language", "Язык"),
+            p,
+            [
+                language.into_any_element(),
+                note(t(
+                    "System uses the first supported language in your system preferences, or English if none match.",
+                    "Если ни один системный язык не поддерживается, приложение использует английский.",
+                ), p).into_any_element(),
+            ],
+        ))
+        .child(section(t("Code font", "Шрифт кода"), p, font_rows))
+        .child(section(
+            t("Automation", "Автоматизация"),
             p,
             [
                 toggle(
                     view,
                     "auto-summary",
-                    "Summarize pull requests when opened",
+                    t("Summarize pull requests when opened", "Создавать сводку при открытии PR"),
                     s.auto_summarize,
                     p,
                     cx,
@@ -335,14 +387,14 @@ fn review_tab(
                 )
                 .into_any_element(),
                 row(
-                    "Auto pre-review up to",
+                    t("Auto pre-review up to", "Предварительная проверка до"),
                     stepper(
                         view,
                         "auto-pre-review",
                         if s.auto_pre_review_max_lines == 0 {
-                            "Off".to_owned()
+                            t("Off", "Выкл.").to_owned()
                         } else {
-                            format!("{} changed lines", s.auto_pre_review_max_lines)
+                            changed_lines(s.auto_pre_review_max_lines)
                         },
                         0.0..=5000.0,
                         100.0,
@@ -357,22 +409,22 @@ fn review_tab(
             ],
         ))
         .child(section(
-            "Diff",
+            t("Diff", "Изменения"),
             p,
             [
                 row(
-                    "Default view",
+                    t("Default view", "Вид по умолчанию"),
                     choices(
                         view,
                         "diff-mode",
                         match s.view_mode {
-                            DiffViewMode::Split => "Split",
-                            DiffViewMode::Unified => "Unified",
+                            DiffViewMode::Split => t("Split", "Раздельный"),
+                            DiffViewMode::Unified => t("Unified", "Совмещённый"),
                         },
                         s.view_mode,
                         vec![
-                            Choice::new(DiffViewMode::Unified, "Unified"),
-                            Choice::new(DiffViewMode::Split, "Split"),
+                            Choice::new(DiffViewMode::Unified, t("Unified", "Совмещённый")),
+                            Choice::new(DiffViewMode::Split, t("Split", "Раздельный")),
                         ],
                         p,
                         cx,
@@ -384,11 +436,11 @@ fn review_tab(
                 )
                 .into_any_element(),
                 row(
-                    "Collapse files above",
+                    t("Collapse files above", "Сворачивать файлы, если больше"),
                     stepper(
                         view,
                         "diff-collapse",
-                        format!("{} changed lines", s.large_file_threshold),
+                        changed_lines(s.large_file_threshold),
                         200.0..=20000.0,
                         200.0,
                         |s| s.large_file_threshold as f64,
@@ -402,7 +454,7 @@ fn review_tab(
                 toggle(
                     view,
                     "diff-whitespace",
-                    "Ignore whitespace changes",
+                    t("Ignore whitespace changes", "Игнорировать изменения пробелов"),
                     s.hide_whitespace,
                     p,
                     cx,
@@ -414,12 +466,12 @@ fn review_tab(
             ],
         ))
         .child(section(
-            "Notifications",
+            t("Notifications", "Уведомления"),
             p,
             [toggle(
                 view,
                 "review-notifications",
-                "Notify me about new review requests",
+                t("Notify me about new review requests", "Уведомлять о новых запросах на ревью"),
                 s.notify_on_review_requests,
                 p,
                 cx,
@@ -427,6 +479,46 @@ fn review_tab(
             )
             .into_any_element()],
         ))
+}
+
+fn changed_lines(n: i64) -> String {
+    let lines = plural(
+        n.max(0) as usize,
+        "changed lines",
+        "changed lines",
+        "изменённая строка",
+        "изменённые строки",
+        "изменённых строк",
+    );
+    format!("{n} {lines}")
+}
+
+fn language_choices<T: Copy + PartialEq + 'static, const N: usize>(
+    view: &mut SettingsView,
+    id: &'static str,
+    selected: T,
+    options: [(T, &'static str); N],
+    p: Palette,
+    cx: &mut Cx<'_>,
+    edit: impl Fn(&mut AppSettings, T) + Copy + 'static,
+) -> Div {
+    choices(
+        view,
+        id,
+        options
+            .iter()
+            .find(|(value, _)| *value == selected)
+            .unwrap()
+            .1,
+        selected,
+        options
+            .into_iter()
+            .map(|(value, label)| Choice::new(value, label))
+            .collect(),
+        p,
+        cx,
+        move |root, value, _| root.state.update_settings(|s| edit(s, value)),
+    )
 }
 
 fn code_sample(typography: CodeTypography, p: Palette) -> impl IntoElement {
@@ -470,7 +562,11 @@ fn toggle(
         command(
             view,
             id,
-            if value { "On" } else { "Off" },
+            if value {
+                t("On", "Вкл.")
+            } else {
+                t("Off", "Выкл.")
+            },
             if value {
                 ButtonKind::Selected
             } else {
@@ -566,8 +662,36 @@ impl Field {
 }
 
 struct AccountStatus {
-    cli: String,
+    cli: CliStatus,
     token_stored: bool,
+}
+
+enum CliStatus {
+    Synthetic,
+    #[cfg(not(test))]
+    NotInstalled,
+    #[cfg(not(test))]
+    NotLoggedIn,
+    LoggedIn(String),
+}
+
+impl CliStatus {
+    fn caption(&self) -> &str {
+        match self {
+            Self::Synthetic => t(
+                "Not used in synthetic mode",
+                "Не используется в тестовом режиме",
+            ),
+            #[cfg(not(test))]
+            Self::NotInstalled => t("Not installed", "Не установлен"),
+            #[cfg(not(test))]
+            Self::NotLoggedIn => t(
+                "Not logged in. Run gh auth login.",
+                "Вход не выполнен. Запустите gh auth login.",
+            ),
+            Self::LoggedIn(output) => output,
+        }
+    }
 }
 
 trait AccountStore: Send + Sync {
@@ -587,7 +711,7 @@ struct SyntheticAccounts {
 impl AccountStore for SyntheticAccounts {
     fn inspect(&self) -> AccountStatus {
         AccountStatus {
-            cli: "Not used in synthetic mode".into(),
+            cli: CliStatus::Synthetic,
             token_stored: !self.token.lock().unwrap().is_empty(),
         }
     }
@@ -616,7 +740,7 @@ impl AccountStore for OsAccounts {
                     .ok()
             })
             .map_or_else(
-                || "Not installed".into(),
+                || CliStatus::NotInstalled,
                 |out| {
                     let text = format!(
                         "{}{}",
@@ -626,11 +750,13 @@ impl AccountStore for OsAccounts {
                     text.lines()
                         .find(|line| line.contains("Logged in"))
                         .map(|line| {
-                            line.trim()
-                                .trim_start_matches(|c: char| !c.is_alphanumeric())
-                                .to_owned()
+                            CliStatus::LoggedIn(
+                                line.trim()
+                                    .trim_start_matches(|c: char| !c.is_alphanumeric())
+                                    .to_owned(),
+                            )
                         })
-                        .unwrap_or_else(|| "Not logged in. Run gh auth login.".into())
+                        .unwrap_or(CliStatus::NotLoggedIn)
                 },
             );
         AccountStatus {
@@ -648,7 +774,7 @@ impl AccountStore for OsAccounts {
 impl AccountStore for OsAccounts {
     fn inspect(&self) -> AccountStatus {
         AccountStatus {
-            cli: "Logged in to github.com account octocat".into(),
+            cli: CliStatus::LoggedIn("Logged in to github.com account octocat".into()),
             token_stored: false,
         }
     }
@@ -668,6 +794,7 @@ struct Accounts {
 
 fn accounts_tab(view: &mut SettingsView, p: Palette, cx: &mut Cx<'_>) -> Div {
     let accounts = &mut view.accounts;
+    let placeholder = t("Paste a token", "Вставьте токен");
     let field = accounts
         .field
         .get_or_insert_with(|| {
@@ -683,30 +810,28 @@ fn accounts_tab(view: &mut SettingsView, p: Palette, cx: &mut Cx<'_>) -> Div {
                 });
             })
             .detach();
-            Field::new(
-                "",
-                "Paste a token",
-                true,
-                cx,
-                |root, event, cx| match event {
-                    TextInputEvent::Changed => {
-                        root.settings.accounts.result = None;
-                        cx.notify();
-                    }
-                    TextInputEvent::Submit => save_token(root, false, cx),
-                },
-            )
+            Field::new("", placeholder, true, cx, |root, event, cx| match event {
+                TextInputEvent::Changed => {
+                    root.settings.accounts.result = None;
+                    cx.notify();
+                }
+                TextInputEvent::Submit => save_token(root, false, cx),
+            })
         })
         .input
         .clone();
-    let mut buttons = div().flex().gap_2();
+    field.update(cx, |field, cx| field.set_placeholder(placeholder, cx));
+    let mut buttons = div().flex().flex_wrap().gap_2();
     let enabled =
         !accounts.saving && accounts.status.is_some() && !field.read(cx).value().trim().is_empty();
     let stored = accounts
         .status
         .as_ref()
         .is_some_and(|status| status.token_stored);
-    let status = accounts.status.as_ref().map(|status| status.cli.clone());
+    let status = accounts
+        .status
+        .as_ref()
+        .map(|status| status.cli.caption().to_owned());
     let synthetic = accounts.backend.is_synthetic();
     let result = accounts.result;
     let saving = accounts.saving;
@@ -714,7 +839,7 @@ fn accounts_tab(view: &mut SettingsView, p: Palette, cx: &mut Cx<'_>) -> Div {
         command(
             view,
             "save-token",
-            "Save token",
+            t("Save token", "Сохранить токен"),
             ButtonKind::Primary,
             p,
             cx,
@@ -723,7 +848,11 @@ fn accounts_tab(view: &mut SettingsView, p: Palette, cx: &mut Cx<'_>) -> Div {
     } else {
         button(
             "save-token",
-            if saving { "Saving…" } else { "Save token" },
+            if saving {
+                t("Saving…", "Сохранение…")
+            } else {
+                t("Save token", "Сохранить токен")
+            },
             ButtonKind::Normal,
             p,
         )
@@ -734,7 +863,7 @@ fn accounts_tab(view: &mut SettingsView, p: Palette, cx: &mut Cx<'_>) -> Div {
         buttons = buttons.child(command(
             view,
             "remove-token",
-            "Remove token",
+            t("Remove token", "Удалить токен"),
             ButtonKind::Normal,
             p,
             cx,
@@ -744,32 +873,63 @@ fn accounts_tab(view: &mut SettingsView, p: Palette, cx: &mut Cx<'_>) -> Div {
         ));
     }
     let message = match result {
-        Some(true) if synthetic && stored => Some("Token saved for this session."),
-        Some(true) if synthetic => Some("Session token removed."),
-        Some(false) if synthetic => Some("Couldn't update the session token."),
-        None if synthetic && stored => Some("A token is stored for this session."),
-        Some(true) if stored => Some("Token saved to Keychain."),
-        Some(true) => Some("Token removed. Review Buddy now uses GitHub CLI."),
-        Some(false) => Some("Couldn't update the Keychain."),
-        None if stored => Some("A token is stored in Keychain."),
+        Some(true) if synthetic && stored => Some(t(
+            "Token saved for this session.",
+            "Токен сохранён до конца сеанса.",
+        )),
+        Some(true) if synthetic => Some(t("Session token removed.", "Токен сеанса удалён.")),
+        Some(false) if synthetic => Some(t(
+            "Couldn't update the session token.",
+            "Не удалось обновить токен сеанса.",
+        )),
+        None if synthetic && stored => Some(t(
+            "A token is stored for this session.",
+            "Токен хранится до конца сеанса.",
+        )),
+        Some(true) if stored => Some(t(
+            "Token saved to Keychain.",
+            "Токен сохранён в «Связке ключей».",
+        )),
+        Some(true) => Some(t(
+            "Token removed. Review Buddy now uses GitHub CLI.",
+            "Токен удалён. Теперь Review Buddy использует GitHub CLI.",
+        )),
+        Some(false) => Some(t(
+            "Couldn't update the Keychain.",
+            "Не удалось обновить «Связку ключей».",
+        )),
+        None if stored => Some(t(
+            "A token is stored in Keychain.",
+            "Токен хранится в «Связке ключей».",
+        )),
         None => None,
     };
     let mut rows = vec![
         row(
             "GitHub CLI",
-            note(status.unwrap_or_else(|| "Checking…".into()), p).pt_1(),
+            note(
+                status.unwrap_or_else(|| t("Checking…", "Проверка…").into()),
+                p,
+            )
+            .pt_1(),
         )
         .into_any_element(),
         row(
-            "Personal access token",
+            t("Personal access token", "Персональный токен доступа"),
             div().w(px(250.)).max_w_full().child(field),
         )
         .into_any_element(),
         note(
             if synthetic {
-                "The token stays in memory. It is not sent to GitHub."
+                t(
+                    "The token stays in memory. It is not sent to GitHub.",
+                    "Токен остаётся в памяти. Приложение не отправляет его в GitHub.",
+                )
             } else {
-                "A saved token takes priority for the GitHub API and HTTPS Git."
+                t(
+                    "A saved token takes priority for the GitHub API and HTTPS Git.",
+                    "Приложение использует сохранённый токен для GitHub API и Git по HTTPS.",
+                )
             },
             p,
         )
@@ -832,7 +992,13 @@ fn save_token(root: &mut Root, remove: bool, cx: &mut Cx<'_>) {
 struct CloneEdit {
     repo: String,
     field: Field,
-    error: Option<&'static str>,
+    invalid_path: bool,
+}
+
+#[derive(Clone, Copy)]
+enum RepoError {
+    Invalid,
+    AlreadyPinned,
 }
 
 fn repos_tab(view: &mut SettingsView, s: &AppSettings, p: Palette, cx: &mut Cx<'_>) -> Div {
@@ -858,7 +1024,7 @@ fn repos_tab(view: &mut SettingsView, s: &AppSettings, p: Palette, cx: &mut Cx<'
                 command(
                     view,
                     format!("unpin-{repo}"),
-                    "Remove",
+                    t("Remove", "Удалить"),
                     ButtonKind::Normal,
                     p,
                     cx,
@@ -898,7 +1064,7 @@ fn repos_tab(view: &mut SettingsView, s: &AppSettings, p: Palette, cx: &mut Cx<'
             .child(command(
                 view,
                 "pin-repo",
-                "Add repository",
+                t("Add repository", "Добавить репозиторий"),
                 ButtonKind::Primary,
                 p,
                 cx,
@@ -907,26 +1073,48 @@ fn repos_tab(view: &mut SettingsView, s: &AppSettings, p: Palette, cx: &mut Cx<'
             .into_any_element(),
     );
     if let Some(error) = view.repo_error {
-        pins.push(note(error, p).text_color(p.danger).into_any_element());
+        let caption = match error {
+            RepoError::Invalid => t(
+                "Enter a repository as owner/repo.",
+                "Введите репозиторий в формате owner/repo.",
+            ),
+            RepoError::AlreadyPinned => t(
+                "This repository is already pinned.",
+                "Этот репозиторий уже закреплён.",
+            ),
+        };
+        pins.push(note(caption, p).text_color(p.danger).into_any_element());
     }
 
     let repos: BTreeSet<_> = s.pinned_repos.iter().chain(s.repo_clones.keys()).collect();
     let mut clones = vec![note(
-        "Use a local clone to reuse its objects. Review Buddy works in a separate worktree.",
+        t("Use a local clone to reuse its objects. Review Buddy works in a separate worktree.", "Укажите локальный клон, чтобы использовать его объекты Git. Review Buddy работает в отдельном рабочем дереве."),
         p,
     )
     .into_any_element()];
     if repos.is_empty() {
-        clones.push(note("Pin a repository to set its clone path.", p).into_any_element());
+        clones.push(
+            note(
+                t(
+                    "Pin a repository to set its clone path.",
+                    "Закрепите репозиторий, чтобы указать путь к клону.",
+                ),
+                p,
+            )
+            .into_any_element(),
+        );
     }
     for repo in repos {
         let saved = s.repo_clones.get(repo);
-        let controls = if let Some((field, error)) = view
+        let controls = if let Some((field, invalid_path)) = view
             .clone_edit
             .as_ref()
             .filter(|edit| &edit.repo == repo)
-            .map(|edit| (edit.field.input.clone(), edit.error))
+            .map(|edit| (edit.field.input.clone(), edit.invalid_path))
         {
+            field.update(cx, |field, cx| {
+                field.set_placeholder(t("/path/to/your/clone", "/путь/к/клону"), cx)
+            });
             clones.push(div().pt_1().child(repo.clone()).into_any_element());
             let mut editor = div().flex().flex_col().gap_1().child(
                 div()
@@ -937,7 +1125,7 @@ fn repos_tab(view: &mut SettingsView, s: &AppSettings, p: Palette, cx: &mut Cx<'
                     .child(command(
                         view,
                         "save-clone-path",
-                        "Save",
+                        t("Save", "Сохранить"),
                         ButtonKind::Primary,
                         p,
                         cx,
@@ -946,7 +1134,7 @@ fn repos_tab(view: &mut SettingsView, s: &AppSettings, p: Palette, cx: &mut Cx<'
                     .child(command(
                         view,
                         "cancel-clone-path",
-                        "Cancel",
+                        t("Cancel", "Отмена"),
                         ButtonKind::Normal,
                         p,
                         cx,
@@ -956,52 +1144,63 @@ fn repos_tab(view: &mut SettingsView, s: &AppSettings, p: Palette, cx: &mut Cx<'
                         },
                     )),
             );
-            if let Some(error) = error {
-                editor = editor.child(note(error, p).text_color(p.danger));
+            if invalid_path {
+                editor = editor.child(
+                    note(
+                        t("That folder doesn't exist.", "Эта папка не существует."),
+                        p,
+                    )
+                    .text_color(p.danger),
+                );
             }
             editor
         } else {
-            let mut buttons = div().flex().gap_1().items_center().child(command(
-                view,
-                format!("edit-clone-{repo}"),
-                "Set path…",
-                ButtonKind::Normal,
-                p,
-                cx,
-                {
-                    let repo = repo.clone();
-                    let value = saved.cloned().unwrap_or_default();
-                    move |root, window, cx| {
-                        let field = Field::new(
-                            value.clone(),
-                            "/path/to/your/clone",
-                            false,
-                            cx,
-                            |root, event, cx| match event {
-                                TextInputEvent::Changed => {
-                                    if let Some(edit) = &mut root.settings.clone_edit {
-                                        edit.error = None;
+            let mut buttons = div()
+                .flex()
+                .flex_wrap()
+                .gap_1()
+                .items_center()
+                .child(command(
+                    view,
+                    format!("edit-clone-{repo}"),
+                    t("Set path…", "Указать путь…"),
+                    ButtonKind::Normal,
+                    p,
+                    cx,
+                    {
+                        let repo = repo.clone();
+                        let value = saved.cloned().unwrap_or_default();
+                        move |root, window, cx| {
+                            let field = Field::new(
+                                value.clone(),
+                                t("/path/to/your/clone", "/путь/к/клону"),
+                                false,
+                                cx,
+                                |root, event, cx| match event {
+                                    TextInputEvent::Changed => {
+                                        if let Some(edit) = &mut root.settings.clone_edit {
+                                            edit.invalid_path = false;
+                                        }
+                                        cx.notify();
                                     }
-                                    cx.notify();
-                                }
-                                TextInputEvent::Submit => save_clone(root, cx),
-                            },
-                        );
-                        window.focus(&field.input.focus_handle(cx));
-                        root.settings.clone_edit = Some(CloneEdit {
-                            repo: repo.clone(),
-                            field,
-                            error: None,
-                        });
-                        cx.notify();
-                    }
-                },
-            ));
+                                    TextInputEvent::Submit => save_clone(root, cx),
+                                },
+                            );
+                            window.focus(&field.input.focus_handle(cx));
+                            root.settings.clone_edit = Some(CloneEdit {
+                                repo: repo.clone(),
+                                field,
+                                invalid_path: false,
+                            });
+                            cx.notify();
+                        }
+                    },
+                ));
             if saved.is_some() {
                 buttons = buttons.child(command(
                     view,
                     format!("reset-clone-{repo}"),
-                    "Use managed clone",
+                    t("Use managed clone", "Использовать клон приложения"),
                     ButtonKind::Normal,
                     p,
                     cx,
@@ -1020,13 +1219,25 @@ fn repos_tab(view: &mut SettingsView, s: &AppSettings, p: Palette, cx: &mut Cx<'
                 .flex()
                 .flex_col()
                 .child(row(repo.clone(), buttons))
-                .child(note(saved.cloned().unwrap_or_else(|| "Managed clone".into()), p).truncate())
+                .child(
+                    note(
+                        saved
+                            .cloned()
+                            .unwrap_or_else(|| t("Managed clone", "Клон приложения").into()),
+                        p,
+                    )
+                    .truncate(),
+                )
         };
         clones.push(controls.into_any_element());
     }
     form()
-        .child(section("Pinned repositories", p, pins))
-        .child(section("Local clones", p, clones))
+        .child(section(
+            t("Pinned repositories", "Закреплённые репозитории"),
+            p,
+            pins,
+        ))
+        .child(section(t("Local clones", "Локальные клоны"), p, clones))
 }
 
 fn pin_repo(root: &mut Root, cx: &mut Cx<'_>) {
@@ -1040,7 +1251,7 @@ fn pin_repo(root: &mut Root, cx: &mut Cx<'_>) {
     };
     let repo = entry.read(cx).value().trim();
     if !valid_repo(repo) {
-        root.settings.repo_error = Some("Enter a repository as owner/repo.");
+        root.settings.repo_error = Some(RepoError::Invalid);
     } else if root
         .state
         .services
@@ -1049,7 +1260,7 @@ fn pin_repo(root: &mut Root, cx: &mut Cx<'_>) {
         .iter()
         .any(|name| name == repo)
     {
-        root.settings.repo_error = Some("This repository is already pinned.");
+        root.settings.repo_error = Some(RepoError::AlreadyPinned);
     } else {
         let repo = repo.to_owned();
         root.state.update_settings(|s| s.pinned_repos.push(repo));
@@ -1080,7 +1291,7 @@ fn save_clone(root: &mut Root, cx: &mut Cx<'_>) {
         });
         root.settings.clone_edit = None;
     } else {
-        edit.error = Some("That folder doesn't exist.");
+        edit.invalid_path = true;
     }
     cx.notify();
 }
@@ -1101,22 +1312,52 @@ fn ai_tab(
     p: Palette,
     cx: &mut Cx<'_>,
 ) -> Div {
+    use AiResponseLanguage::*;
+    let languages = [
+        (Automatic, t("Automatic", "Автоматически")),
+        (Interface, t("Same as interface", "Как в интерфейсе")),
+        (English, "English"),
+        (Russian, "Русский"),
+    ];
+    let language = row(
+        t("AI response language", "Язык ответов AI"),
+        language_choices(
+            view,
+            "ai-response-language",
+            s.ai_response_language,
+            languages,
+            p,
+            cx,
+            |s, value| {
+                s.ai_response_language = value;
+            },
+        ),
+    );
     let cwd = std::env::temp_dir();
     let mut defaults = profile_rows(view, state, &cwd, None, &s.global_ai_profile(), p, cx);
-    defaults.push(note("The default applies to new actions.", p).into_any_element());
+    defaults.push(
+        note(
+            t(
+                "The default applies to new actions.",
+                "Этот профиль применяется к новым действиям.",
+            ),
+            p,
+        )
+        .into_any_element(),
+    );
     let mut overrides = Vec::new();
     for action in Action::ALL {
         let custom = s.ai_actions.get(&action);
         overrides.push(
             row(
-                action.label(),
+                i18n::action(action),
                 command(
                     view,
                     format!("override-{}", action.label()),
                     if custom.is_some() {
-                        "Override"
+                        t("Override", "Особый профиль")
                     } else {
-                        "Use default"
+                        t("Use default", "Профиль по умолчанию")
                     },
                     if custom.is_some() {
                         ButtonKind::Selected
@@ -1160,8 +1401,19 @@ fn ai_tab(
         }
     }
     form()
-        .child(section("Default profile", p, defaults))
-        .child(section("Profiles by action", p, overrides))
+        .child(section(
+            t("Language", "Язык"),
+            p,
+            [
+                language.into_any_element(),
+                note(t(
+                    "Automatic does not force a language. Changes apply to future answers and do not rewrite existing content.",
+                    "Автоматический режим не задаёт язык. Настройка влияет только на будущие ответы и не меняет существующие.",
+                ), p).into_any_element(),
+            ],
+        ))
+        .child(section(t("Default profile", "Профиль по умолчанию"), p, defaults))
+        .child(section(t("Profiles by action", "Профили действий"), p, overrides))
 }
 
 fn profile_rows(
@@ -1179,7 +1431,7 @@ fn profile_rows(
     let id = action.map_or("default", Action::label);
     let installed = services.adapters.contains_key(&provider);
     let mut rows = vec![row(
-        "Provider",
+        t("Provider", "Провайдер"),
         choices(
             view,
             format!("{id}-provider"),
@@ -1191,7 +1443,11 @@ fn profile_rows(
                     let label = if services.adapters.contains_key(&provider) {
                         provider.label().to_owned()
                     } else {
-                        format!("{} (CLI unavailable)", provider.label())
+                        format!(
+                            "{} ({})",
+                            provider.label(),
+                            t("CLI unavailable", "CLI недоступен")
+                        )
                     };
                     Choice::new(provider, label)
                 })
@@ -1213,7 +1469,15 @@ fn profile_rows(
     .into_any_element()];
     if !installed {
         rows.push(
-            note(format!("{} CLI is not available.", provider.label()), p).into_any_element(),
+            note(
+                format!(
+                    "{} {}",
+                    provider.label(),
+                    t("CLI is not available.", "CLI недоступен.")
+                ),
+                p,
+            )
+            .into_any_element(),
         );
         return rows;
     }
@@ -1229,25 +1493,28 @@ fn profile_rows(
     let selected = models.and_then(|models| models.iter().find(|model| model.id == selected_id));
     let model_label = match &profile.model {
         Some(id) => selected.map_or(id.as_str(), |model| model.label.as_str()),
-        None => "Provider default",
+        None => t("Provider default", "По умолчанию у провайдера"),
     };
     rows.push(
         row(
-            "Model",
+            t("Model", "Модель"),
             choices(
                 view,
                 format!("{id}-model"),
                 model_label.to_owned(),
                 profile.model.clone(),
-                std::iter::once(Choice::new(None, "Provider default"))
-                    .chain(
-                        models
-                            .into_iter()
-                            .flatten()
-                            .filter(|model| model.id != "default")
-                            .map(|model| Choice::new(Some(model.id.clone()), model.label.clone())),
-                    )
-                    .collect(),
+                std::iter::once(Choice::new(
+                    None,
+                    t("Provider default", "По умолчанию у провайдера"),
+                ))
+                .chain(
+                    models
+                        .into_iter()
+                        .flatten()
+                        .filter(|model| model.id != "default")
+                        .map(|model| Choice::new(Some(model.id.clone()), model.label.clone())),
+                )
+                .collect(),
                 p,
                 cx,
                 move |root, model, cx| {
@@ -1264,7 +1531,16 @@ fn profile_rows(
     );
     let effort = selected.map(|model| &model.effort);
     if matches!(effort, Some(Effort::Fixed)) && profile.effort.is_none() {
-        rows.push(note("The model sets its own effort.", p).into_any_element());
+        rows.push(
+            note(
+                t(
+                    "The model sets its own effort.",
+                    "Модель сама выбирает глубину анализа.",
+                ),
+                p,
+            )
+            .into_any_element(),
+        );
     } else {
         let levels: &[_] = match effort {
             Some(Effort::Levels(levels)) => levels,
@@ -1272,23 +1548,26 @@ fn profile_rows(
         };
         rows.push(
             row(
-                "Effort",
+                t("Effort", "Глубина анализа"),
                 choices(
                     view,
                     format!("{id}-effort"),
                     profile
                         .effort
                         .as_deref()
-                        .unwrap_or("Provider default")
+                        .unwrap_or(t("Provider default", "По умолчанию у провайдера"))
                         .to_owned(),
                     profile.effort.clone(),
-                    std::iter::once(Choice::new(None, "Provider default"))
-                        .chain(
-                            levels
-                                .iter()
-                                .map(|level| Choice::new(Some(level.clone()), level.clone())),
-                        )
-                        .collect(),
+                    std::iter::once(Choice::new(
+                        None,
+                        t("Provider default", "По умолчанию у провайдера"),
+                    ))
+                    .chain(
+                        levels
+                            .iter()
+                            .map(|level| Choice::new(Some(level.clone()), level.clone())),
+                    )
+                    .collect(),
                     p,
                     cx,
                     move |root, effort, cx| {
@@ -1301,9 +1580,9 @@ fn profile_rows(
     }
     let cwd = cwd.to_path_buf();
     match catalog {
-        None | Some(ModelCatalog::Loading) => {
-            rows.push(note("Loading model catalog…", p).into_any_element())
-        }
+        None | Some(ModelCatalog::Loading) => rows.push(
+            note(t("Loading model catalog…", "Загрузка списка моделей…"), p).into_any_element(),
+        ),
         Some(status) => {
             let refresh = if let ModelCatalog::Failed(error) = status {
                 rows.push(
@@ -1311,9 +1590,9 @@ fn profile_rows(
                         .text_color(p.danger)
                         .into_any_element(),
                 );
-                "Retry catalog"
+                t("Retry catalog", "Повторить загрузку списка")
             } else {
-                "Refresh catalog"
+                t("Refresh catalog", "Обновить список моделей")
             };
             rows.push(
                 div()
@@ -1361,7 +1640,7 @@ fn profile_rows(
                     .child(command(
                         view,
                         format!("{id}-access"),
-                        "Recheck access",
+                        t("Recheck access", "Проверить доступ снова"),
                         ButtonKind::Normal,
                         p,
                         cx,
@@ -1416,7 +1695,7 @@ mod tests {
         let backend = &view.accounts.backend;
         assert!(backend.is_synthetic());
         let status = backend.inspect();
-        assert_eq!(status.cli, "Not used in synthetic mode");
+        assert!(matches!(status.cli, CliStatus::Synthetic));
         assert!(!status.token_stored);
 
         assert!(backend.save("synthetic-token"));
@@ -1445,6 +1724,114 @@ mod tests {
             "owner/ repo",
         ] {
             assert!(!valid_repo(invalid), "{invalid}");
+        }
+    }
+
+    #[cfg(feature = "gpui-test-support")]
+    mod language {
+        use super::*;
+        use crate::{
+            rt::Spawner,
+            tests::support::{Harness, Opts},
+        };
+        use gpui::{size, Modifiers, Render, TestAppContext, VisualTestContext};
+
+        struct Scene {
+            root: Entity<Root>,
+            _observe: Subscription,
+        }
+
+        impl Render for Scene {
+            fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                self.root.update(cx, |root, cx| {
+                    i18n::set_language(root.state.services.settings().interface_language.resolve());
+                    render(&mut root.settings, &mut root.state, w, cx)
+                })
+            }
+        }
+
+        fn click(cx: &mut VisualTestContext, id: &'static str) {
+            cx.update(|window, app| {
+                window.refresh();
+                window.draw(app).clear();
+            });
+            let bounds = cx
+                .debug_bounds(id)
+                .unwrap_or_else(|| panic!("Missing control {id}"));
+            assert!(
+                bounds.left() >= px(0.) && bounds.right() <= px(420.),
+                "{id}: {bounds:?}"
+            );
+            cx.simulate_mouse_move(bounds.center(), None, Modifiers::none());
+            cx.simulate_click(bounds.center(), Modifiers::none());
+            cx.run_until_parked();
+        }
+
+        #[gpui::test]
+        fn language_controls_save_independently_and_refresh_captions(cx: &mut TestAppContext) {
+            let root_dir = tempfile::tempdir().unwrap();
+            let fixture = Harness::with_adapters(
+                Opts {
+                    root: Some(root_dir.path().to_owned()),
+                    settings: AppSettings {
+                        interface_language: InterfaceLanguage::English,
+                        ..AppSettings::default()
+                    },
+                    ..Opts::default()
+                },
+                |services| services.adapters.clear(),
+            );
+            let services = fixture.services.clone();
+            let (scene, cx) = cx.add_window_view(|w, cx| {
+                let (_wake, idle) = async_channel::bounded(1);
+                let (spawner, jobs) = Spawner::inline();
+                let app = AppState::new(fixture.services.clone(), spawner);
+                let root = cx.new(|cx| Root::new(app, jobs, idle, false, w, cx));
+                let observe = cx.observe(&root, |_, _, cx| cx.notify());
+                Scene {
+                    root,
+                    _observe: observe,
+                }
+            });
+            cx.simulate_resize(size(px(420.), px(680.)));
+            let root = scene.read_with(cx, |s, _| s.root.clone());
+
+            click(cx, "AI");
+            click(cx, "ai-response-language");
+            click(cx, "ai-response-language-option-1");
+            let after_ai = services.settings();
+            assert_eq!(after_ai.interface_language, InterfaceLanguage::English);
+            assert_eq!(after_ai.ai_response_language, AiResponseLanguage::Interface);
+            root.read_with(cx, |root, _| {
+                assert_eq!(
+                    root.settings.choice_captions["ai-response-language"],
+                    "Same as interface"
+                );
+            });
+
+            click(cx, "Review");
+            click(cx, "interface-language");
+            cx.simulate_keystrokes("down down down enter");
+            cx.run_until_parked();
+            root.read_with(cx, |root, _| {
+                assert_eq!(
+                    root.settings.choice_captions["interface-language"],
+                    "Русский"
+                );
+            });
+            click(cx, "AI");
+            root.read_with(cx, |root, _| {
+                assert_eq!(
+                    root.settings.choice_captions["ai-response-language"],
+                    "Как в интерфейсе"
+                );
+            });
+
+            services.flush_settings().unwrap();
+            let saved = services.store.load_settings();
+            assert_eq!(saved.interface_language, InterfaceLanguage::Russian);
+            assert_eq!(saved.ai_response_language, AiResponseLanguage::Interface);
+            i18n::set_language(InterfaceLanguage::English.resolve());
         }
     }
 }

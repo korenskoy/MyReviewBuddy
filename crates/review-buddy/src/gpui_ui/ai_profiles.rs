@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use gpui::{prelude::*, *};
 use review_buddy_core::{
-    ai::{Action, Effort, Failure, Profile, Provider},
+    ai::{Action, Effort, Failure, Profile, Provider, RunStamp},
     PRRef,
 };
 
@@ -13,6 +13,7 @@ use crate::{
 
 use super::super::{
     controls::{button, ButtonKind, Palette},
+    i18n::{self, t},
     shell::ReviewBuddyWindow,
 };
 
@@ -48,12 +49,31 @@ pub(in crate::gpui_ui) fn copy(
 }
 
 pub(in crate::gpui_ui) fn failure(failure: &Failure, p: Palette, cx: &mut Cx<'_>) -> Div {
+    let message = failure.message();
+    let message = if i18n::is_russian() {
+        let provider = failure.profile.provider.label();
+        let prefix = format!("{provider} · {} · ", failure.action.label());
+        let cause = match message.strip_prefix(&prefix).unwrap_or(&message) {
+            "The provider CLI was not found." => "CLI провайдера не найден.",
+            "The provider returned output that could not be parsed." => {
+                "Не удалось разобрать ответ провайдера."
+            }
+            "The request exceeds the provider's input limit." => {
+                "Запрос превышает лимит провайдера."
+            }
+            "Cancelled" => "Отменено",
+            raw => raw,
+        };
+        format!("{provider} · {} · {cause}", i18n::action(failure.action))
+    } else {
+        message
+    };
     col()
         .text_color(p.danger)
-        .child(failure.message())
+        .child(message)
         .child(row().child(copy(
             "ai-copy-error",
-            "Copy error details",
+            t("Copy error details", "Копировать сведения об ошибке"),
             failure.diagnostic(),
             p,
             cx,
@@ -66,16 +86,75 @@ pub(in crate::gpui_ui) fn notice(task: &TaskState, p: Palette, cx: &mut Cx<'_>) 
         TaskState::Failed(err) => Some(col().text_color(p.danger).child(err.clone()).child(
             row().child(copy(
                 "ai-copy-error",
-                "Copy error details",
+                t("Copy error details", "Копировать сведения об ошибке"),
                 err.clone(),
                 p,
                 cx,
             )),
         )),
-        TaskState::Cancelled => Some(div().text_color(p.muted).child("Cancelled")),
-        TaskState::Running(status) => Some(div().text_color(p.muted).child(status.clone())),
+        TaskState::Cancelled => Some(div().text_color(p.muted).child(t("Cancelled", "Отменено"))),
+        TaskState::Running(status) => Some(div().text_color(p.muted).child(status_caption(status))),
         _ => None,
     }
+}
+
+pub(in crate::gpui_ui) fn status_caption(status: &str) -> String {
+    if !i18n::is_russian() {
+        return status.to_owned();
+    }
+    // TaskState carries English captions, but can also carry provider text.
+    match status {
+        "Preparing checkout…" => "Подготовка рабочей копии…".into(),
+        "Drafting comment…" => "Подготовка черновика комментария…".into(),
+        "Cancelling…" => "Отмена…".into(),
+        "Checking changes and creating a local commit…" => {
+            "Проверка изменений и создание локального коммита…".into()
+        }
+        "Checking local changes…" => "Проверка локальных изменений…".into(),
+        raw => match raw.strip_suffix(" is reading the diff…") {
+            Some(provider)
+                if Provider::ALL
+                    .iter()
+                    .any(|choice| choice.label() == provider) =>
+            {
+                format!("{provider} читает изменения…")
+            }
+            _ => raw.to_owned(),
+        },
+    }
+}
+
+fn profile_caption(profile: &Profile) -> String {
+    format!(
+        "{} · {} · {}",
+        profile.provider.label(),
+        profile
+            .model
+            .as_deref()
+            .unwrap_or(t("Default model", "Модель по умолчанию")),
+        profile
+            .effort
+            .as_deref()
+            .unwrap_or(t("Default effort", "Глубина анализа по умолчанию")),
+    )
+}
+
+pub(in crate::gpui_ui) fn run_caption(run: &RunStamp) -> String {
+    let profile = profile_caption(&run.key.profile);
+    let requested = t("requested", "запрошено");
+    if run.effective_model.is_none() && run.effective_effort.is_none() {
+        return format!("{profile} ({requested})");
+    }
+    format!(
+        "{profile} ({requested}) → {} · {} ({})",
+        run.effective_model
+            .as_deref()
+            .unwrap_or(t("Model unconfirmed", "Модель не подтверждена")),
+        run.effective_effort
+            .as_deref()
+            .unwrap_or(t("Effort unconfirmed", "Глубина анализа не подтверждена")),
+        t("reported", "указано провайдером"),
+    )
 }
 
 pub(in crate::gpui_ui) fn col() -> Div {
@@ -161,9 +240,9 @@ pub(in crate::gpui_ui) fn render(
         .child(row().child(command(
             "ai-profile-override",
             if custom {
-                "Use Settings"
+                t("Use Settings", "Использовать настройки")
             } else {
-                "Override for this run"
+                t("Override for this run", "Настроить этот запуск")
             },
             ButtonKind::Normal,
             p,
@@ -174,11 +253,11 @@ pub(in crate::gpui_ui) fn render(
             },
         )));
     if !custom {
-        panel = panel.child(div().text_color(p.muted).child(profile.label()));
+        panel = panel.child(div().text_color(p.muted).child(profile_caption(&profile)));
     } else {
         panel = panel.child(
             row()
-                .child("Provider")
+                .child(t("Provider", "Провайдер"))
                 .children(Provider::ALL.map(|choice| {
                     let target = target.clone();
                     command(
@@ -208,15 +287,17 @@ pub(in crate::gpui_ui) fn render(
                 services.refresh_catalog(wake, provider, &cwd);
             }
             panel = panel.child(match &catalog {
-                None | Some(Catalog::Loading) => row().child("Loading model catalog…"),
+                None | Some(Catalog::Loading) => {
+                    row().child(t("Loading model catalog…", "Загрузка списка моделей…"))
+                }
                 Some(catalog) => {
                     let failed = matches!(catalog, Catalog::Failed(_));
                     let refresh = command(
                         "ai-refresh-catalog",
                         if failed {
-                            "Retry catalog"
+                            t("Retry catalog", "Повторить загрузку списка")
                         } else {
-                            "Refresh catalog"
+                            t("Refresh catalog", "Обновить список моделей")
                         },
                         ButtonKind::Normal,
                         p,
@@ -249,55 +330,61 @@ pub(in crate::gpui_ui) fn render(
                 .iter()
                 .find(|entry| entry.id == model.unwrap_or("default"));
             panel = panel.child(
-                col().child("Model").child(
+                col().child(t("Model", "Модель")).child(
                     row()
                         .gap_1()
                         .id("ai-model-catalog")
                         .max_h(px(116.))
                         .overflow_y_scroll()
                         .children(
-                            std::iter::once((None, "Provider default"))
-                                .chain(
-                                    models
-                                        .iter()
-                                        .filter(|m| m.id != "default")
-                                        .map(|m| (Some(m.id.as_str()), m.label.as_str())),
+                            std::iter::once((
+                                None,
+                                t("Provider default", "По умолчанию у провайдера"),
+                            ))
+                            .chain(
+                                models
+                                    .iter()
+                                    .filter(|m| m.id != "default")
+                                    .map(|m| (Some(m.id.as_str()), m.label.as_str())),
+                            )
+                            .map(|(choice, label)| {
+                                let target = target.clone();
+                                let chosen = choice.map(str::to_owned);
+                                command(
+                                    format!("ai-model-{}", choice.unwrap_or("default")),
+                                    label.to_owned(),
+                                    selected(choice == model),
+                                    p,
+                                    cx,
+                                    move |root, _, _| {
+                                        target.update(root, |mut profile| {
+                                            if profile.provider == provider
+                                                && profile.model != chosen
+                                            {
+                                                profile.model = chosen.clone();
+                                                profile.effort = None;
+                                            }
+                                            Some(profile)
+                                        });
+                                    },
                                 )
-                                .map(|(choice, label)| {
-                                    let target = target.clone();
-                                    let chosen = choice.map(str::to_owned);
-                                    command(
-                                        format!("ai-model-{}", choice.unwrap_or("default")),
-                                        label.to_owned(),
-                                        selected(choice == model),
-                                        p,
-                                        cx,
-                                        move |root, _, _| {
-                                            target.update(root, |mut profile| {
-                                                if profile.provider == provider
-                                                    && profile.model != chosen
-                                                {
-                                                    profile.model = chosen.clone();
-                                                    profile.effort = None;
-                                                }
-                                                Some(profile)
-                                            });
-                                        },
-                                    )
-                                }),
+                            }),
                         ),
                 ),
             );
             let effort = selected_model.map(|m| &m.effort);
             if matches!(effort, Some(Effort::Fixed)) && profile.effort.is_none() {
-                panel = panel.child("The selected model sets its own effort.");
+                panel = panel.child(t(
+                    "The selected model sets its own effort.",
+                    "Выбранная модель сама выбирает глубину анализа.",
+                ));
             } else {
                 let levels = match effort {
                     Some(Effort::Levels(levels)) => levels.as_slice(),
                     _ => &[],
                 };
                 panel = panel.child(
-                    col().child("Effort").child(
+                    col().child(t("Effort", "Глубина анализа")).child(
                         row().children(
                             std::iter::once(None)
                                 .chain(levels.iter().map(|s| Some(s.as_str())))
@@ -307,7 +394,12 @@ pub(in crate::gpui_ui) fn render(
                                     let model = profile.model.clone();
                                     command(
                                         format!("ai-effort-{}", choice.unwrap_or("default")),
-                                        choice.unwrap_or("Default effort").to_owned(),
+                                        choice
+                                            .unwrap_or(t(
+                                                "Default effort",
+                                                "Глубина анализа по умолчанию",
+                                            ))
+                                            .to_owned(),
                                         selected(choice == profile.effort.as_deref()),
                                         p,
                                         cx,
@@ -337,7 +429,7 @@ pub(in crate::gpui_ui) fn render(
         if services.adapters.contains_key(&provider) {
             panel = panel.child(row().child(command(
                 "ai-recheck-access",
-                "Recheck access",
+                t("Recheck access", "Проверить доступ снова"),
                 ButtonKind::Normal,
                 p,
                 cx,

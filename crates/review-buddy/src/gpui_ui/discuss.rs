@@ -23,6 +23,7 @@ use super::{
     },
     controls::{button, ButtonKind, Palette, Tooltip},
     diff_geometry::DisplayLine,
+    i18n::{self, t},
     review::markdown,
     settings::font::CodeTypography,
     shell::ReviewBuddyWindow,
@@ -97,7 +98,10 @@ pub(crate) fn render(
                     }
                 })
                 .h(px(24.))
-                .tooltip(|_, cx| cx.new(|_| Tooltip("All conversations".into())).into()),
+                .tooltip(|_, cx| {
+                    cx.new(|_| Tooltip(t("All conversations", "Все обсуждения").into()))
+                        .into()
+                }),
             )
         })
         .child(
@@ -105,7 +109,7 @@ pub(crate) fn render(
                 .flex_1()
                 .text_size(px(13.))
                 .font_weight(FontWeight::SEMIBOLD)
-                .child("Discuss"),
+                .child(t("Discuss", "Обсуждение")),
         )
         .child(
             command(
@@ -119,7 +123,10 @@ pub(crate) fn render(
                 },
             )
             .h(px(24.))
-            .tooltip(|_, cx| cx.new(|_| Tooltip("Close Discuss".into())).into()),
+            .tooltip(|_, cx| {
+                cx.new(|_| Tooltip(t("Close Discuss", "Закрыть обсуждение").into()))
+                    .into()
+            }),
         );
     let body = if let Some(id) = active {
         store.controller(&id);
@@ -155,16 +162,18 @@ fn thread_list(store: &PRStore, p: Palette, cx: &mut Cx<'_>) -> Stateful<Div> {
         .overflow_y_scroll()
         .p_3()
         .when(store.discuss_threads.is_empty(), |list| {
-            list.child("Select lines in the diff, then choose Discuss.")
-                .child(
-                    div()
-                        .text_color(p.muted)
-                        .child("Only Fix it can edit files in the private checkout."),
-                )
+            list.child(t(
+                "Select lines in the diff, then choose Discuss.",
+                "Выделите строки в изменениях и нажмите «Обсудить».",
+            ))
+            .child(div().text_color(p.muted).child(t(
+                "Only Fix it can edit files in the private checkout.",
+                "Только команда «Исправить» меняет файлы в отдельной рабочей копии.",
+            )))
         })
         .children(threads.into_iter().map(|thread| {
             let title = if thread.messages.is_empty() {
-                "New conversation".into()
+                t("New conversation", "Новое обсуждение").into()
             } else {
                 thread.title()
             };
@@ -179,7 +188,11 @@ fn thread_list(store: &PRStore, p: Palette, cx: &mut Cx<'_>) -> Stateful<Div> {
                         .child(thread.anchor.label()),
                 )
                 .when(thread.status == DiscussStatus::Outdated, |card| {
-                    card.child(div().text_color(p.danger).child("Outdated anchor"))
+                    card.child(
+                        div()
+                            .text_color(p.danger)
+                            .child(t("Outdated anchor", "Привязка устарела")),
+                    )
                 })
                 .child(open_thread(store, thread, compact(&title), p, cx))
                 .children(fix_status(store, &thread.id, p))
@@ -202,12 +215,20 @@ pub(crate) fn render_inline_block(
         .child(open_thread(
             store,
             thread,
-            format!("Discuss · {}", compact(&thread.title())),
+            format!(
+                "{} · {}",
+                t("Discuss", "Обсуждение"),
+                compact(&thread.title())
+            ),
             p,
             cx,
         ))
         .when(thread.status == DiscussStatus::Outdated, |row| {
-            row.child(div().text_color(p.danger).child("Outdated anchor"))
+            row.child(
+                div()
+                    .text_color(p.danger)
+                    .child(t("Outdated anchor", "Привязка устарела")),
+            )
         })
         .into_any_element()
 }
@@ -281,11 +302,10 @@ fn conversation(
         .py_2()
         .gap_3()
         .when(c.messages().is_empty(), |list| {
-            list.child(
-                div()
-                    .text_color(p.muted)
-                    .child("Ask about the selected lines."),
-            )
+            list.child(div().text_color(p.muted).child(t(
+                "Ask about the selected lines.",
+                "Задайте вопрос о выделенных строках.",
+            )))
         })
         .children(c.messages().iter().map(|m| {
             let show_run =
@@ -298,10 +318,14 @@ fn conversation(
         .children(
             c.status
                 .as_ref()
-                .map(|s| div().text_color(p.muted).child(s.clone())),
+                .map(|s| div().text_color(p.muted).child(profiles::status_caption(s))),
         )
         .when(c.status.is_none() && c.reducer.is_running(), |list| {
-            list.child(div().text_color(p.muted).child("Waiting for response…"))
+            list.child(
+                div()
+                    .text_color(p.muted)
+                    .child(t("Waiting for response…", "Ожидание ответа…")),
+            )
         })
         .children(c.failure.as_ref().map(|err| profiles::failure(err, p, cx)))
         .when(
@@ -312,7 +336,7 @@ fn conversation(
             |list| {
                 list.child(row().child(thread_command(
                     "discuss-new-session",
-                    "Start new session",
+                    t("Start new session", "Начать новый сеанс"),
                     ButtonKind::Normal,
                     store,
                     thread,
@@ -334,7 +358,7 @@ fn conversation(
     let stop = if c.can_stop() {
         Some(thread_command(
             "discuss-stop",
-            "Stop",
+            t("Stop", "Остановить"),
             ButtonKind::Primary,
             store,
             thread,
@@ -347,7 +371,7 @@ fn conversation(
     } else if draft {
         Some(thread_command(
             "discuss-stop-draft",
-            "Stop draft",
+            t("Stop draft", "Остановить черновик"),
             ButtonKind::Normal,
             store,
             thread,
@@ -363,7 +387,7 @@ fn conversation(
     let actions = row().gap_1().children(answered.then(|| {
         let draft = thread_command(
             "discuss-draft",
-            "Draft comment",
+            t("Draft comment", "Черновик комментария"),
             ButtonKind::Normal,
             store,
             thread,
@@ -375,7 +399,7 @@ fn conversation(
         );
         let fix = thread_command(
             "discuss-fix",
-            "Fix it",
+            t("Fix it", "Исправить"),
             ButtonKind::Primary,
             store,
             thread,
@@ -390,18 +414,18 @@ fn conversation(
             .child(if idle {
                 draft
             } else {
-                disabled("Draft comment", p)
+                disabled("Draft comment", i18n::action(Action::DraftComment), p)
             })
             .child(if idle && !fixing && !stale {
                 fix
             } else {
-                disabled("Fix it", p)
+                disabled("Fix it", i18n::action(Action::Fix), p)
             })
     }));
     let send = if can_send {
         thread_command(
             "discuss-send",
-            "Send",
+            t("Send", "Отправить"),
             ButtonKind::Primary,
             store,
             thread,
@@ -410,7 +434,7 @@ fn conversation(
             send,
         )
     } else {
-        disabled("Send", p)
+        disabled("Send", t("Send", "Отправить"), p)
     };
     let profile = c
         .transfer
@@ -451,9 +475,9 @@ fn conversation(
                         .child(row().gap_1().children(profile).child(
                             div().text_xs().text_color(p.muted).child(
                                 if cfg!(target_os = "macos") {
-                                    "⌘↵ send"
+                                    t("⌘↵ send", "⌘↵ отправить")
                                 } else {
-                                    "Ctrl Enter to send"
+                                    t("Ctrl Enter to send", "Ctrl Enter — отправить")
                                 },
                             ),
                         ))
@@ -463,9 +487,9 @@ fn conversation(
         )
 }
 
-fn disabled(label: &'static str, p: Palette) -> Stateful<Div> {
+fn disabled(id: &'static str, label: &'static str, p: Palette) -> Stateful<Div> {
     button(
-        (ElementId::from("discuss-disabled"), label),
+        (ElementId::from("discuss-disabled"), id),
         label,
         ButtonKind::Normal,
         p,
@@ -479,9 +503,9 @@ fn profile_toggle(open: Option<Action>, p: Palette, cx: &mut Cx<'_>) -> Stateful
     command(
         "discuss-profile-discuss",
         if open.is_some() {
-            "Profiles ▴"
+            t("Profiles ▴", "Профили ▴")
         } else {
-            "Profiles ▾"
+            t("Profiles ▾", "Профили ▾")
         },
         if open.is_some() {
             ButtonKind::Selected
@@ -527,13 +551,17 @@ fn profile_popup(
             .child(
                 row().gap_1().children(
                     [
-                        (Action::Discuss, "Discuss", "discuss-profile-select-discuss"),
+                        (
+                            Action::Discuss,
+                            i18n::action(Action::Discuss),
+                            "discuss-profile-select-discuss",
+                        ),
                         (
                             Action::DraftComment,
-                            "Draft comment",
+                            t("Draft comment", "Черновик комментария"),
                             "discuss-profile-draft",
                         ),
-                        (Action::Fix, "Fix it", "discuss-profile-fix"),
+                        (Action::Fix, t("Fix it", "Исправить"), "discuss-profile-fix"),
                     ]
                     .map(|(action, label, id)| {
                         command(
@@ -572,7 +600,7 @@ fn profile_popup(
 
 fn anchor(
     store: &PRStore,
-    t: &DiscussThread,
+    thread: &DiscussThread,
     idle: bool,
     p: Palette,
     font: &CodeTypography,
@@ -590,19 +618,19 @@ fn anchor(
     let lines = (limit > 0).then(|| {
         // Bound display work without narrowing the actual navigation anchor.
         let excerpt = CodeAnchor {
-            end_line: t
+            end_line: thread
                 .anchor
                 .end_line
-                .min(t.anchor.start_line.saturating_add(limit - 1)),
-            ..t.anchor.clone()
+                .min(thread.anchor.start_line.saturating_add(limit - 1)),
+            ..thread.anchor.clone()
         };
         (
             store.lines_for(&excerpt),
-            excerpt.end_line < t.anchor.end_line,
+            excerpt.end_line < thread.anchor.end_line,
         )
     });
-    let (pr, thread) = (store.pr_ref.clone(), t.id.clone());
-    let label = t.anchor.label();
+    let (pr, id) = (store.pr_ref.clone(), thread.id.clone());
+    let label = thread.anchor.label();
     let (file, range) = label.rsplit_once(' ').unwrap_or((&label, ""));
     let link = quiet(
         command(
@@ -614,9 +642,9 @@ fn anchor(
             move |root, _, _| {
                 if root.state.ui.show_discuss_panel {
                     if let Some(store) =
-                        current_store(root, &pr).filter(|store| is_active(store, &thread))
+                        current_store(root, &pr).filter(|store| is_active(store, &id))
                     {
-                        let anchor = store.discuss_threads[&thread].anchor.clone();
+                        let anchor = store.discuss_threads[&id].anchor.clone();
                         store.scroll_to_anchor(&anchor);
                         if root.discuss.replaces_diff {
                             root.state.ui.show_discuss_panel = false;
@@ -636,8 +664,16 @@ fn anchor(
     .child(div().truncate().child(file.to_owned()))
     .child(div().flex_none().child(range.to_owned()))
     .tooltip(|_, cx| {
-        cx.new(|_| Tooltip("Show these lines in the diff".into()))
-            .into()
+        cx.new(|_| {
+            Tooltip(
+                t(
+                    "Show these lines in the diff",
+                    "Показать эти строки в изменениях",
+                )
+                .into(),
+            )
+        })
+        .into()
     });
     col()
         .flex_none()
@@ -645,12 +681,12 @@ fn anchor(
         .gap_1()
         .border_b_1()
         .border_color(p.border)
-        .when(t.status == DiscussStatus::Outdated, |card| {
+        .when(thread.status == DiscussStatus::Outdated, |card| {
             card.child(
                 div()
                     .text_xs()
                     .text_color(p.danger)
-                    .child("Outdated anchor"),
+                    .child(t("Outdated anchor", "Привязка устарела")),
             )
         })
         .child(
@@ -666,17 +702,22 @@ fn anchor(
                         quiet(
                             thread_command(
                                 "discuss-delete",
-                                "Delete",
+                                t("Delete", "Удалить"),
                                 ButtonKind::Normal,
                                 store,
-                                t,
+                                thread,
                                 p,
                                 cx,
                                 |store, id| store.delete_discuss(id),
                             ),
                             p,
                         )
-                        .tooltip(|_, cx| cx.new(|_| Tooltip("Delete conversation".into())).into()),
+                        .tooltip(|_, cx| {
+                            cx.new(|_| {
+                                Tooltip(t("Delete conversation", "Удалить обсуждение").into())
+                            })
+                            .into()
+                        }),
                     )
                 }),
         )
@@ -781,7 +822,8 @@ fn prepare_editor(
         view.profile_open = None;
         view.expanded_tools.clear();
         view.scroll = ScrollHandle::new();
-        let input = cx.new(|cx| TextEditor::new(c.input.clone(), cx).with_prompt("Reply…", 2));
+        let input =
+            cx.new(|cx| TextEditor::new(c.input.clone(), cx).with_prompt(reply_placeholder(), 2));
         let thread = id.clone();
         let target = pr.clone();
         let events = cx.subscribe_in(&input, w, move |root, input, event, _, cx| {
@@ -812,6 +854,7 @@ fn prepare_editor(
         if input.value() != c.input {
             input.set_value(c.input.clone(), cx);
         }
+        input.set_placeholder(reply_placeholder(), cx);
         input.set_submit_enabled(can_send, cx);
     });
     if changed || c.wants_focus {
@@ -833,6 +876,10 @@ fn prepare_editor(
     input
 }
 
+fn reply_placeholder() -> &'static str {
+    t("Reply…", "Ответить…")
+}
+
 fn message(
     m: &DiscussMessage,
     show_run: bool,
@@ -846,9 +893,9 @@ fn message(
         let open = expanded.contains(&m.id);
         let id = m.id.clone();
         let state = if m.tool_failed {
-            "Failed"
+            t("Failed", "Ошибка")
         } else if m.tool_result.is_none() {
-            "Running"
+            t("Running", "Выполняется")
         } else {
             ""
         };
@@ -911,7 +958,7 @@ fn message(
                 )
                 .child(row().child(copy(
                     format!("discuss-copy-tool-{}", m.id),
-                    "Copy tool details",
+                    t("Copy tool details", "Копировать сведения об инструменте"),
                     contents,
                     p,
                     cx,
@@ -919,9 +966,12 @@ fn message(
             });
     }
     let caption = match m.role {
-        Role::Error => Some(("Error".into(), p.danger)),
-        Role::System => Some(("Session".into(), p.muted)),
-        Role::Assistant if show_run => m.run.as_ref().map(|run| (run.label(), p.muted)),
+        Role::Error => Some((t("Error", "Ошибка").into(), p.danger)),
+        Role::System => Some((t("Session", "Сеанс").into(), p.muted)),
+        Role::Assistant if show_run => m
+            .run
+            .as_ref()
+            .map(|run| (profiles::run_caption(run), p.muted)),
         _ => None,
     };
     let user = m.role == Role::User;
@@ -935,12 +985,21 @@ fn message(
                 .bg(p.selected)
         })
         .children(caption.map(|(label, color)| div().text_xs().text_color(color).child(label)))
-        .child(markdown::render(&m.text, p, font, w))
+        .child(markdown::render(
+            if m.role == Role::System && m.text == "Stopped." {
+                t("Stopped.", "Остановлено.")
+            } else {
+                &m.text
+            },
+            p,
+            font,
+            w,
+        ))
         .when(!m.text.is_empty(), |card| {
             card.child(div().flex().justify_end().child(quiet(
                 copy(
                     format!("discuss-copy-{}", m.id),
-                    "Copy",
+                    t("Copy", "Копировать"),
                     m.text.clone(),
                     p,
                     cx,
@@ -953,7 +1012,7 @@ fn message(
 
 fn transfer(
     store: &PRStore,
-    t: &DiscussThread,
+    thread: &DiscussThread,
     c: &DiscussController,
     p: Palette,
     w: &Window,
@@ -966,10 +1025,14 @@ fn transfer(
             .border_1()
             .border_color(p.border)
             .rounded_md()
-            .child(format!(
-                "Send this conversation transcript to {}?",
-                transfer.run.profile.provider.label()
-            ))
+            .child({
+                let provider = transfer.run.profile.provider.label();
+                if i18n::is_russian() {
+                    format!("Отправить историю обсуждения провайдеру {provider}?")
+                } else {
+                    format!("Send this conversation transcript to {provider}?")
+                }
+            })
             .child(
                 col()
                     .id("discuss-transfer-preview")
@@ -982,13 +1045,17 @@ fn transfer(
             .child(
                 row().children(
                     [
-                        ("discuss-transfer-send", "Send transcript", Some(true)),
+                        (
+                            "discuss-transfer-send",
+                            t("Send transcript", "Отправить историю"),
+                            Some(true),
+                        ),
                         (
                             "discuss-transfer-without",
-                            "Start without transcript",
+                            t("Start without transcript", "Начать без истории"),
                             Some(false),
                         ),
-                        ("discuss-transfer-cancel", "Cancel", None),
+                        ("discuss-transfer-cancel", t("Cancel", "Отмена"), None),
                     ]
                     .into_iter()
                     .filter(|(_, _, include)| {
@@ -1001,7 +1068,7 @@ fn transfer(
                             label,
                             ButtonKind::Normal,
                             store,
-                            t,
+                            thread,
                             p,
                             cx,
                             move |store, id| {
@@ -1025,11 +1092,14 @@ fn transfer(
 fn fix_status(store: &PRStore, id: &str, p: Palette) -> Option<Div> {
     let request = store.fix_status(id)?;
     let status = match request.status {
-        FixStatus::Queued => "Fix queued",
-        FixStatus::Running => "Fix running",
-        FixStatus::Committed => "Fix committed locally",
-        FixStatus::Failed => "Fix failed",
-        FixStatus::Cancelled => "Fix cancelled",
+        FixStatus::Queued => t("Fix queued", "Исправление в очереди"),
+        FixStatus::Running => t("Fix running", "Выполняется исправление"),
+        FixStatus::Committed => t(
+            "Fix committed locally",
+            "Исправление сохранено в локальном коммите",
+        ),
+        FixStatus::Failed => t("Fix failed", "Не удалось исправить"),
+        FixStatus::Cancelled => t("Fix cancelled", "Исправление отменено"),
     };
     Some(
         col()
@@ -1041,17 +1111,17 @@ fn fix_status(store: &PRStore, id: &str, p: Palette) -> Option<Div> {
 
 fn fix_details(
     store: &PRStore,
-    t: &DiscussThread,
+    thread: &DiscussThread,
     c: &DiscussController,
     p: Palette,
     font: &CodeTypography,
     cx: &mut Cx<'_>,
 ) -> Option<Div> {
-    let status = fix_status(store, &t.id, p)?;
+    let status = fix_status(store, &thread.id, p)?;
     Some(
         col()
             .child(status)
-            .children(t.fix_commits.iter().map(|sha| {
+            .children(thread.fix_commits.iter().map(|sha| {
                 let subject = store
                     .local_commits
                     .iter()
@@ -1068,7 +1138,10 @@ fn fix_details(
             }))
             .children(c.fix_preview.as_ref().map(|preview| {
                 col()
-                    .child("Uncommitted Fix it changes")
+                    .child(t(
+                        "Uncommitted Fix it changes",
+                        "Изменения после исправления без коммита",
+                    ))
                     .child(
                         div()
                             .font(font.font.clone())
@@ -1078,7 +1151,7 @@ fn fix_details(
                     )
                     .child(row().child(copy(
                         "discuss-copy-fix-preview",
-                        "Copy changes",
+                        t("Copy changes", "Копировать изменения"),
                         preview.clone(),
                         p,
                         cx,

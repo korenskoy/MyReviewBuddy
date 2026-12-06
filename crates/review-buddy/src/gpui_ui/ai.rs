@@ -13,6 +13,7 @@ pub(super) mod profiles;
 
 use super::{
     controls::{ButtonKind, Palette, Tooltip},
+    i18n::{self, t},
     review::markdown,
     settings::font::CodeTypography,
     shell::ReviewBuddyWindow,
@@ -114,12 +115,12 @@ pub(crate) fn render(
                 div()
                     .flex_1()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child(action.label()),
+                    .child(i18n::action(action)),
             )
         })
         .child(command(
             "ai-profile",
-            "Run profile",
+            t("Run profile", "Профиль запуска"),
             if profile_open {
                 ButtonKind::Selected
             } else {
@@ -137,7 +138,7 @@ pub(crate) fn render(
         .when(!is_summary, |bar| {
             bar.child(command(
                 "ai-close",
-                "Back to diff",
+                t("Back to diff", "Назад к изменениям"),
                 ButtonKind::Normal,
                 p,
                 cx,
@@ -154,19 +155,19 @@ pub(crate) fn render(
             (running && !cancelling) || (!running && store.detail.is_some()),
             |bar| {
                 let label = if running {
-                    "Cancel"
+                    t("Cancel", "Отмена")
                 } else if *task != TaskState::Idle {
-                    "Retry"
+                    t("Retry", "Повторить")
                 } else if result_exists {
                     if is_summary {
-                        "Regenerate"
+                        t("Regenerate", "Создать заново")
                     } else {
-                        "Run again"
+                        t("Run again", "Запустить снова")
                     }
                 } else if is_summary {
-                    "Generate summary"
+                    t("Generate summary", "Создать сводку")
                 } else {
-                    "Run pre-review"
+                    t("Run pre-review", "Начать предварительную проверку")
                 };
                 bar.child(command(
                     if running { "ai-cancel" } else { "ai-run" },
@@ -300,21 +301,23 @@ fn summary_result(
                             .debug_selector(|| "ai-summary-outdated".into())
                             .whitespace_nowrap()
                             .text_color(p.danger)
-                            .child("Outdated summary"),
+                            .child(t("Outdated summary", "Сводка устарела")),
                     )
                 })
-                .child(
-                    summary
-                        .run
-                        .as_ref()
-                        .map_or_else(|| "Run profile unknown".into(), |run| run.label()),
-                ),
+                .child(summary.run.as_ref().map_or_else(
+                    || t("Run profile unknown", "Профиль запуска неизвестен").into(),
+                    profiles::run_caption,
+                )),
         )
         .child(markdown::render(&preview, p, font, window))
         .when(more, |card| {
             card.child(div().flex().child(command(
                 "ai-summary-more",
-                if expanded { "Show less" } else { "Show more" },
+                if expanded {
+                    t("Show less", "Свернуть")
+                } else {
+                    t("Show more", "Развернуть")
+                },
                 ButtonKind::Normal,
                 p,
                 cx,
@@ -325,7 +328,7 @@ fn summary_result(
             card.child(
                 div()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child("Suggested reading order"),
+                    .child(t("Suggested reading order", "Рекомендуемый порядок чтения")),
             )
             .children(
                 summary
@@ -357,35 +360,39 @@ fn summary_result(
             )
         })
         .when(!summary.risks.is_empty(), |card| {
-            card.child(div().font_weight(FontWeight::SEMIBOLD).child("Risky areas"))
-                .children(
-                    summary
-                        .risks
-                        .iter()
-                        .take(if expanded { usize::MAX } else { 3 })
-                        .enumerate()
-                        .map(|(i, risk)| {
-                            summary_row()
-                                .children(risk.path.as_ref().map(|path| {
-                                    file_link(
-                                        store,
-                                        path,
-                                        format!("ai-risk-{i}"),
-                                        basename(path).into(),
-                                        p,
-                                        window,
-                                        cx,
-                                    )
-                                }))
-                                .child(summary_reason(
-                                    &risk.description,
-                                    ("ai-risk-reason", i),
+            card.child(
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(t("Risky areas", "Рискованные участки")),
+            )
+            .children(
+                summary
+                    .risks
+                    .iter()
+                    .take(if expanded { usize::MAX } else { 3 })
+                    .enumerate()
+                    .map(|(i, risk)| {
+                        summary_row()
+                            .children(risk.path.as_ref().map(|path| {
+                                file_link(
+                                    store,
+                                    path,
+                                    format!("ai-risk-{i}"),
+                                    basename(path).into(),
                                     p,
-                                    font,
                                     window,
-                                ))
-                        }),
-                )
+                                    cx,
+                                )
+                            }))
+                            .child(summary_reason(
+                                &risk.description,
+                                ("ai-risk-reason", i),
+                                p,
+                                font,
+                                window,
+                            ))
+                    }),
+            )
         })
 }
 
@@ -486,14 +493,14 @@ fn summary_file(store: &PRStore, path: &str) -> Result<usize, &'static str> {
         .diff
         .as_ref()
         .and_then(|d| d.file_index(path))
-        .ok_or("Not in diff")?;
+        .ok_or(t("Not in diff", "Нет в изменениях"))?;
     // Never use the store's reveal behavior for a summary link to a filtered file.
     if store.options.hidden_files.contains(&file)
         || !path
             .to_lowercase()
             .contains(&store.file_filter.to_lowercase())
     {
-        return Err("Hidden by file filters");
+        return Err(t("Hidden by file filters", "Скрыто фильтрами файлов"));
     }
     Ok(file)
 }
@@ -508,21 +515,20 @@ fn pre_review_result(
     let open = store.open_findings();
     col()
         .gap_3()
-        .children(
-            store
-                .findings_run
-                .as_ref()
-                .map(|run| div().text_sm().text_color(p.muted).child(run.label())),
-        )
+        .children(store.findings_run.as_ref().map(|run| {
+            div()
+                .text_sm()
+                .text_color(p.muted)
+                .child(profiles::run_caption(run))
+        }))
         .when(store.findings_are_outdated(), |card| {
-            card.child(
-                div().text_color(p.danger).child(
-                    "Outdated findings. Run pre-review on the current revision to act on them.",
-                ),
-            )
+            card.child(div().text_color(p.danger).child(t(
+                "Outdated findings. Run pre-review on the current revision to act on them.",
+                "Замечания устарели. Запустите предварительную проверку текущей версии PR.",
+            )))
         })
         .when(open.is_empty() && store.findings_run.is_some(), |card| {
-            card.child("No open findings.")
+            card.child(t("No open findings.", "Нет открытых замечаний."))
         })
         .children(
             open.iter()
@@ -577,13 +583,28 @@ fn finding_card(
     let actions = [
         (
             "jump",
-            "Show in diff",
+            t("Show in diff", "Показать в изменениях"),
             FindingAction::Jump,
             !stale && show_jump,
         ),
-        ("accept", "Accept as draft", FindingAction::Accept, !stale),
-        ("discuss", "Discuss", FindingAction::Discuss, !stale),
-        ("dismiss", "Dismiss", FindingAction::Dismiss, true),
+        (
+            "accept",
+            t("Accept as draft", "Принять как черновик"),
+            FindingAction::Accept,
+            !stale,
+        ),
+        (
+            "discuss",
+            t("Discuss", "Обсудить"),
+            FindingAction::Discuss,
+            !stale,
+        ),
+        (
+            "dismiss",
+            t("Dismiss", "Отклонить"),
+            FindingAction::Dismiss,
+            true,
+        ),
     ];
     let pr = store.pr_ref.clone();
     col()
@@ -601,7 +622,15 @@ fn finding_card(
                         } else {
                             p.muted
                         })
-                        .child(finding.severity.as_str()),
+                        .child(t(
+                            finding.severity.as_str(),
+                            match finding.severity {
+                                Severity::High => "высокая важность",
+                                Severity::Medium => "средняя важность",
+                                Severity::Low => "низкая важность",
+                                Severity::Nit => "мелочь",
+                            },
+                        )),
                 )
                 .child(
                     div()
@@ -611,17 +640,23 @@ fn finding_card(
         )
         .child(div().text_color(p.muted).child(finding.anchor().label()))
         .when(stale && !show_jump, |card| {
-            card.child(div().text_color(p.danger).child("Outdated finding"))
+            card.child(
+                div()
+                    .text_color(p.danger)
+                    .child(t("Outdated finding", "Замечание устарело")),
+            )
         })
         .child(markdown::render(&finding.body, p, font, w))
         .children(finding.suggestion.as_ref().map(|suggestion| {
-            col().child("Suggested change").child(
-                div()
-                    .font(font.font.clone())
-                    .text_size(font.size)
-                    .line_height(font.row_height)
-                    .child(suggestion.clone()),
-            )
+            col()
+                .child(t("Suggested change", "Предлагаемое изменение"))
+                .child(
+                    div()
+                        .font(font.font.clone())
+                        .text_size(font.size)
+                        .line_height(font.row_height)
+                        .child(suggestion.clone()),
+                )
         }))
         .child(
             row().children(actions.into_iter().filter(|(_, _, _, show)| *show).map(

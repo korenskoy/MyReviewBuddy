@@ -7,11 +7,13 @@ use review_buddy_core::{
         transcript::{DiscussMessage, Role},
         Action,
     },
+    language::InterfaceLanguage,
     DiffSide,
 };
 
 use crate::{
     app::AppState,
+    gpui_ui::i18n,
     rt::Spawner,
     tests::support::{first_addition, Harness},
 };
@@ -30,6 +32,7 @@ struct Pane {
 impl Render for Pane {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.root.update(cx, |root, cx| {
+            i18n::set_language(root.state.services.settings().interface_language.resolve());
             div()
                 .w(px(320.))
                 .h_full()
@@ -59,6 +62,9 @@ fn narrow_pane_reveals_original_anchor_and_keeps_composer_below_disclosures(
     app: &mut TestAppContext,
 ) {
     let mut fixture = Harness::new();
+    fixture
+        .app
+        .update_settings(|s| s.interface_language = InterfaceLanguage::English);
     fixture.load();
     let store = fixture.app.current_pr_mut().unwrap();
     let file = 1;
@@ -115,6 +121,12 @@ fn narrow_pane_reveals_original_anchor_and_keeps_composer_below_disclosures(
         "{composer:?}"
     );
     assert!(cx.debug_bounds("review-text-editor-placeholder").is_some());
+    let input = root.read_with(cx, |root, _| {
+        root.discuss.editor.as_ref().unwrap().input.clone()
+    });
+    input.read_with(cx, |editor, _| {
+        assert_eq!(editor.placeholder(), Some("Reply…"))
+    });
     let excerpt = cx.debug_bounds("discuss-code-excerpt").unwrap();
     let width = excerpt.size.width - px(16.);
     assert!(width >= px(280.));
@@ -137,8 +149,26 @@ fn narrow_pane_reveals_original_anchor_and_keeps_composer_below_disclosures(
         assert!(root.discuss.expanded_tools.is_empty())
     });
 
+    root.update(cx, |root, cx| {
+        root.state
+            .update_settings(|s| s.interface_language = InterfaceLanguage::Russian);
+        cx.notify();
+    });
+    draw(cx);
+    input.read_with(cx, |editor, _| {
+        assert_eq!(editor.placeholder(), Some("Ответить…"))
+    });
+    assert!(cx.debug_bounds("review-text-editor-placeholder").is_some());
+    let russian_composer = cx.debug_bounds("review-text-editor").unwrap();
+    assert_eq!(russian_composer.size, composer.size);
+
     assert!(cx.debug_bounds("discuss-profile-fix").is_none());
     click(cx, "discuss-profile-discuss");
+    let draft = cx.debug_bounds("discuss-profile-draft").unwrap();
+    assert!(
+        draft.left() >= px(0.) && draft.right() <= px(320.),
+        "{draft:?}"
+    );
     click(cx, "discuss-profile-fix");
     click(cx, "ai-profile-override");
     click(cx, "discuss-profile-draft");
@@ -151,15 +181,25 @@ fn narrow_pane_reveals_original_anchor_and_keeps_composer_below_disclosures(
         assert!(!profiles.contains_key(&Action::Discuss));
         assert!(root.discuss.profile_open.is_none());
     });
-    assert_eq!(cx.debug_bounds("review-text-editor").unwrap(), composer);
+    assert_eq!(
+        cx.debug_bounds("review-text-editor").unwrap(),
+        russian_composer
+    );
 
     click(cx, "review-text-editor");
-    cx.simulate_keystrokes("a enter b enter c enter d enter e");
+    cx.simulate_input("ответ");
+    root.update(cx, |root, cx| {
+        root.state
+            .update_settings(|s| s.interface_language = InterfaceLanguage::English);
+        cx.notify();
+    });
+    draw(cx);
+    cx.simulate_keystrokes("enter b enter c enter d enter e");
     draw(cx);
     root.read_with(cx, |root, _| {
         assert_eq!(
             root.state.current_pr().unwrap().controllers[&id].input,
-            "a\nb\nc\nd\ne"
+            "ответ\nb\nc\nd\ne"
         );
     });
     assert_eq!(cx.debug_bounds("review-text-editor").unwrap(), composer);
