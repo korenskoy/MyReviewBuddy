@@ -286,22 +286,29 @@ fn summary_result(
         format!("{}…", summary.summary[..preview_end].trim_end()).into()
     };
     col()
-        .when(outdated, |card| {
-            card.child(
-                div()
-                    .id("ai-summary-outdated")
-                    .debug_selector(|| "ai-summary-outdated".into())
-                    .text_color(p.danger)
-                    .child("Outdated summary. Run it on the current revision."),
-            )
-        })
+        .gap_1()
+        .line_height(px(17.))
         .child(
-            div().text_sm().text_color(p.muted).child(
-                summary
-                    .run
-                    .as_ref()
-                    .map_or_else(|| "Run profile unknown".into(), |run| run.label()),
-            ),
+            row()
+                .gap_y_0()
+                .text_size(px(12.))
+                .text_color(p.muted)
+                .when(outdated, |meta| {
+                    meta.child(
+                        div()
+                            .id("ai-summary-outdated")
+                            .debug_selector(|| "ai-summary-outdated".into())
+                            .whitespace_nowrap()
+                            .text_color(p.danger)
+                            .child("Outdated summary"),
+                    )
+                })
+                .child(
+                    summary
+                        .run
+                        .as_ref()
+                        .map_or_else(|| "Run profile unknown".into(), |run| run.label()),
+                ),
         )
         .child(markdown::render(&preview, p, font, window))
         .when(more, |card| {
@@ -327,17 +334,24 @@ fn summary_result(
                     .take(if expanded { usize::MAX } else { 5 })
                     .enumerate()
                     .map(|(i, item)| {
-                        col()
+                        summary_row()
                             .child(file_link(
                                 store,
                                 &item.path,
                                 format!("ai-order-{i}"),
-                                format!("{}. {}", i + 1, item.path),
+                                format!("{}. {}", i + 1, basename(&item.path)),
                                 p,
+                                window,
                                 cx,
                             ))
-                            .when(!item.reason.is_empty(), |card| {
-                                card.child(markdown::render(&item.reason, p, font, window))
+                            .when(!item.reason.is_empty(), |row| {
+                                row.child(summary_reason(
+                                    &item.reason,
+                                    ("ai-order-reason", i),
+                                    p,
+                                    font,
+                                    window,
+                                ))
                             })
                     }),
             )
@@ -351,21 +365,54 @@ fn summary_result(
                         .take(if expanded { usize::MAX } else { 3 })
                         .enumerate()
                         .map(|(i, risk)| {
-                            col()
+                            summary_row()
                                 .children(risk.path.as_ref().map(|path| {
                                     file_link(
                                         store,
                                         path,
                                         format!("ai-risk-{i}"),
-                                        path.clone(),
+                                        basename(path).into(),
                                         p,
+                                        window,
                                         cx,
                                     )
                                 }))
-                                .child(markdown::render(&risk.description, p, font, window))
+                                .child(summary_reason(
+                                    &risk.description,
+                                    ("ai-risk-reason", i),
+                                    p,
+                                    font,
+                                    window,
+                                ))
                         }),
                 )
         })
+}
+
+fn basename(path: &str) -> &str {
+    path.rsplit('/')
+        .next()
+        .filter(|name| !name.is_empty())
+        .unwrap_or(path)
+}
+
+fn summary_row() -> Div {
+    div().flex().flex_wrap().items_start().min_w_0().gap_x_2()
+}
+
+fn summary_reason(
+    text: &str,
+    id: (&'static str, usize),
+    p: Palette,
+    font: &CodeTypography,
+    window: &Window,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .debug_selector(move || format!("{}-{}", id.0, id.1))
+        .max_w_full()
+        .min_w_0()
+        .child(markdown::render(text, p, font, window))
 }
 
 fn file_link(
@@ -374,38 +421,55 @@ fn file_link(
     id: String,
     label: String,
     p: Palette,
+    window: &Window,
     cx: &mut Cx<'_>,
-) -> Div {
-    if let Err(message) = summary_file(store, path) {
-        return div()
-            .text_color(p.muted)
-            .child(format!("{label} · {message}"));
+) -> AnyElement {
+    let availability = summary_file(store, path);
+    let label: SharedString = match availability {
+        Err(message) => format!("{label} · {message}"),
+        Ok(_) => label,
+    }
+    .replace(['\n', '\r'], " ")
+    .into();
+    let size = px(13.);
+    let style = window.text_style();
+    // A wrapping flex row can ask GPUI for min-content width, which may measure text at zero.
+    let width = window
+        .text_system()
+        .shape_line(label.clone(), size, &[style.to_run(label.len())], None)
+        .width
+        .ceil();
+    let link = div()
+        .font(style.font())
+        .text_size(size)
+        .w(width)
+        .flex_shrink_0()
+        .max_w_full()
+        .child(label);
+    if availability.is_err() {
+        return link.text_color(p.muted).into_any_element();
     }
     let pr = store.pr_ref.clone();
     let path = path.to_owned();
     let element_id = SharedString::from(id.clone());
-    div().child(
-        div()
-            .id(element_id)
-            .debug_selector(move || id.clone())
-            .tab_index(0)
-            .truncate()
-            .cursor_pointer()
-            .text_color(p.accent)
-            .hover(|style| style.underline())
-            .focus(move |style| style.bg(p.selected).underline())
-            .child(label)
-            .on_click(cx.listener(move |root, _, _, cx| {
-                if let Some(store) = current_store(root, &pr) {
-                    let Ok(file) = summary_file(store, &path) else {
-                        return;
-                    };
-                    store.scroll_to_file(file);
-                    store.wants_focus = true;
-                    cx.notify();
-                }
-            })),
-    )
+    link.id(element_id)
+        .debug_selector(move || id.clone())
+        .tab_index(0)
+        .cursor_pointer()
+        .text_color(p.accent)
+        .hover(|style| style.underline())
+        .focus(move |style| style.bg(p.selected).underline())
+        .on_click(cx.listener(move |root, _, _, cx| {
+            if let Some(store) = current_store(root, &pr) {
+                let Ok(file) = summary_file(store, &path) else {
+                    return;
+                };
+                store.scroll_to_file(file);
+                store.wants_focus = true;
+                cx.notify();
+            }
+        }))
+        .into_any_element()
 }
 
 fn summary_file(store: &PRStore, path: &str) -> Result<usize, &'static str> {
@@ -618,3 +682,7 @@ pub(super) fn current_store<'a>(
 #[cfg(all(test, feature = "gpui-test-support"))]
 #[path = "ai_tests.rs"]
 mod tests;
+
+#[cfg(all(test, feature = "gpui-test-support"))]
+#[path = "ai_summary_layout_tests.rs"]
+mod summary_layout_tests;
