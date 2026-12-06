@@ -1,10 +1,13 @@
 //! Block-level GitHub-flavored Markdown for comment bodies and Claude's replies. Inline
 //! formatting (`code`, **bold**, links) is left to the UI; this handles structure:
 //! headings, lists (nested, task), quotes, tables, code fences (including ```suggestion
-//! blocks, which GitHub renders as a mini diff) and rules.
+//! blocks, which GitHub renders as a mini diff), disclosures and rules. Inline
+//! images are exposed separately without interpreting arbitrary HTML.
 //!
 //! It must never fail: text streams in a token at a time, so half a table or an
 //! unterminated fence has to render as something sensible.
+
+use std::ops::Range;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MarkdownBlock {
@@ -15,7 +18,15 @@ pub enum MarkdownBlock {
     Quote(Vec<MarkdownBlock>),
     List(MarkdownList),
     Table(MarkdownTable),
+    Details { summary: String, open: bool, blocks: Vec<MarkdownBlock> },
     Rule,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MarkdownImage {
+    pub source: String,
+    pub alt: String,
+    pub width: Option<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -136,6 +147,12 @@ fn parse_blocks(lines: &[String], depth: usize) -> Vec<MarkdownBlock> {
                 i += 1;
             }
             i += 1;
+            continue;
+        }
+        if let Some((details, next)) = parse_details(lines, i, depth) {
+            flush_para(&mut blocks, &mut para);
+            blocks.push(details);
+            i = next;
             continue;
         }
         if let Some(h) = heading(t) {
@@ -280,6 +297,124 @@ fn parse_list(lines: &[String], i: &mut usize, depth: usize) -> MarkdownList {
     MarkdownList { ordered: first.ordered, start: first.start, items }
 }
 
+// MARK: Disclosures
+
+fn details_start(text: &str) -> Option<(bool, &str)> {
+    if !html_head(text, "details") {
+        return None;
+    }
+    let tag = html_tag(text)?;
+    if tag.self_closing {
+        return None;
+    }
+    let open = tag.attributes.iter().any(|(name, _)| name.eq_ignore_ascii_case("open"));
+    Some((open, trim_ws(&text[tag.len..])))
+}
+
+fn details_end(text: &str) -> Option<&str> {
+    let start = text.rfind('<')?;
+    let tag = html_tag(&text[start..])?;
+    (tag.closing && tag.name.eq_ignore_ascii_case("details") && start + tag.len == text.len())
+        .then(|| trim_ws(&text[..start]))
+}
+
+fn parse_details(lines: &[String], at: usize, depth: usize) -> Option<(MarkdownBlock, usize)> {
+    let (open, mut first) = details_start(trim_ws(&lines[at]))?;
+    let mut next = at + 1;
+    if first.is_empty() {
+        let header = (next..lines.len()).find(|&i| !trim_ws(&lines[i]).is_empty());
+        if let Some(i) = header.filter(|&i| html_head(trim_ws(&lines[i]), "summary")) {
+            first = trim_ws(&lines[i]);
+            next = i + 1;
+        }
+    }
+    let summary = if html_head(first, "summary") {
+        let tag = html_tag(first)?;
+        if tag.self_closing {
+            return None;
+        }
+        let mut tail = &first[tag.len..];
+        let mut summary = String::new();
+        loop {
+            if let Some((end, len)) = summary_end(tail) {
+                summary.push_str(trim_ws(&tail[..end]));
+                first = trim_ws(&tail[end + len..]);
+                break summary.trim().to_string();
+            }
+            summary.push_str(trim_ws(tail));
+            summary.push('\n');
+            tail = trim_ws(lines.get(next)?);
+            if details_start(tail).is_some() || details_end(tail) == Some("") {
+                return None;
+            }
+            next += 1;
+        }
+    } else {
+        "Details".to_string()
+    };
+
+    let mut body = Vec::new();
+    if let Some(last) = details_end(first) {
+        if !last.is_empty() {
+            body.push(last.to_string());
+        }
+    } else {
+        let start = next;
+        let mut nesting = 1;
+        let mut fence = opening_fence(first);
+        let mut comment = first.starts_with("<!--") && !first.contains("-->");
+        if !first.is_empty() {
+            body.push(first.to_string());
+        }
+        while let Some(line) = lines.get(next) {
+            let t = trim_ws(line);
+            if let Some(current) = &fence {
+                if is_closing_fence(t, current) {
+                    fence = None;
+                }
+            } else if comment || t.starts_with("<!--") {
+                comment = !t.contains("-->");
+            } else if let Some(new_fence) = opening_fence(t) {
+                fence = Some(new_fence);
+            } else if let Some((_, tail)) = details_start(t) {
+                if details_end(tail).is_none() {
+                    nesting += 1;
+                }
+            } else if details_end(t) == Some("") {
+                nesting -= 1;
+                if nesting == 0 {
+                    break;
+                }
+            }
+            next += 1;
+        }
+        body.extend_from_slice(&lines[start..next]);
+        if next < lines.len() {
+            next += 1;
+        }
+    }
+    let blocks = parse_blocks(&body, depth + 1);
+    Some((MarkdownBlock::Details { summary, open, blocks }, next))
+}
+
+fn summary_end(mut text: &str) -> Option<(usize, usize)> {
+    let len = text.len();
+    while !text.is_empty() {
+        let step = if let Some(span) = code_span_len(text) {
+            span
+        } else if let Some(tag) = html_tag(text) {
+            if tag.closing && tag.name.eq_ignore_ascii_case("summary") {
+                return Some((len - text.len(), tag.len));
+            }
+            tag.len
+        } else {
+            inline_char_len(text)
+        };
+        text = &text[step..];
+    }
+    None
+}
+
 // MARK: Line classifiers
 
 struct Fence {
@@ -417,6 +552,7 @@ fn starts_block(line: &str) -> bool {
         || is_rule(t)
         || t.starts_with('>')
         || t.starts_with("<!--")
+        || details_start(t).is_some()
         || list_marker(line).is_some_and(|m| m.can_interrupt_paragraph())
 }
 
@@ -428,6 +564,281 @@ fn is_table_start(lines: &[String], i: usize) -> bool {
         Some(a) => split_cells(trim_ws(&lines[i])).len() == a.len(),
         None => false,
     }
+}
+
+// MARK: Inline images
+
+/// Finds image syntax in inline Markdown (such as a table cell), in source order.
+/// Ranges are UTF-8 byte offsets into `text`. Pass only inline text, not fenced code bodies.
+/// Sources are untrusted strings. The caller must validate them before opening or loading them.
+pub fn inline_images(text: &str) -> Vec<(Range<usize>, MarkdownImage)> {
+    let mut images = Vec::new();
+    let mut i = 0;
+    while i < text.len() {
+        let rest = &text[i..];
+        if let Some(len) = code_span_len(rest) {
+            i += len;
+        } else if let Some(tail) = rest.strip_prefix("<!--") {
+            i += tail.find("-->").map_or(rest.len(), |end| end + 7);
+        } else if let Some(tag) = html_tag(rest) {
+            if !tag.closing {
+                if tag.name.eq_ignore_ascii_case("img") {
+                    if let Some(image) = html_image(&tag) {
+                        images.push((i..i + tag.len, image));
+                    }
+                } else if ["script", "style", "textarea", "title"]
+                    .iter().any(|name| tag.name.eq_ignore_ascii_case(name))
+                {
+                    let tail = &rest[tag.len..];
+                    i += closing_tag(tail, tag.name).map_or(rest.len(), |(end, len)| tag.len + end + len);
+                    continue;
+                }
+            }
+            i += tag.len;
+        } else if html_tag_start(rest).is_some() {
+            // A half-streamed tag must not produce an image from its attribute text.
+            break;
+        } else if let Some((len, image)) = markdown_image(rest) {
+            images.push((i..i + len, image));
+            i += len;
+        } else {
+            i += inline_char_len(rest);
+        }
+    }
+    images
+}
+
+fn markdown_image(text: &str) -> Option<(usize, MarkdownImage)> {
+    let label = text.strip_prefix("![")?;
+    let alt_end = delimiter(label, '[', ']', false)?;
+    let tail = label[alt_end + 1..].strip_prefix('(')?.trim_start();
+    let (source, after) = if let Some(angle) = tail.strip_prefix('<') {
+        let end = delimiter(angle, '<', '>', false)?;
+        let source = &angle[..end];
+        if source.contains(['\n', '\r', '<']) {
+            return None;
+        }
+        (source, &angle[end + 1..])
+    } else {
+        let end = delimiter(tail, '(', ')', true)?;
+        (&tail[..end], &tail[end..])
+    };
+    if source.is_empty() {
+        return None;
+    }
+    let mut close = after.trim_start();
+    if close.len() != after.len() && !close.starts_with(')') {
+        let quote = close.chars().next()?;
+        let end_char = match quote {
+            '\'' | '"' => quote,
+            '(' => ')',
+            _ => return None,
+        };
+        let title = &close[1..];
+        let end = delimiter(title, quote, end_char, false)?;
+        close = title[end + 1..].trim_start();
+    }
+    let remaining = close.strip_prefix(')')?;
+    Some((text.len() - remaining.len(), MarkdownImage {
+        source: unescape_markdown(source),
+        alt: unescape_markdown(&label[..alt_end]),
+        width: None,
+    }))
+}
+
+fn delimiter(mut text: &str, open: char, close: char, stop_at_space: bool) -> Option<usize> {
+    let len = text.len();
+    let mut depth = 0;
+    while let Some(c) = text.chars().next() {
+        if c == close || (stop_at_space && c.is_whitespace()) {
+            if depth == 0 {
+                return Some(len - text.len());
+            }
+            if c != close {
+                return None;
+            }
+            depth -= 1;
+        } else if c == open {
+            depth += 1;
+            if depth > MAX_DEPTH {
+                return None;
+            }
+        }
+        let step = if open == '[' { code_span_len(text) } else { None };
+        text = &text[step.unwrap_or_else(|| inline_char_len(text))..];
+    }
+    None
+}
+
+fn unescape_markdown(mut text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    while !text.is_empty() {
+        let len = inline_char_len(text);
+        out.push_str(if text.starts_with('\\') && len == 2 { &text[1..2] } else { &text[..len] });
+        text = &text[len..];
+    }
+    out
+}
+
+// A backslash escapes ASCII punctuation. A run of unmatched backticks stays literal.
+fn inline_char_len(text: &str) -> usize {
+    match text.as_bytes() {
+        [b'\\', c, ..] if c.is_ascii_punctuation() => 2,
+        [b'`', ..] => backticks(text),
+        _ => text.chars().next().unwrap().len_utf8(),
+    }
+}
+
+fn backticks(text: &str) -> usize {
+    text.bytes().take_while(|&b| b == b'`').count()
+}
+
+fn code_span_len(text: &str) -> Option<usize> {
+    let count = backticks(text);
+    if count == 0 {
+        return None;
+    }
+    let mut i = count;
+    while let Some(next) = text[i..].find('`') {
+        i += next;
+        let run = backticks(&text[i..]);
+        i += run;
+        if count == run {
+            return Some(i);
+        }
+    }
+    None
+}
+
+// MARK: Inert HTML tokens
+
+struct HtmlTag<'a> {
+    name: &'a str,
+    attributes: Vec<(&'a str, Option<&'a str>)>,
+    len: usize,
+    closing: bool,
+    self_closing: bool,
+}
+
+fn html_head(text: &str, name: &str) -> bool {
+    html_tag_start(text).is_some_and(|(head, _, closing)| !closing && head.eq_ignore_ascii_case(name))
+}
+
+fn html_tag_start(text: &str) -> Option<(&str, &str, bool)> {
+    let mut rest = text.strip_prefix('<')?;
+    let closing = rest.starts_with('/');
+    if closing {
+        rest = &rest[1..];
+    }
+    if !rest.as_bytes().first()?.is_ascii_alphabetic() {
+        return None;
+    }
+    let end = rest.bytes().take_while(|b| b.is_ascii_alphanumeric() || *b == b'-').count();
+    let name = &rest[..end];
+    rest = &rest[end..];
+    rest.bytes().next().is_none_or(|b| b.is_ascii_whitespace() || matches!(b, b'/' | b'>'))
+        .then_some((name, rest, closing))
+}
+
+fn html_tag(text: &str) -> Option<HtmlTag<'_>> {
+    let (name, mut rest, closing) = html_tag_start(text)?;
+    let mut attributes = Vec::new();
+    loop {
+        let tail = rest.trim_start_matches(|c: char| c.is_ascii_whitespace());
+        let self_closing = !closing && tail.starts_with("/>");
+        if self_closing || tail.starts_with('>') {
+            let len = text.len() - tail.len() + if self_closing { 2 } else { 1 };
+            return Some(HtmlTag { name, attributes, len, closing, self_closing });
+        }
+        if closing || tail.len() == rest.len() {
+            return None;
+        }
+        let end = tail.bytes().take_while(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b':' | b'.')
+        }).count();
+        if end == 0 {
+            return None;
+        }
+        let key = &tail[..end];
+        rest = &tail[end..];
+        let value = if let Some(after) = rest.trim_start_matches(|c: char| c.is_ascii_whitespace()).strip_prefix('=') {
+            let after = after.trim_start_matches(|c: char| c.is_ascii_whitespace());
+            let first = after.chars().next()?;
+            if first == '"' || first == '\'' {
+                let end = after[1..].find(first)? + 1;
+                rest = &after[end + 1..];
+                Some(&after[1..end])
+            } else {
+                let end = after.find(|c: char| c.is_ascii_whitespace() || c == '>').unwrap_or(after.len());
+                let value = &after[..end];
+                if value.is_empty() || value.contains(['<', '"', '\'', '`']) {
+                    return None;
+                }
+                rest = &after[end..];
+                Some(value)
+            }
+        } else {
+            None
+        };
+        attributes.push((key, value));
+    }
+}
+
+fn closing_tag(text: &str, name: &str) -> Option<(usize, usize)> {
+    text.match_indices("</").find_map(|(start, _)| {
+        let tag = html_tag(&text[start..])?;
+        (tag.closing && tag.name.eq_ignore_ascii_case(name)).then_some((start, tag.len))
+    })
+}
+
+fn html_image(tag: &HtmlTag<'_>) -> Option<MarkdownImage> {
+    let attr = |key| {
+        tag.attributes.iter().find(|(name, _)| name.eq_ignore_ascii_case(key)).and_then(|(_, value)| *value)
+    };
+    let source = attr("src")?.trim();
+    if source.is_empty() {
+        return None;
+    }
+    let width = attr("width").map(str::trim).filter(|w| w.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|w| w.parse::<u32>().ok()).filter(|w| *w > 0);
+    Some(MarkdownImage {
+        source: decode_entities(source),
+        alt: attr("alt").map(decode_entities).unwrap_or_default(),
+        width,
+    })
+}
+
+fn decode_entities(mut text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    while let Some(amp) = text.find('&') {
+        out.push_str(&text[..amp]);
+        let tail = &text[amp + 1..];
+        let end = tail.bytes().take_while(|b| b.is_ascii_alphanumeric() || *b == b'#').count();
+        if tail.as_bytes().get(end) == Some(&b';') {
+            let entity = &tail[..end];
+            let decoded = match entity {
+                "amp" => Some('&'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "nbsp" => Some('\u{a0}'),
+                _ => entity.strip_prefix('#').and_then(|n| {
+                    let (digits, radix) = n.strip_prefix(['x', 'X']).map_or((n, 10), |hex| (hex, 16));
+                    u32::from_str_radix(digits, radix).ok().and_then(char::from_u32)
+                }),
+            };
+            if let Some(c) = decoded {
+                out.push(c);
+                text = &tail[end + 1..];
+                continue;
+            }
+        }
+        out.push('&');
+        text = tail;
+    }
+    out.push_str(text);
+    out
 }
 
 // MARK: Tables
@@ -470,102 +881,42 @@ fn delimiter_row(line: &str) -> Option<Vec<TableAlignment>> {
     Some(out)
 }
 
-/// Cells of a table row. `\|` is a literal pipe; pipes inside a closed `code span` don't
-/// split (GitHub would, but models write `a | b` in code and mean one cell).
+/// Splits a row without touching closed code spans or image attributes.
 fn split_cells(row: &str) -> Vec<String> {
-    let mut t = trim_ws(row);
-    if let Some(r) = t.strip_prefix('|') {
-        t = r;
+    let mut rest = trim_ws(row);
+    rest = rest.strip_prefix("|").unwrap_or(rest);
+    if rest.ends_with("|") && !rest.ends_with("\\|") {
+        rest = &rest[..rest.len() - 1];
     }
-    if t.ends_with('|') && !t.ends_with("\\|") {
-        t = &t[..t.len() - 1];
-    }
-    let chars: Vec<char> = t.chars().collect();
     let mut cells = Vec::new();
-    let mut cur = String::new();
-    let mut k = 0;
-    while k < chars.len() {
-        let c = chars[k];
-        if c == '\\' && k + 1 < chars.len() && chars[k + 1] == '|' {
-            cur.push('|');
-            k += 2;
-            continue;
-        }
-        if c == '`' {
-            let mut run = 0;
-            while k + run < chars.len() && chars[k + run] == '`' {
-                run += 1;
+    let mut cell = String::new();
+    while !rest.is_empty() {
+        let len = if let Some(len) = code_span_len(rest) {
+            cell.push_str(&rest[..len]);
+            len
+        } else if let Some(tag) = html_tag(rest) {
+            if tag.name.eq_ignore_ascii_case("br") && !tag.closing && tag.attributes.is_empty() {
+                cell.push('\n');
+            } else {
+                cell.push_str(&rest[..tag.len]);
             }
-            match closing_backticks(&chars, k + run, run) {
-                Some(close) => {
-                    cur.extend(&chars[k..close + run]);
-                    k = close + run;
-                }
-                None => {
-                    cur.extend(&chars[k..k + run]);
-                    k += run;
-                }
-            }
-            continue;
-        }
-        if c == '|' {
-            cells.push(std::mem::take(&mut cur));
-            k += 1;
-            continue;
-        }
-        cur.push(c);
-        k += 1;
-    }
-    cells.push(cur);
-    cells.iter().map(|c| clean_cell(c)).collect()
-}
-
-fn closing_backticks(chars: &[char], from: usize, run: usize) -> Option<usize> {
-    let mut k = from;
-    while k < chars.len() {
-        if chars[k] == '`' {
-            let mut r = 0;
-            while k + r < chars.len() && chars[k + r] == '`' {
-                r += 1;
-            }
-            if r == run {
-                return Some(k);
-            }
-            k += r;
+            tag.len
+        } else if rest.starts_with("\\|") {
+            cell.push('|');
+            2
+        } else if rest.starts_with("|") {
+            cells.push(trim_ws(&cell).to_string());
+            cell.clear();
+            1
         } else {
-            k += 1;
-        }
+            let len = inline_char_len(rest);
+            cell.push_str(&rest[..len]);
+            len
+        };
+        rest = &rest[len..];
     }
-    None
-}
-
-/// Replaces `<br>`, `<br/>`, `<BR />`… with a newline, then trims.
-fn clean_cell(s: &str) -> String {
-    let chars: Vec<char> = s.chars().collect();
-    let mut out = String::with_capacity(s.len());
-    let mut k = 0;
-    while k < chars.len() {
-        if chars[k] == '<'
-            && chars.get(k + 1).is_some_and(|c| c.eq_ignore_ascii_case(&'b'))
-            && chars.get(k + 2).is_some_and(|c| c.eq_ignore_ascii_case(&'r'))
-        {
-            let mut j = k + 3;
-            while j < chars.len() && chars[j].is_whitespace() {
-                j += 1;
-            }
-            if chars.get(j) == Some(&'/') {
-                j += 1;
-            }
-            if chars.get(j) == Some(&'>') {
-                out.push('\n');
-                k = j + 1;
-                continue;
-            }
-        }
-        out.push(chars[k]);
-        k += 1;
-    }
-    trim_ws(&out).to_string()
+    cells.push(trim_ws(&cell).to_string());
+    cells
 }
 
 // MARK: Helpers
@@ -604,6 +955,9 @@ fn expand_leading_tabs(s: &str) -> String {
     out.push_str(&s[idx..]);
     out
 }
+
+#[cfg(test)]
+mod github_tests;
 
 #[cfg(test)]
 mod tests {

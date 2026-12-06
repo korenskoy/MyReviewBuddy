@@ -72,6 +72,10 @@ fn block_ui(ui: &mut Ui, b: &MarkdownBlock, ctx: &[String], st: &MdStyle) {
         }
         MarkdownBlock::List(l) => list_ui(ui, l, ctx, st),
         MarkdownBlock::Table(t) => table_ui(ui, t, st),
+        MarkdownBlock::Details { summary, blocks, .. } => {
+            inline(ui, summary, st.size, p.text, true);
+            blocks_ui(ui, blocks, ctx, st);
+        }
         MarkdownBlock::Rule => {
             ui.separator();
         }
