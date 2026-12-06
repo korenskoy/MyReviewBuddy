@@ -22,6 +22,7 @@ use super::{
         profiles::{self, col, command, copy, notice, row, Target},
     },
     controls::{button, ButtonKind, Palette},
+    diff_geometry::DisplayLine,
     review::markdown,
     settings::font::CodeTypography,
     shell::ReviewBuddyWindow,
@@ -699,22 +700,75 @@ fn anchor(
         )
         .when_some(
             lines.filter(|(lines, _)| !lines.is_empty()),
-            |card, (lines, more)| {
-                card.child(
-                    div()
-                        .px_2()
-                        .py_1()
-                        .bg(p.panel)
-                        .rounded_sm()
-                        .text_color(p.muted)
-                        .font(font.font.clone())
-                        .text_size(px(11.))
-                        .line_height(px(14.))
-                        .children(lines.into_iter().map(|line| div().truncate().child(line)))
-                        .when(more, |snippet| snippet.child("…")),
-                )
-            },
+            |card, (lines, more)| card.child(code_excerpt(lines, more, font.font.clone(), p)),
         )
+}
+
+fn code_excerpt(mut lines: Vec<String>, more: bool, font: Font, p: Palette) -> Div {
+    if more {
+        lines.push("…".into());
+    }
+    let height = px(14.);
+    let total_height = height * lines.len() as f32;
+    div()
+        .debug_selector(|| "discuss-code-excerpt".into())
+        .px_2()
+        .py_1()
+        .bg(p.panel)
+        .rounded_sm()
+        .overflow_hidden()
+        .child(
+            canvas(
+                // GPUI measures text before assigning its final width. Fit the excerpt after layout.
+                move |bounds, window, cx| {
+                    lines
+                        .iter()
+                        .map(|line| {
+                            shape_excerpt_line(line, bounds.size.width, &font, p.muted, window, cx)
+                        })
+                        .collect::<Vec<_>>()
+                },
+                move |bounds, lines, window, cx| {
+                    for (i, line) in lines.into_iter().enumerate() {
+                        let origin = bounds.origin + point(px(0.), height * i as f32);
+                        let _ = line.paint(origin, height, window, cx);
+                    }
+                },
+            )
+            .w_full()
+            .h(total_height),
+        )
+}
+
+fn shape_excerpt_line(
+    source: &str,
+    width: Pixels,
+    font: &Font,
+    color: Rgba,
+    window: &Window,
+    cx: &App,
+) -> ShapedLine {
+    let text: SharedString = DisplayLine::new(source).text.into();
+    let size = px(11.);
+    let mut runs = vec![TextRun {
+        len: text.len(),
+        font: font.clone(),
+        color: color.into(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    }];
+    let shaped = window
+        .text_system()
+        .shape_line(text.clone(), size, &runs, None);
+    if shaped.width <= width {
+        return shaped;
+    }
+    let text = cx
+        .text_system()
+        .line_wrapper(font.clone(), size)
+        .truncate_line(text, width, "…", &mut runs);
+    window.text_system().shape_line(text, size, &runs, None)
 }
 
 fn quiet(control: Stateful<Div>, p: Palette) -> Stateful<Div> {
@@ -745,7 +799,7 @@ fn prepare_editor(
         view.profile_open = None;
         view.expanded_tools.clear();
         view.scroll = ScrollHandle::new();
-        let input = cx.new(|cx| TextEditor::new(c.input.clone(), cx));
+        let input = cx.new(|cx| TextEditor::new(c.input.clone(), cx).with_prompt("Reply…", 2));
         let thread = id.clone();
         let target = pr.clone();
         let events = cx.subscribe_in(&input, w, move |root, input, event, _, cx| {

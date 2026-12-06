@@ -48,6 +48,7 @@ pub(crate) struct TextEditor {
     marked: Option<Range<usize>>,
     // Keep platform preedit out of the store until the IME commits it.
     composition_base: Option<String>,
+    prompt: Option<(&'static str, u8)>,
     focus: FocusHandle,
     submit_enabled: bool,
     read_only: bool,
@@ -69,6 +70,7 @@ impl TextEditor {
             anchor: caret,
             marked: None,
             composition_base: None,
+            prompt: None,
             focus: cx.focus_handle().tab_index(0).tab_stop(true),
             submit_enabled: false,
             read_only: false,
@@ -77,6 +79,11 @@ impl TextEditor {
             scroll: px(0.),
             layout: None,
         }
+    }
+
+    pub(crate) fn with_prompt(mut self, placeholder: &'static str, rows: u8) -> Self {
+        self.prompt = Some((placeholder, rows));
+        self
     }
 
     pub(crate) fn bind_keys(cx: &mut App) {
@@ -271,6 +278,7 @@ impl Render for TextEditor {
             .track_focus(&self.focus)
             .cursor(CursorStyle::IBeam)
             .debug_selector(|| "review-text-editor".into())
+            .relative()
             .w_full()
             .min_w_0()
             .flex_none()
@@ -352,6 +360,19 @@ impl Render for TextEditor {
                     this.insert(&text, w, cx);
                 }
             }))
+            .children(
+                self.prompt
+                    .filter(|_| self.text.is_empty() && self.composition_base.is_none())
+                    .map(|(placeholder, _)| {
+                        div()
+                            .absolute()
+                            .top(px(9.))
+                            .left(px(11.))
+                            .debug_selector(|| "review-text-editor-placeholder".into())
+                            .text_color(palette.muted)
+                            .child(placeholder)
+                    }),
+            )
             .child(EditorSurface { editor: cx.entity(), palette })
     }
 }
@@ -567,7 +588,8 @@ impl Element for EditorSurface {
     ) -> (LayoutId, ()) {
         let mut style = Style::default();
         style.size.width = relative(1.).into();
-        style.size.height = (window.line_height() * 6.).into();
+        let rows = self.editor.read(cx).prompt.map_or(6, |(_, rows)| rows);
+        style.size.height = (window.line_height() * f32::from(rows)).into();
         (window.request_layout(style, [], cx), ())
     }
 

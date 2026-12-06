@@ -16,7 +16,10 @@ use crate::{
     tests::support::{first_addition, Harness},
 };
 
-use super::{render, start_selected, ReviewBuddyWindow};
+use super::{
+    render, shape_excerpt_line, start_selected, CodeTypography, Palette, ReviewBuddyWindow,
+    TextEditor,
+};
 
 struct Pane {
     root: Entity<ReviewBuddyWindow>,
@@ -78,6 +81,7 @@ fn narrow_pane_reveals_original_anchor_and_keeps_composer_below_disclosures(
     store.pending_scroll = None;
     let spare = AppState::new(fixture.services.clone(), fixture.app.spawner.clone());
     let app_state = std::mem::replace(&mut fixture.app, spare);
+    app.update(TextEditor::bind_keys);
     let (pane, cx) = app.add_window_view(move |w, cx| {
         let (wake, idle) = async_channel::bounded(1);
         let (_, jobs) = Spawner::inline();
@@ -106,6 +110,24 @@ fn narrow_pane_reveals_original_anchor_and_keeps_composer_below_disclosures(
     });
 
     let composer = cx.debug_bounds("review-text-editor").unwrap();
+    assert!(
+        (px(45.)..=px(85.)).contains(&composer.size.height),
+        "{composer:?}"
+    );
+    assert!(cx.debug_bounds("review-text-editor-placeholder").is_some());
+    let excerpt = cx.debug_bounds("discuss-code-excerpt").unwrap();
+    let width = excerpt.size.width - px(16.);
+    assert!(width >= px(280.));
+    cx.update(|window, app| {
+        let font = CodeTypography::from_settings(&fixture.services.settings(), window).font;
+        let color = Palette::for_window(window).muted;
+        let short = shape_excerpt_line("\tlet value = 42;", width, &font, color, window, app);
+        assert_eq!(short.text.as_ref(), "    let value = 42;");
+        let long = shape_excerpt_line(&"wide ".repeat(100), width, &font, color, window, app);
+        assert!(long.text.starts_with("wide "));
+        assert!(long.text.ends_with('…'));
+        assert!(long.width <= width);
+    });
     assert!(cx.debug_bounds("discuss-tool-details").is_none());
     click(cx, "discuss-tool-read");
     assert!(cx.debug_bounds("discuss-tool-details").is_some());
@@ -128,6 +150,17 @@ fn narrow_pane_reveals_original_anchor_and_keeps_composer_below_disclosures(
         assert!(profiles.contains_key(&Action::DraftComment));
         assert!(!profiles.contains_key(&Action::Discuss));
         assert!(root.discuss.profile_open.is_none());
+    });
+    assert_eq!(cx.debug_bounds("review-text-editor").unwrap(), composer);
+
+    click(cx, "review-text-editor");
+    cx.simulate_keystrokes("a enter b enter c enter d enter e");
+    draw(cx);
+    root.read_with(cx, |root, _| {
+        assert_eq!(
+            root.state.current_pr().unwrap().controllers[&id].input,
+            "a\nb\nc\nd\ne"
+        );
     });
     assert_eq!(cx.debug_bounds("review-text-editor").unwrap(), composer);
 
