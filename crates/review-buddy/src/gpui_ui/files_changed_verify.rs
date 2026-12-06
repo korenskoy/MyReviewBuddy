@@ -108,6 +108,7 @@ pub(crate) fn window(root: &Entity<ReviewBuddyWindow>, window: &mut Window, cx: 
     root.update(cx, |root, _| {
         let store = root.state.current_pr_mut().unwrap();
         assert!(matches!(store.owner_lookup, OwnerLookup::Ready(..)));
+        store.select(0, DiffSide::Left, lines[0], false, None);
         store.set_owner_filter(Some(OwnerFilter::Owner("@demo/platform".into())));
         store.file_filter = "File0.".into();
     });
@@ -116,6 +117,7 @@ pub(crate) fn window(root: &Entity<ReviewBuddyWindow>, window: &mut Window, cx: 
     assert_eq!(view.files.rows.file_count(), 1);
     assert!(visible_file(view, &path).is_some());
     let store = view.state.current_pr().unwrap();
+    assert!(view.files.selected_anchor(store).is_some());
     let hidden = store
         .files()
         .iter()
@@ -127,6 +129,13 @@ pub(crate) fn window(root: &Entity<ReviewBuddyWindow>, window: &mut Window, cx: 
     });
     draw(window, cx);
     assert_eq!(root.read(cx).files.rows.len(), 0);
+    assert!(root
+        .read(cx)
+        .state
+        .current_pr()
+        .unwrap()
+        .selection
+        .is_none());
     root.update(cx, |root, _| {
         let store = root.state.current_pr_mut().unwrap();
         store.file_filter.clear();

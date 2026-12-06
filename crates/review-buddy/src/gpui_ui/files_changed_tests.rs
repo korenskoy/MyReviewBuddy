@@ -1,0 +1,207 @@
+use gpui::{
+    point, px, size, Entity, Modifiers, MouseButton, Pixels, Point, ScrollDelta, ScrollWheelEvent,
+    TestAppContext, VisualTestContext,
+};
+use review_buddy_core::{
+    diff::layout::{DiffViewMode, RowKind},
+    persistence::{AppSettings, LocalStore},
+    support::synthetic::Shape,
+    CodeAnchor, DiffSide, PRRef,
+};
+use std::sync::Arc;
+
+use super::{AppState, ReviewBuddyWindow};
+use crate::{demo::DemoGitHub, rt::Spawner, services::Services};
+
+fn draw(cx: &mut VisualTestContext) {
+    cx.update(|window, app| {
+        window.refresh();
+        window.draw(app).clear();
+    });
+}
+
+fn drag(cx: &mut VisualTestContext, start: Point<Pixels>, end: Point<Pixels>) {
+    let m = Modifiers::none();
+    cx.simulate_mouse_move(start, None, m);
+    cx.simulate_mouse_down(start, MouseButton::Left, m);
+    draw(cx);
+    if start != end {
+        cx.simulate_mouse_move(end, Some(MouseButton::Left), m);
+        draw(cx);
+    }
+    cx.simulate_mouse_up(end, MouseButton::Left, m);
+    draw(cx);
+}
+
+fn jump(root: &Entity<ReviewBuddyWindow>, file: usize, cx: &mut VisualTestContext) {
+    root.update(cx, |root, cx| {
+        root.files.jump(root.state.current_pr_mut().unwrap(), file);
+        cx.notify();
+    });
+    draw(cx);
+}
+
+#[gpui::test]
+fn selection_actions_follow_the_visible_endpoint(cx: &mut TestAppContext) {
+    const FILE: &str = "Sources/Module0/Feature0/File0.ts";
+    let temp = tempfile::tempdir().unwrap();
+    let services = Arc::new(Services::new(
+        Arc::new(DemoGitHub::synthetic(Shape::HUGE, 25)),
+        Arc::new(LocalStore::new(temp.path())),
+        AppSettings::default(),
+        None,
+        None,
+    ));
+    let (spawner, jobs) = Spawner::inline();
+    let mut state = AppState::new(services, spawner);
+    state.ui.show_sidebar = false;
+    state.open(PRRef::new("demo", "synthetic", 1));
+    while let Ok(job) = jobs.try_recv() {
+        job(&mut state);
+    }
+    let store = state.current_pr_mut().unwrap();
+    assert_eq!(store.files().len(), 2000);
+    store.set_mode(DiffViewMode::Split);
+    let (_wake, idle) = async_channel::bounded(1);
+    let (root, cx) = cx.add_window_view(move |window, cx| {
+        ReviewBuddyWindow::new(state, jobs, idle, false, window, cx)
+    });
+    cx.simulate_resize(size(px(1000.), px(720.)));
+    draw(cx);
+    jump(&root, 0, cx);
+
+    let blank = root.read_with(cx, |view, _| {
+        let layout = view.state.current_pr().unwrap().layout.as_ref().unwrap();
+        let row = layout
+            .row_range_for_file(0)
+            .find(|&r| {
+                let row = layout.rows[r];
+                row.kind == RowKind::Pair && row.a < 0 && row.b >= 0
+            })
+            .unwrap();
+        let row = view.files.rows.index(0, row).unwrap();
+        view.files.diff_list.bounds_for_item(row).unwrap()
+    });
+    let blank = point(blank.left() + px(120.), blank.center().y);
+    drag(cx, blank, blank);
+    root.read_with(cx, |view, _| {
+        assert!(view.state.current_pr().unwrap().selection.is_none())
+    });
+
+    let lane = cx
+        .debug_bounds("code-Sources/Module0/Feature0/File0.ts-Right-11")
+        .unwrap();
+    cx.simulate_event(ScrollWheelEvent {
+        position: lane.center(),
+        delta: ScrollDelta::Pixels(point(px(-40.), px(0.))),
+        ..Default::default()
+    });
+    draw(cx);
+    let pan = root.read_with(cx, |root, _| root.files.pan);
+    assert!(pan > px(0.));
+    let start = point(lane.left() + px(18.), lane.center().y);
+    let end = point(lane.left() + px(55.), lane.center().y);
+    let anchor = CodeAnchor::new(FILE, DiffSide::Right, 11, 11);
+    drag(cx, start, end);
+    root.read_with(cx, |view, _| {
+        let store = view.state.current_pr().unwrap();
+        let selection = store.selection.as_ref().unwrap();
+        assert_eq!(selection.anchor(), anchor);
+        assert!(selection.is_partial());
+        let text = store.selected_text().unwrap();
+        assert!(!text.is_empty() && text.len() < store.lines_for(&anchor)[0].len());
+        assert_eq!(view.files.diff_list.logical_scroll_top().item_ix, 0);
+    });
+    let bar = cx.debug_bounds("selection-bar").unwrap();
+    assert!(bar.top() >= lane.bottom());
+    assert!(bar.left() >= lane.left());
+    drag(cx, start, start);
+    root.read_with(cx, |view, _| {
+        assert!(view.state.current_pr().unwrap().selection.is_none());
+    });
+    drag(cx, start, end);
+
+    let old_button = cx.debug_bounds("comment-selection").unwrap().center();
+    jump(&root, 1999, cx);
+    root.read_with(cx, |view, _| {
+        assert_eq!(view.state.current_pr().unwrap().current_file, 1999);
+        assert_eq!(
+            view.state
+                .current_pr()
+                .unwrap()
+                .selection
+                .as_ref()
+                .unwrap()
+                .anchor(),
+            anchor
+        );
+    });
+    jump(&root, 0, cx);
+    let unpanned = cx.debug_bounds("selection-bar").unwrap();
+    assert_eq!(unpanned.left() - bar.left(), pan);
+    jump(&root, 1999, cx);
+    // GPUI retains old debug bounds, so click the old location to check for a stale hitbox.
+    drag(cx, old_button, old_button);
+    root.read_with(cx, |view, _| {
+        assert!(view.state.current_pr().unwrap().composers.is_empty());
+    });
+    jump(&root, 0, cx);
+    drag(cx, point(start.x + pan, start.y), point(end.x + pan, end.y));
+    let button = cx.debug_bounds("comment-selection").unwrap().center();
+    drag(cx, button, button);
+    root.read_with(cx, |view, _| {
+        let store = view.state.current_pr().unwrap();
+        assert!(store
+            .composers
+            .values()
+            .any(|c| c.anchor() == Some(&anchor)));
+        assert!(store.selection.is_none());
+    });
+
+    root.update(cx, |view, cx| {
+        let store = view.state.current_pr_mut().unwrap();
+        let composer = store.composers.keys().next().unwrap().clone();
+        store.cancel_composer(&composer);
+        cx.notify();
+    });
+    draw(cx);
+    jump(&root, 0, cx);
+    let gutter_at = |cx: &mut VisualTestContext, id| {
+        let row = cx.debug_bounds(id).unwrap();
+        point(row.left() - px(28.), row.center().y)
+    };
+    let start = gutter_at(cx, "code-Sources/Module0/Feature0/File0.ts-Left-13");
+    let end = gutter_at(cx, "code-Sources/Module0/Feature0/File0.ts-Left-14");
+    drag(cx, start, end);
+    root.read_with(cx, |view, _| {
+        let selection = view.state.current_pr().unwrap().selection.as_ref().unwrap();
+        assert_eq!(
+            selection.anchor(),
+            CodeAnchor::new(FILE, DiffSide::Left, 13, 14)
+        );
+        assert!(!selection.is_partial());
+    });
+    cx.simulate_keystrokes("s");
+    draw(cx);
+    let unified = cx
+        .debug_bounds("code-Sources/Module0/Feature0/File0.ts-Left-14")
+        .unwrap();
+    let bar = cx.debug_bounds("selection-bar").unwrap();
+    assert_eq!(bar.left(), unified.left());
+    root.read_with(cx, |view, _| {
+        assert_eq!(
+            view.state.current_pr().unwrap().view_mode(),
+            DiffViewMode::Unified
+        )
+    });
+
+    root.update(cx, |view, cx| {
+        view.state.current_pr_mut().unwrap().file_filter = "File1999.swift".into();
+        cx.notify();
+    });
+    draw(cx);
+    root.read_with(cx, |view, _| {
+        assert_eq!(view.files.rows.file_count(), 1);
+        assert!(view.state.current_pr().unwrap().selection.is_none());
+    });
+}

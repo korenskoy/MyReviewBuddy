@@ -1,8 +1,9 @@
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    canvas, div, fill, point, px, rgb, size, AnyElement, Bounds, Context, CursorStyle, Div,
-    InteractiveElement, IntoElement, ListOffset, ListState, MouseButton, ParentElement, Pixels,
-    SharedString, StatefulInteractiveElement, Styled, TextRun, Window, WindowAppearance,
+    canvas, div, fill, point, px, rgb, size, AnyElement, Bounds, ClipboardItem, Context,
+    CursorStyle, Div, FontWeight, InteractiveElement, IntoElement, ListOffset, ListState,
+    MouseButton, ParentElement, Pixels, SharedString, StatefulInteractiveElement, Styled, TextRun,
+    Window, WindowAppearance,
 };
 use review_buddy_core::{
     diff::{
@@ -17,7 +18,7 @@ use review_buddy_core::{
 };
 use std::{cell::Cell, ops::Range, rc::Rc};
 
-use super::{visible_file, CodeTypography, ReviewBuddyWindow};
+use super::{selection_bar::Tip, visible_file, CodeTypography, ReviewBuddyWindow};
 use crate::gpui_ui::{
     controls::{button, ButtonKind, Palette},
     diff_geometry::{line_number, DisplayLine},
@@ -133,6 +134,7 @@ pub(super) fn render(
     root: &mut ReviewBuddyWindow,
     ix: usize,
     ty: &CodeTypography,
+    tip: Option<&Tip>,
     p: Palette,
     window: &mut Window,
     cx: &mut Context<ReviewBuddyWindow>,
@@ -146,15 +148,29 @@ pub(super) fn render(
     let row = layout.rows[ix];
     let f = row.file as usize;
     let data = &layout.diff.files[f];
+    let dark = matches!(
+        window.appearance(),
+        WindowAppearance::Dark | WindowAppearance::VibrantDark
+    );
     if row.kind == RowKind::Block {
         let block = &layout.blocks[row.a as usize];
         return match block.kind {
             InlineBlockKind::Composer | InlineBlockKind::ReviewThread => {
-                crate::gpui_ui::review::render_inline_block(&mut root.review, block, store, window, cx)
+                crate::gpui_ui::review::render_inline_block(
+                    &mut root.review,
+                    block,
+                    store,
+                    window,
+                    cx,
+                )
             }
-            InlineBlockKind::Discuss => {
-                crate::gpui_ui::discuss::render_inline_block(&mut root.discuss, block, store, window, cx)
-            }
+            InlineBlockKind::Discuss => crate::gpui_ui::discuss::render_inline_block(
+                &mut root.discuss,
+                block,
+                store,
+                window,
+                cx,
+            ),
             InlineBlockKind::Finding => {
                 crate::gpui_ui::ai::render_inline_block(&mut root.ai, block, store, window, cx)
             }
@@ -217,10 +233,6 @@ pub(super) fn render(
             });
             let fetch_tokens = old_index.is_some() || new_index.is_some();
             let tokens = fetch_tokens.then(|| store.tokens(f)).flatten();
-            let dark = matches!(
-                window.appearance(),
-                WindowAppearance::Dark | WindowAppearance::VibrantDark
-            );
             let lane = |side: DiffSide, widest: &mut Pixels| {
                 let target = Target {
                     path: path.clone(),
@@ -265,6 +277,7 @@ pub(super) fn render(
                     (s.path.as_str() == path.as_str() && s.contains(s.side, n))
                         .then(|| s.column_range(n))
                 });
+                let tip = tip.filter(|tip| target.number(tip.side).is_some()).cloned();
                 code_lane(
                     target,
                     side,
@@ -274,6 +287,7 @@ pub(super) fn render(
                     tokens,
                     emphasized,
                     selection,
+                    tip,
                     root.files.pan,
                     root.files.number_digits,
                     ty,
@@ -304,12 +318,20 @@ pub(super) fn render(
         }
         RowKind::FileHeader => {
             let path: SharedString = data.path().to_owned().into();
-            let status = match data.status {
-                review_buddy_core::FileStatus::Added => "A",
-                review_buddy_core::FileStatus::Deleted => "D",
-                review_buddy_core::FileStatus::Renamed => "R",
-                review_buddy_core::FileStatus::Copied => "C",
-                _ => "M",
+            let (dir, basename) = data.path().rsplit_once('/').unwrap_or(("", data.path()));
+            let prefix = if matches!(
+                data.status,
+                review_buddy_core::FileStatus::Renamed | review_buddy_core::FileStatus::Copied
+            ) && data.old_path != data.path()
+            {
+                format!("{} → ", data.old_path)
+            } else {
+                String::new()
+            };
+            let dir = if dir.is_empty() {
+                prefix
+            } else {
+                format!("{prefix}{dir}/")
             };
             let mark = store.is_viewed(f);
             let collapsed = store.options.collapsed.contains(&f);
@@ -318,11 +340,13 @@ pub(super) fn render(
                 .get(path.as_str())
                 .copied()
                 .unwrap_or(0);
-            base.h(ty.row_height.max(px(31.)))
-                .gap_1()
-                .px_1()
+            let copy = path.clone();
+            base.h(ty.row_height.max(px(30.)))
+                .gap(px(7.))
+                .px(px(7.))
                 .bg(p.panel)
                 .border_t_1()
+                .border_b_1()
                 .border_color(p.border)
                 .text_size(px(12.))
                 .child(file_button(
@@ -333,14 +357,39 @@ pub(super) fn render(
                     |s, f| s.toggle_collapsed(f),
                     cx,
                 ))
-                .child(div().text_color(p.muted).child(status))
-                .child(div().flex_1().min_w_0().truncate().child(path.clone()))
+                .child(
+                    div()
+                        .flex()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .font_family(ty.font.family.clone())
+                        .child(div().min_w_0().truncate().text_color(p.muted).child(dir))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .max_w_full()
+                                .truncate()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(basename.to_owned()),
+                        ),
+                )
+                .child(
+                    button("copy-path", "Copy", ButtonKind::Normal, p)
+                        .h(px(22.))
+                        .on_click(cx.listener(move |root, _, _, cx| {
+                            if visible_file(root, &copy).is_some() {
+                                cx.write_to_clipboard(ClipboardItem::new_string(copy.to_string()));
+                            }
+                        })),
+                )
+                .child(change_stats(data.additions, data.deletions, p, dark))
+                .child(div().flex_1())
                 .children(
                     (open > 0).then(|| div().text_color(p.muted).child(format!("{open} threads"))),
                 )
                 .child(file_button(
                     "view-file",
-                    if mark { "✓ Viewed" } else { "Viewed" },
+                    if mark { "☑ Viewed" } else { "☐ Viewed" },
                     &path,
                     p,
                     |s, f| s.toggle_viewed(f),
@@ -431,6 +480,36 @@ pub(super) fn render(
     }
 }
 
+fn change_stats(added: usize, removed: usize, p: Palette, dark: bool) -> impl IntoElement {
+    let green = line_colors(LineKind::Addition, p, dark).2;
+    let red = line_colors(LineKind::Deletion, p, dark).2;
+    let total = added + removed;
+    let green_blocks = match (added, removed) {
+        (0, _) => 0,
+        (_, 0) => 5,
+        _ => ((added * 5 + total / 2) / total).clamp(1, 4),
+    };
+    div()
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .gap_1()
+        .text_size(px(11.))
+        .whitespace_nowrap()
+        .child(div().text_color(green).child(format!("+{added}")))
+        .child(div().text_color(red).child(format!("−{removed}")))
+        .child(div().flex().gap(px(1.)).children((0..5).map(|i| {
+            let color = if total == 0 {
+                p.border
+            } else if i < green_blocks {
+                green
+            } else {
+                red
+            };
+            div().size(px(5.)).rounded(px(1.)).bg(color)
+        })))
+}
+
 fn file_button(
     id: impl Into<gpui::ElementId>,
     label: &'static str,
@@ -465,6 +544,7 @@ fn code_lane(
     tokens: &[SyntaxToken],
     emphasis: Option<&Range<usize>>,
     selection: Option<Option<Range<usize>>>,
+    tip: Option<Tip>,
     pan: Pixels,
     digits: usize,
     ty: &CodeTypography,
@@ -525,7 +605,7 @@ fn code_lane(
                         }),
                     )
                     .on_mouse_move(cx.listener(move |root, e: &gpui::MouseMoveEvent, _, cx| {
-                        pointer_drag(root, &drag, e.dragging(), || None, cx);
+                        pointer_drag(root, &drag, e.dragging(), || Some(0), cx);
                     }))
             })
     };
@@ -554,12 +634,13 @@ fn code_lane(
     }
 
     let display = DisplayLine::new(text);
+    let selection = selection.flatten();
     let runs = text_runs(
         &display,
         text,
         tokens,
         emphasis,
-        selection.flatten(),
+        selection.clone(),
         ty,
         p,
         colors.1,
@@ -568,13 +649,25 @@ fn code_lane(
     let shaped = window
         .text_system()
         .shape_line(display.text.clone().into(), ty.size, &runs, None);
+    let tip = tip.map(|tip| {
+        let text_position = selection.zip(tip.column).map(|(range, column)| {
+            let x = |byte| shaped.x_for_index(display.display_byte(clamp_column(text, byte))) - pan;
+            (x(range.start), x(range.end), x(column))
+        });
+        (tip, text_position)
+    });
     *widest = (*widest).max(shaped.width);
     let bounds = Rc::new(Cell::new(Bounds::default()));
     let record = bounds.clone();
     let height = ty.row_height;
     let paint = shaped.clone();
     let body = canvas(
-        move |b, _, _| record.set(b),
+        move |b, _, _| {
+            record.set(b);
+            if let Some((tip, text_position)) = tip {
+                tip.record(b, text_position);
+            }
+        },
         move |b, _, window, cx| {
             let origin = point(b.left() - pan, b.top());
             let _ = paint.paint_background(origin, height, window, cx);
@@ -589,6 +682,13 @@ fn code_lane(
     lane.child(
         div()
             .id("code")
+            .debug_selector(|| {
+                format!(
+                    "code-{}-{side:?}-{}",
+                    target.path,
+                    target.number(side).unwrap_or_default()
+                )
+            })
             .flex_1()
             .min_w_0()
             .h_full()
@@ -635,13 +735,7 @@ fn text_runs(
     emphasis_color: gpui::Rgba,
     dark: bool,
 ) -> Vec<TextRun> {
-    let clamp = |mut byte: usize| {
-        byte = byte.min(source.len());
-        while !source.is_char_boundary(byte) {
-            byte -= 1;
-        }
-        byte
-    };
+    let clamp = |byte| clamp_column(source, byte);
     let selection = selection.map(|r| clamp(r.start)..clamp(r.end));
     let mut cuts = Vec::with_capacity(tokens.len() * 2 + 6);
     cuts.extend([0, source.len()]);
@@ -687,6 +781,14 @@ fn text_runs(
             }
         })
         .collect()
+}
+
+fn clamp_column(source: &str, byte: usize) -> usize {
+    let mut byte = byte.min(source.len());
+    while !source.is_char_boundary(byte) {
+        byte -= 1;
+    }
+    byte
 }
 
 fn line_colors(kind: LineKind, p: Palette, dark: bool) -> (gpui::Rgba, gpui::Rgba, gpui::Rgba) {

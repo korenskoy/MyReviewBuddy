@@ -4,7 +4,7 @@ use gpui::{
     InteractiveElement, IntoElement, ParentElement, ScrollStrategy, SharedString, Stateful,
     StatefulInteractiveElement, Styled, UniformListScrollHandle, Window,
 };
-use review_buddy_core::{codeowners::CodeOwners, DiffSet};
+use review_buddy_core::{codeowners::CodeOwners, DiffSet, FileStatus};
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
@@ -278,7 +278,7 @@ pub(super) fn render(
         root.files.tree.owners_open = false;
         cx.notify();
     }));
-    let width = px((f32::from(window.viewport_size().width) * 0.26).clamp(150., 290.));
+    let width = px((f32::from(window.viewport_size().width) * 0.23).clamp(156., 270.));
     div()
         .w(width)
         .h_full()
@@ -296,6 +296,7 @@ pub(super) fn render(
                 .flex()
                 .flex_wrap()
                 .gap_1()
+                .text_size(px(11.))
                 .child(
                     button(
                         "owner-filter",
@@ -310,6 +311,7 @@ pub(super) fn render(
                     .min_w_0()
                     .max_w_full()
                     .overflow_hidden()
+                    .h(px(23.))
                     .tab_index(0)
                     .focus(move |d| d.border_color(p.accent))
                     .on_click(cx.listener(|root, _, _, cx| {
@@ -331,6 +333,7 @@ pub(super) fn render(
                         ButtonKind::Normal,
                         p,
                     )
+                    .h(px(23.))
                     .tab_index(0)
                     .focus(move |d| d.border_color(p.accent))
                     .on_click(cx.listener(|root, _, _, cx| {
@@ -340,7 +343,7 @@ pub(super) fn render(
                         cx.notify();
                     })),
                 )
-                .children(file.map(|_| order_button)),
+                .children(file.map(|_| order_button.h(px(23.)))),
         )
         .children(view.owners_open.then(|| owner_menu(view, store, p, cx)))
         .children((view.order_open && file.is_some()).then(|| {
@@ -365,6 +368,21 @@ pub(super) fn render(
                 .child(div().flex_1().min_w_0().h_full().child(tree))
                 .child(scrollbar),
         )
+        .child(
+            div()
+                .border_t_1()
+                .border_color(p.border)
+                .px_2()
+                .py_1()
+                .text_size(px(11.))
+                .text_color(p.muted)
+                .truncate()
+                .child(format!(
+                    "{} / {} files viewed",
+                    store.viewed_count(),
+                    store.files().len()
+                )),
+        )
 }
 
 fn row(
@@ -379,12 +397,13 @@ fn row(
     let base = div()
         .id(ix)
         .w_full()
-        .h(px(if tree.flat { 35. } else { 27. }))
+        .h(px(if tree.flat { 33. } else { 24. }))
         .pl(px(padding))
         .pr_1()
         .flex()
         .items_center()
         .gap_1()
+        .text_size(px(12.))
         .overflow_hidden();
     if entry.is_section {
         return base.text_color(p.muted).text_xs().child(entry.name.clone());
@@ -397,7 +416,8 @@ fn row(
             "▾"
         };
         return base
-            .child(marker)
+            .text_color(p.muted)
+            .child(div().w(px(18.)).flex_shrink_0().text_center().child(marker))
             .child(div().min_w_0().truncate().child(entry.name.clone()))
             .cursor_pointer()
             .hover(move |d| d.bg(p.border))
@@ -428,80 +448,85 @@ fn row(
     let viewed = store.is_viewed(file);
     let active = tree.active == Some(file);
     let launch = path.clone();
-    base.when(active, |d| {
-        d.bg(gpui::Rgba {
-            a: 0.17,
-            ..p.accent
-        })
-    })
-    .when(!active, |d| d.hover(move |d| d.bg(p.border)))
-    .text_size(px(12.))
-    .child(
-        div()
-            .flex_1()
-            .min_w_0()
-            .flex()
-            .flex_col()
-            .justify_center()
-            .child(
-                div()
-                    .truncate()
-                    .text_color(if viewed { p.muted } else { p.text })
-                    .child(entry.name.clone()),
-            )
-            .children(tree.flat.then(|| {
-                div()
-                    .truncate()
-                    .text_size(px(10.))
-                    .text_color(p.muted)
-                    .child(path.rsplit_once('/').map_or("", |(dir, _)| dir).to_owned())
-            })),
-    )
-    .children((open > 0).then(|| div().text_color(p.muted).text_xs().child(open.to_string())))
-    .child(
-        div()
-            .text_xs()
-            .text_color(p.muted)
-            .flex_shrink_0()
-            .child(format!("+{} −{}", data.additions, data.deletions)),
-    )
-    .child(
-        button(
-            "viewed",
-            if viewed { "✓" } else { "○" },
-            if viewed {
-                ButtonKind::Selected
-            } else {
-                ButtonKind::Normal
-            },
-            p,
+    let (marker, color) = if viewed {
+        ("✓", p.accent)
+    } else {
+        match data.status {
+            FileStatus::Added => ("+", p.text),
+            FileStatus::Deleted => ("−", p.danger),
+            FileStatus::Renamed | FileStatus::Copied => ("→", p.muted),
+            _ => ("○", p.muted),
+        }
+    };
+    base.when(active, |d| d.bg(p.selected))
+        .when(!active, |d| d.hover(move |d| d.bg(p.border)))
+        .child(
+            div()
+                .id("viewed")
+                .tab_index(0)
+                .cursor_pointer()
+                .flex_shrink_0()
+                .w(px(18.))
+                .h(px(20.))
+                .rounded_sm()
+                .border_1()
+                .border_color(gpui::transparent_black())
+                .text_color(color)
+                .text_center()
+                .hover(move |d| d.bg(p.hover))
+                .focus(move |d| d.border_color(p.accent))
+                .on_click(cx.listener(move |root, _, _, cx| {
+                    cx.stop_propagation();
+                    let Some(file) = visible_file(root, &path) else {
+                        return;
+                    };
+                    if let Some(store) = root.state.current_pr_mut() {
+                        store.toggle_viewed(file);
+                    }
+                    cx.notify();
+                }))
+                .child(marker),
         )
-        .h(px(22.))
-        .px_1()
-        .on_click(cx.listener(move |root, _, _, cx| {
-            cx.stop_propagation();
-            let Some(file) = visible_file(root, &path) else {
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .justify_center()
+                .child(
+                    div()
+                        .truncate()
+                        .text_color(if viewed && !active { p.muted } else { p.text })
+                        .child(entry.name.clone()),
+                )
+                .children(tree.flat.then(|| {
+                    div()
+                        .truncate()
+                        .text_size(px(10.))
+                        .text_color(p.muted)
+                        .child(
+                            launch
+                                .rsplit_once('/')
+                                .map_or("", |(dir, _)| dir)
+                                .to_owned(),
+                        )
+                })),
+        )
+        .children((open > 0).then(|| div().text_color(p.muted).text_xs().child(open.to_string())))
+        .cursor_pointer()
+        .on_click(cx.listener(move |root, _, window, cx| {
+            let Some(file) = visible_file(root, &launch) else {
                 return;
             };
+            if let Some(focus) = &root.files.tree.focus {
+                window.focus(focus);
+            }
             if let Some(store) = root.state.current_pr_mut() {
-                store.toggle_viewed(file);
+                root.files.jump(store, file);
             }
             cx.notify();
-        })),
-    )
-    .cursor_pointer()
-    .on_click(cx.listener(move |root, _, window, cx| {
-        let Some(file) = visible_file(root, &launch) else {
-            return;
-        };
-        if let Some(focus) = &root.files.tree.focus {
-            window.focus(focus);
-        }
-        if let Some(store) = root.state.current_pr_mut() {
-            root.files.jump(store, file);
-        }
-        cx.notify();
-    }))
+        }))
 }
 
 fn owner_menu(

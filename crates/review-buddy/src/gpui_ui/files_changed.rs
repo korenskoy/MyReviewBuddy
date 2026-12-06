@@ -1,7 +1,7 @@
 use gpui::{
-    canvas, div, list, px, AnyElement, ClipboardItem, Context, DispatchPhase, Div, FocusHandle,
+    canvas, div, list, px, AnyElement, ClipboardItem, Context, DispatchPhase, FocusHandle,
     InteractiveElement, IntoElement, KeyDownEvent, ListAlignment, ListOffset, ListState,
-    MouseButton, ParentElement, Pixels, Stateful, StatefulInteractiveElement, Styled, Window,
+    MouseButton, ParentElement, Pixels, StatefulInteractiveElement, Styled, Window,
 };
 use review_buddy_core::{
     diff::layout::{DiffViewMode, InlineBlockKind, RowKind},
@@ -24,6 +24,12 @@ use crate::{
 
 #[path = "diff_rows.rs"]
 mod diff_rows;
+#[path = "selection_bar.rs"]
+mod selection_bar;
+
+#[cfg(all(test, feature = "gpui-test-support"))]
+#[path = "files_changed_tests.rs"]
+mod tests;
 
 #[cfg(target_os = "macos")]
 #[path = "files_changed_verify.rs"]
@@ -111,11 +117,13 @@ impl FilesChangedView {
                 .as_ref()
                 .map(|layout| VisibleRows::new(layout, &self.query))
                 .unwrap_or_default();
-            if store
-                .selection
-                .as_ref()
-                .is_some_and(|s| self.rows.rank(s.file).is_none())
-            {
+            self.drag = None;
+            if store.selection.as_ref().is_some_and(|s| {
+                store.files().get(s.file).is_none_or(|f| f.path() != s.path)
+                    || store.layout.as_ref().is_none_or(|layout| {
+                        visible_anchor(layout, &self.rows, s.anchor()).is_none()
+                    })
+            }) {
                 store.clear_selection();
             }
         }
@@ -479,10 +487,6 @@ pub(crate) fn render(
         )
     };
     let mode = store.view_mode();
-    let can_comment = !store.is_empty_text_selection()
-        && store.selection.as_ref().is_some_and(|s| {
-            view.rows.file_start(s.file).is_some() && !store.options.collapsed.contains(&s.file)
-        });
     let toolbar = div()
         .flex()
         .flex_wrap()
@@ -495,25 +499,6 @@ pub(crate) fn render(
         .border_b_1()
         .border_color(p.border)
         .child(div().min_w_0().truncate().text_color(p.muted).child(stats))
-        .children(can_comment.then(|| {
-            div()
-                .flex()
-                .gap_1()
-                .child(action_button(
-                    "comment-selection",
-                    "Comment",
-                    ReviewAction::Comment,
-                    p,
-                    cx,
-                ))
-                .child(action_button(
-                    "discuss-selection",
-                    "Discuss",
-                    ReviewAction::Discuss,
-                    p,
-                    cx,
-                ))
-        }))
         .child(div().flex_1())
         .children(
             [
@@ -545,6 +530,23 @@ pub(crate) fn render(
     let tree = super::files_tree::render(&mut view.tree, store, p, window, cx);
     let body = if view.rows.len() > 0 {
         view.code_width = px(0.);
+        let selection = (view.drag.is_none())
+            .then(|| view.selected_anchor(store))
+            .flatten()
+            .and_then(|anchor| {
+                let selection = store.selection.as_ref()?;
+                let row =
+                    store
+                        .layout
+                        .as_ref()?
+                        .row(selection.file, selection.side, selection.end)?;
+                let count = anchor.end_line - anchor.start_line + 1;
+                Some((
+                    selection_bar::Tip::new(row, selection.side, selection.end_column),
+                    count,
+                ))
+            });
+        let tip = selection.as_ref().map(|(tip, _)| tip.clone());
         let typography_size = typography.size;
         let diff = list(
             view.diff_list.clone(),
@@ -552,7 +554,8 @@ pub(crate) fn render(
                 let Some(r) = root.files.rows.row(ix) else {
                     return div().into_any_element();
                 };
-                diff_rows::render(root, r, &typography, p, window, cx)
+                let tip = tip.as_ref().filter(|tip| tip.row == r);
+                diff_rows::render(root, r, &typography, tip, p, window, cx)
             }),
         )
         .size_full();
@@ -588,12 +591,15 @@ pub(crate) fn render(
             cx.notify();
         });
         let band = diff_rows::scrollbar(&view.diff_list, view.rows.len(), view.height, p, cx);
+        let bar =
+            selection.map(|(tip, count)| selection_bar::render(&view.diff_list, tip, count, p, cx));
         div()
             .size_full()
             .relative()
             .flex()
             .child(div().flex_1().min_w_0().h_full().child(diff))
             .child(band)
+            .children(bar)
             .child(
                 canvas(
                     |_, _, _| {},
@@ -640,14 +646,16 @@ pub(crate) fn render(
         .bg(p.bg)
         .text_color(p.text)
         .on_key_down(cx.listener(on_key))
-        .on_mouse_up(
-            MouseButton::Left,
-            cx.listener(|root, _, _, _| root.files.drag = None),
-        )
-        .on_mouse_up_out(
-            MouseButton::Left,
-            cx.listener(|root, _, _, _| root.files.drag = None),
-        )
+        .capture_any_mouse_up(cx.listener(|root, event: &gpui::MouseUpEvent, _, cx| {
+            if event.button == MouseButton::Left && root.files.drag.take().is_some() {
+                if let Some(store) = root.state.current_pr_mut() {
+                    if store.is_empty_text_selection() {
+                        store.clear_selection();
+                    }
+                }
+                cx.notify();
+            }
+        }))
         .child(toolbar)
         .child(
             div().flex().flex_1().min_h_0().child(tree).child(
@@ -665,18 +673,4 @@ pub(crate) fn render(
             ),
         )
         .into_any_element()
-}
-
-fn action_button(
-    id: &'static str,
-    text: &'static str,
-    action: ReviewAction,
-    p: Palette,
-    cx: &Context<ReviewBuddyWindow>,
-) -> Stateful<Div> {
-    button(id, text, ButtonKind::Normal, p).on_click(cx.listener(move |root, _, _, cx| {
-        if review_action(root, action) {
-            cx.notify();
-        }
-    }))
 }
