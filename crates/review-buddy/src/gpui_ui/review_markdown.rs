@@ -1,8 +1,8 @@
 use std::ops::Range;
 
 use gpui::{
-    div, prelude::*, px, rgb, AnyElement, ElementId, FontStyle, FontWeight, HighlightStyle,
-    InteractiveText, StrikethroughStyle, StyledText, TextStyle, UnderlineStyle, Window,
+    div, prelude::*, px, rgb, AnyElement, Div, ElementId, FontStyle, FontWeight, HighlightStyle,
+    InteractiveText, SharedString, StrikethroughStyle, StyledText, TextStyle, UnderlineStyle, Window,
 };
 use review_buddy_core::{
     highlight::{
@@ -12,7 +12,12 @@ use review_buddy_core::{
     review::markdown::{MarkdownBlock, MarkdownParser},
 };
 
-use super::super::{controls::Palette, i18n::t, settings::font::CodeTypography};
+use super::super::{
+    controls::Palette,
+    i18n::t,
+    selectable_text::{Document, Link},
+    settings::font::CodeTypography,
+};
 
 pub(crate) fn render(
     text: &str,
@@ -31,7 +36,31 @@ pub(super) fn render_with_anchor(
     original: &[String],
 ) -> AnyElement {
     let style = TextStyle { color: palette.text.into(), ..window.text_style() };
-    blocks(&MarkdownParser::parse(text), &style, palette, code, original)
+    blocks(&MarkdownParser::parse(text), &style, palette, code, original, &mut None, "")
+        .into_any_element()
+}
+
+pub(crate) fn render_selectable(
+    text: &str,
+    palette: Palette,
+    code: &CodeTypography,
+    window: &Window,
+    id: impl Into<SharedString>,
+) -> AnyElement {
+    let mut document = Document::default();
+    let body = append_selectable(text, palette, code, window, &mut document);
+    document.finish(id, body)
+}
+
+pub(in super::super) fn append_selectable(
+    text: &str,
+    palette: Palette,
+    code: &CodeTypography,
+    window: &Window,
+    document: &mut Document,
+) -> Div {
+    let style = TextStyle { color: palette.text.into(), ..window.text_style() };
+    blocks(&MarkdownParser::parse(text), &style, palette, code, &[], &mut Some(document), "\n\n")
 }
 
 fn blocks(
@@ -40,15 +69,20 @@ fn blocks(
     p: Palette,
     code: &CodeTypography,
     original: &[String],
-) -> AnyElement {
+    document: &mut Option<&mut Document>,
+    first_separator: &str,
+) -> Div {
     div()
         .min_w_0()
         .flex()
         .flex_col()
         .gap_1()
         .children(content.iter().enumerate().map(|(i, block)| {
+            let separator = if i == 0 { first_separator } else { "\n\n" };
             div().id(ElementId::named_usize("markdown-block", i)).min_w_0().child(match block {
-                MarkdownBlock::Paragraph(text) => inline("paragraph", text, style, p, code),
+                MarkdownBlock::Paragraph(text) => {
+                    inline("paragraph", text, style, p, code, document, separator)
+                }
                 MarkdownBlock::Heading { level, text } => div()
                     .text_size(px(if *level == 1 { 18. } else { 15. }))
                     .child(inline(
@@ -57,17 +91,21 @@ fn blocks(
                         &TextStyle { font_weight: FontWeight::SEMIBOLD, ..style.clone() },
                         p,
                         code,
+                        document,
+                        separator,
                     ))
                     .into_any_element(),
                 MarkdownBlock::Code { language, text } => {
-                    code_block(text, language.as_deref(), p, code)
+                    code_block(text, language.as_deref(), p, code, document, separator)
                 }
-                MarkdownBlock::Suggestion(text) => suggestion(original, text, p, code),
+                MarkdownBlock::Suggestion(text) => {
+                    suggestion(original, text, p, code, document, separator)
+                }
                 MarkdownBlock::Quote(inner) => div()
                     .border_l_2()
                     .border_color(p.border)
                     .pl_2()
-                    .child(blocks(inner, style, p, code, original))
+                    .child(blocks(inner, style, p, code, original, document, separator))
                     .into_any_element(),
                 MarkdownBlock::List(list) => div()
                     .flex()
@@ -88,7 +126,18 @@ fn blocks(
                             .items_start()
                             .gap_2()
                             .child(
-                                div().flex_none().min_w(px(18.)).text_color(p.muted).child(label),
+                                div().flex_none().min_w(px(18.)).text_color(p.muted).child({
+                                    let label: SharedString = label.into();
+                                    let styled = StyledText::new(label.clone());
+                                    text_part(
+                                        document,
+                                        if i == 0 { separator } else { "\n" },
+                                        label,
+                                        styled,
+                                        vec![],
+                                        p,
+                                    )
+                                }),
                             )
                             .child(div().flex_1().min_w_0().child(blocks(
                                 &item.blocks,
@@ -96,6 +145,8 @@ fn blocks(
                                 p,
                                 code,
                                 original,
+                                document,
+                                " ",
                             )))
                     }))
                     .into_any_element(),
@@ -109,14 +160,21 @@ fn blocks(
                                 .id(("markdown-table-row", i))
                                 .border_b_1()
                                 .border_color(p.border)
-                                .child(inline("table-row", &row.join(" | "), style, p, code))
+                                .child(inline(
+                                    "table-row",
+                                    &row.join(" | "),
+                                    style,
+                                    p,
+                                    code,
+                                    document,
+                                    if i == 0 { separator } else { "\n" },
+                                ))
                         },
                     ))
                     .into_any_element(),
                 MarkdownBlock::Rule => div().border_b_1().border_color(p.border).into_any_element(),
             })
         }))
-        .into_any_element()
 }
 
 fn suggestion(
@@ -124,16 +182,28 @@ fn suggestion(
     replacement: &str,
     p: Palette,
     code: &CodeTypography,
+    document: &mut Option<&mut Document>,
+    separator: &str,
 ) -> AnyElement {
     let dark = p.bg.r < 0.5;
     let remove_bg = rgb(if dark { 0x392529 } else { 0xffebe9 });
     let add_bg = rgb(if dark { 0x223329 } else { 0xe6ffec });
-    let row = |line: &str, added: bool| {
+    let mut first = true;
+    let mut row = |line: &str, added: bool| {
         let (key, marker, bg, marker_color) = if added {
             ("suggestion-added", "+", add_bg, addition_color(p))
         } else {
             ("suggestion-removed", "−", remove_bg, p.danger)
         };
+        let line: SharedString = line.to_owned().into();
+        let line = text_part(
+            document,
+            if std::mem::take(&mut first) { separator } else { "\n" },
+            line.clone(),
+            StyledText::new(line),
+            vec![],
+            p,
+        );
         div()
             .debug_selector(|| key.into())
             .min_w_0()
@@ -145,7 +215,7 @@ fn suggestion(
             .text_size(code.size)
             .line_height(code.row_height)
             .child(div().flex_none().w(px(18.)).text_color(marker_color).child(marker))
-            .child(div().flex_1().min_w_0().text_color(p.text).child(line.to_owned()))
+            .child(div().flex_1().min_w_0().text_color(p.text).child(line))
     };
     div()
         .min_w_0()
@@ -185,7 +255,14 @@ fn addition_color(p: Palette) -> gpui::Rgba {
     rgb(if p.bg.r < 0.5 { 0x7ee787 } else { 0x116329 })
 }
 
-fn code_block(text: &str, language: Option<&str>, p: Palette, code: &CodeTypography) -> AnyElement {
+fn code_block(
+    text: &str,
+    language: Option<&str>,
+    p: Palette,
+    code: &CodeTypography,
+    document: &mut Option<&mut Document>,
+    separator: &str,
+) -> AnyElement {
     let spec = language.map(fence_language);
     let mut state = LexState::default();
     let mut styles = Vec::new();
@@ -217,6 +294,8 @@ fn code_block(text: &str, language: Option<&str>, p: Palette, code: &CodeTypogra
         }
         start += line.len() + 1;
     }
+    let text: SharedString = text.to_owned().into();
+    let styled = StyledText::new(text.clone()).with_highlights(styles);
     div()
         .min_w_0()
         .bg(p.bg)
@@ -227,7 +306,7 @@ fn code_block(text: &str, language: Option<&str>, p: Palette, code: &CodeTypogra
         .font(code.font.clone())
         .text_size(code.size)
         .line_height(code.row_height)
-        .child(StyledText::new(text.to_owned()).with_highlights(styles))
+        .child(text_part(document, separator, text, styled, vec![], p))
         .into_any_element()
 }
 
@@ -294,10 +373,11 @@ fn inline(
     base: &TextStyle,
     p: Palette,
     code: &CodeTypography,
+    document: &mut Option<&mut Document>,
+    separator: &str,
 ) -> AnyElement {
     let Inline { text, spans } = Inline::parse(text);
-    let mut ranges = Vec::new();
-    let mut urls = Vec::new();
+    let mut links = Vec::new();
     let runs = spans
         .into_iter()
         .map(|span| {
@@ -315,8 +395,7 @@ fn inline(
                 style.color = p.accent.into();
                 style.underline =
                     Some(UnderlineStyle { thickness: px(1.), color: None, wavy: false });
-                ranges.push(span.range.clone());
-                urls.push(url);
+                links.push((span.range.clone(), url));
             }
             if span.style.code {
                 style.background_color = Some(p.hover.into());
@@ -328,13 +407,30 @@ fn inline(
             run
         })
         .collect();
-    let view = StyledText::new(text).with_runs(runs);
-    if urls.is_empty() {
-        return view.into_any_element();
+    let text: SharedString = text.into();
+    let view = StyledText::new(text.clone()).with_runs(runs);
+    if document.is_some() || links.is_empty() {
+        return text_part(document, separator, text, view, links, p);
     }
+    let (ranges, urls): (Vec<_>, Vec<_>) = links.into_iter().unzip();
     InteractiveText::new(id, view)
         .on_click(ranges, move |i, _, cx| cx.open_url(&urls[i]))
         .into_any_element()
+}
+
+fn text_part(
+    document: &mut Option<&mut Document>,
+    separator: &str,
+    text: SharedString,
+    styled: StyledText,
+    links: Vec<Link>,
+    p: Palette,
+) -> AnyElement {
+    if let Some(document) = document.as_mut() {
+        document.part(separator, text, styled, links, p)
+    } else {
+        styled.into_any_element()
+    }
 }
 
 // Never pass Markdown destinations to the OS without an explicit HTTP(S) scheme and authority.
@@ -575,7 +671,7 @@ fn markdown_links_only_open_valid_destinations(cx: &mut gpui::TestAppContext) {
                     div()
                         .id(id)
                         .debug_selector(|| id.into())
-                        .child(inline(id, text, &style, p, &code))
+                        .child(inline(id, text, &style, p, &code, &mut None, ""))
                 }),
             )
         }

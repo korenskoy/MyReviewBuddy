@@ -15,6 +15,7 @@ use super::{
     controls::{ButtonKind, Palette, Tooltip},
     i18n::{self, t},
     review::markdown,
+    selectable_text::Document,
     settings::font::CodeTypography,
     shell::ReviewBuddyWindow,
 };
@@ -212,7 +213,7 @@ pub(crate) fn render(
             )
         })
     } else {
-        Some(pre_review_result(store, p, &typography, window, cx))
+        Some(pre_review_result(store, p, &typography, window, cx).into_any_element())
     };
     col()
         .id("ai-panel")
@@ -262,7 +263,7 @@ fn summary_result(
     font: &CodeTypography,
     window: &Window,
     cx: &mut Cx<'_>,
-) -> Div {
+) -> AnyElement {
     let outdated = store.detail.as_ref().is_some_and(|detail| {
         !summary
             .run
@@ -286,7 +287,8 @@ fn summary_result(
     } else {
         format!("{}…", summary.summary[..preview_end].trim_end()).into()
     };
-    col()
+    let mut document = Document::default();
+    let card = col()
         .gap_1()
         .line_height(px(17.))
         .child(
@@ -309,7 +311,7 @@ fn summary_result(
                     profiles::run_caption,
                 )),
         )
-        .child(markdown::render(&preview, p, font, window))
+        .child(markdown::append_selectable(&preview, p, font, window, &mut document))
         .when(more, |card| {
             card.child(div().flex().child(command(
                 "ai-summary-more",
@@ -354,6 +356,7 @@ fn summary_result(
                                     p,
                                     font,
                                     window,
+                                    &mut document,
                                 ))
                             })
                     }),
@@ -390,10 +393,12 @@ fn summary_result(
                                 p,
                                 font,
                                 window,
+                                &mut document,
                             ))
                     }),
             )
-        })
+        });
+    document.finish(format!("summary-selection-{}", store.pr_ref), card)
 }
 
 fn basename(path: &str) -> &str {
@@ -419,6 +424,7 @@ fn summary_reason(
     p: Palette,
     font: &CodeTypography,
     window: &Window,
+    document: &mut Document,
 ) -> Stateful<Div> {
     div()
         .id(id)
@@ -426,7 +432,7 @@ fn summary_reason(
         .flex_1()
         .max_w_full()
         .min_w(relative(0.55))
-        .child(markdown::render(text, p, font, window))
+        .child(markdown::append_selectable(text, p, font, window, document))
 }
 
 fn file_link(

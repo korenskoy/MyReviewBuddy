@@ -313,7 +313,8 @@ fn conversation(
             if show_run {
                 previous_run = m.run.as_ref();
             }
-            message(m, show_run, &view.expanded_tools, p, &font, w, cx)
+            let scope = format!("discuss-selection-{}-{id}-{}", store.pr_ref, m.id);
+            message(m, show_run, &view.expanded_tools, p, &font, w, cx, scope)
         }))
         .children(
             c.status
@@ -888,6 +889,7 @@ fn message(
     font: &CodeTypography,
     w: &Window,
     cx: &mut Cx<'_>,
+    scope: String,
 ) -> Div {
     if m.role == Role::Tool {
         let open = expanded.contains(&m.id);
@@ -985,7 +987,7 @@ fn message(
                 .bg(p.selected)
         })
         .children(caption.map(|(label, color)| div().text_xs().text_color(color).child(label)))
-        .child(markdown::render(
+        .child(markdown::render_selectable(
             if m.role == Role::System && m.text == "Stopped." {
                 t("Stopped.", "Остановлено.")
             } else {
@@ -994,6 +996,7 @@ fn message(
             p,
             font,
             w,
+            scope,
         ))
         .when(!m.text.is_empty(), |card| {
             card.child(div().flex().justify_end().child(quiet(

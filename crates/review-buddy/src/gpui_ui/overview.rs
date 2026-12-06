@@ -404,7 +404,13 @@ pub(crate) fn render(
                 .child(if d.body.trim().is_empty() {
                     muted(t("No description provided.", "Нет описания."), p).into_any_element()
                 } else {
-                    markdown::render(&d.body, p, &typography, window)
+                    markdown::render_selectable(
+                        &d.body,
+                        p,
+                        &typography,
+                        window,
+                        format!("overview-description-selection-{}", pr.pr_ref),
+                    )
                 }),
         );
         page = page

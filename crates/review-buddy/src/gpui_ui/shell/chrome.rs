@@ -454,7 +454,13 @@ impl ReviewBuddyWindow {
                     .border_1()
                     .border_color(p.border)
                     .p_2()
-                    .child(markdown::render(&detail.body, p, &code, window)),
+                    .child(markdown::render_selectable(
+                        &detail.body,
+                        p,
+                        &code,
+                        window,
+                        format!("description-selection-{}", pr.pr_ref),
+                    )),
             );
         }
         if summary {

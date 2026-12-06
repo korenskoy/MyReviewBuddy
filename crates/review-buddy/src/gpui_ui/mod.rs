@@ -9,6 +9,7 @@ mod i18n;
 pub(crate) mod overview;
 pub(crate) mod push;
 pub(crate) mod review;
+mod selectable_text;
 pub(crate) mod settings;
 pub(crate) mod shell;
 pub(crate) mod text_editor;
@@ -146,6 +147,7 @@ pub(super) fn run(args: Vec<String>) -> ExitCode {
             KeyBinding::new("cmd-\\", ToggleDiscuss, None),
         ]);
         text_editor::TextEditor::bind_keys(cx);
+        selectable_text::bind_keys(cx);
         commands::bind_keys(cx);
         set_language(state.services.settings().interface_language.resolve());
         set_menus(cx);
