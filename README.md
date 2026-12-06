@@ -68,6 +68,14 @@ selected lines. Use **Fix it** when you want a local change to inspect.
 
 ![AI summary with reading order and risky areas](docs/screenshots/review.png)
 
+### Interface and AI languages
+
+- **Settings → Review → Interface language** switches the app between English and Russian.
+  The system option follows macOS language preferences and falls back to English.
+- **Settings → AI → AI response language** sets the language of future AI answers independently.
+  Choose **Automatic** to leave the language up to the provider, **Same as interface**, or a
+  specific language. The setting does not translate saved answers, PR content, or code.
+
 ### Overview
 
 The **Overview** tab shows the pull request’s conversation, commits, checks and merge controls:
