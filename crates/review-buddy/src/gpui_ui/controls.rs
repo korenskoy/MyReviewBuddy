@@ -130,6 +130,31 @@ pub(crate) fn button(
         .child(label.into())
 }
 
+pub(super) fn web_link(
+    id: impl Into<ElementId>,
+    text: impl Into<SharedString>,
+    url: &str,
+    p: Palette,
+) -> AnyElement {
+    let text = text.into();
+    if !url.starts_with("https://") && !url.starts_with("http://") {
+        return div().child(text).into_any_element();
+    }
+    let url = url.to_owned();
+    let id = id.into();
+    div()
+        .id(id.clone())
+        .debug_selector(|| id.to_string())
+        .tab_index(0)
+        .cursor_pointer()
+        .text_color(p.accent)
+        .hover(|style| style.underline())
+        .focus(|style| style.underline())
+        .child(text)
+        .on_click(move |_, _, cx| cx.open_url(&url))
+        .into_any_element()
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum Icon {
     Description,

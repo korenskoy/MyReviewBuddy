@@ -24,17 +24,29 @@ pub enum ThemeChoice {
     Dracula,
     OneDark,
     Nord,
+    LightPlus,
+    OneLight,
+    SolarizedLight,
+    CatppuccinLatte,
+    CatppuccinMocha,
     Imported(usize),
 }
 
 impl ThemeChoice {
-    pub const BUILT_INS: [Self; 6] = [
-        Self::Default,
+    pub const LIGHT: [Self; 5] = [
         Self::GitHubLight,
+        Self::LightPlus,
+        Self::OneLight,
+        Self::SolarizedLight,
+        Self::CatppuccinLatte,
+    ];
+
+    pub const DARK: [Self; 5] = [
         Self::GitHubDark,
         Self::Dracula,
         Self::OneDark,
         Self::Nord,
+        Self::CatppuccinMocha,
     ];
 
     pub fn name(self, imported: &[ImportedTheme]) -> Option<&str> {
@@ -45,6 +57,11 @@ impl ThemeChoice {
             Self::Dracula => "Dracula",
             Self::OneDark => "One Dark",
             Self::Nord => "Nord",
+            Self::LightPlus => "VS Code Light+",
+            Self::OneLight => "Atom One Light",
+            Self::SolarizedLight => "Solarized Light",
+            Self::CatppuccinLatte => "Catppuccin Latte",
+            Self::CatppuccinMocha => "Catppuccin Mocha",
             Self::Imported(i) => &imported.get(i)?.name,
         })
     }
@@ -97,6 +114,50 @@ impl ThemeChoice {
                 [
                     0x81a1c1, 0x8fbcbb, 0xa3be8c, 0xb48ead, 0x7b88a1, 0x88c0d0, 0x8fbcbb, 0x81a1c1,
                     0x81a1c1, 0x88c0d0,
+                ],
+            ),
+            // https://github.com/microsoft/vscode/blob/main/extensions/theme-defaults/themes/light_plus.json
+            Self::LightPlus => ThemeColors::preset(
+                0xffffff,
+                0x000000,
+                [
+                    0x0000ff, 0x267f99, 0xa31515, 0x098658, 0x008000, 0x795e26, 0xe50000, 0x0070c1,
+                    0x800000, 0x001080,
+                ],
+            ),
+            // https://github.com/akamud/vscode-theme-onelight
+            Self::OneLight => ThemeColors::preset(
+                0xfafafa,
+                0x383a42,
+                [
+                    0xa626a4, 0xc18401, 0x50a14f, 0x986801, 0xa0a1a7, 0x4078f2, 0x986801, 0x986801,
+                    0xe45649, 0xe45649,
+                ],
+            ),
+            // https://github.com/microsoft/vscode/tree/main/extensions/theme-solarized-light
+            Self::SolarizedLight => ThemeColors::preset(
+                0xfdf6e3,
+                0x657b83,
+                [
+                    0x859900, 0xb58900, 0x2aa198, 0xd33682, 0x93a1a1, 0x268bd2, 0xb58900, 0xcb4b16,
+                    0x268bd2, 0x6c71c4,
+                ],
+            ),
+            // https://catppuccin.com/palette/
+            Self::CatppuccinLatte => ThemeColors::preset(
+                0xeff1f5,
+                0x4c4f69,
+                [
+                    0x8839ef, 0xdf8e1d, 0x40a02b, 0xfe640b, 0x8c8fa1, 0x1e66f5, 0xdf8e1d, 0xfe640b,
+                    0x1e66f5, 0x209fb5,
+                ],
+            ),
+            Self::CatppuccinMocha => ThemeColors::preset(
+                0x1e1e2e,
+                0xcdd6f4,
+                [
+                    0xcba6f7, 0xf9e2af, 0xa6e3a1, 0xfab387, 0x9399b2, 0x89b4fa, 0xf9e2af, 0xfab387,
+                    0x89b4fa, 0x94e2d5,
                 ],
             ),
         })

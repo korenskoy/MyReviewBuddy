@@ -17,7 +17,10 @@ use super::{
     choices, command, note, row, t, ButtonKind, Choice, CodeTypography, Cx, Palette, Root,
     SettingsView,
 };
-use crate::gpui_ui::diff_theme::DiffTheme;
+use crate::gpui_ui::{controls::web_link, diff_theme::DiffTheme};
+
+pub(super) const THEME_FILES_URL: &str =
+    "https://github.com/shikijs/textmate-grammars-themes/tree/main/packages/tm-themes/themes";
 
 pub(super) enum Notice {
     Import(ThemeImportError),
@@ -70,31 +73,44 @@ pub(super) fn rows(
     } else {
         settings.diff_theme
     };
-    let select =
-        row(
-            t("Diff syntax theme", "Тема подсветки диффа"),
-            choices(
-                view,
-                "diff-syntax-theme",
-                caption.to_owned(),
-                selected,
-                ThemeChoice::BUILT_INS
-                    .into_iter()
-                    .map(|choice| {
-                        Choice::new(choice, choice.name(themes).unwrap_or(default).to_owned())
-                    })
-                    .chain(themes.iter().enumerate().map(|(i, theme)| {
-                        Choice::new(ThemeChoice::Imported(i), theme.name.clone())
-                    }))
-                    .collect(),
-                p,
-                cx,
-                |root, selected, _| {
-                    root.settings.theme_import_notice = None;
-                    root.state.update_settings(|s| s.diff_theme = selected);
-                },
-            ),
-        );
+    let mut options = vec![Choice::new(ThemeChoice::Default, default)];
+    for (title, presets) in [
+        (t("Light", "Светлые"), ThemeChoice::LIGHT),
+        (t("Dark", "Тёмные"), ThemeChoice::DARK),
+    ] {
+        options.extend(presets.into_iter().enumerate().map(|(i, choice)| {
+            let option = Choice::new(choice, choice.name(&[]).unwrap_or(default));
+            if i == 0 {
+                option.starts_group(title)
+            } else {
+                option
+            }
+        }));
+    }
+    options.extend(themes.iter().enumerate().map(|(i, theme)| {
+        let option = Choice::new(ThemeChoice::Imported(i), theme.name.clone());
+        if i == 0 {
+            option.starts_group(t("Imported", "Импортированные"))
+        } else {
+            option
+        }
+    }));
+    let select = row(
+        t("Diff syntax theme", "Тема подсветки диффа"),
+        choices(
+            view,
+            "diff-syntax-theme",
+            caption.to_owned(),
+            selected,
+            options,
+            p,
+            cx,
+            |root, selected, _| {
+                root.settings.theme_import_notice = None;
+                root.state.update_settings(|s| s.diff_theme = selected);
+            },
+        ),
+    );
     let mut buttons = div().flex().flex_wrap().gap_1().child(command(
         view,
         "import-diff-theme",
@@ -134,6 +150,29 @@ pub(super) fn rows(
         );
     }
     rows.push(preview(typography, &DiffTheme::from_settings(settings, p), p).into_any_element());
+    rows.push(
+        div()
+            .flex()
+            .flex_col()
+            .items_start()
+            .gap_0p5()
+            .mt_1()
+            .text_size(px(12.))
+            .child(note(
+                t(
+                    "Import themes in VS Code format (.json or .jsonc). On GitHub, open a theme and choose Download raw file.",
+                    "Импорт поддерживает темы VS Code (.json и .jsonc). На GitHub откройте нужную тему и нажмите Download raw file.",
+                ),
+                p,
+            ))
+            .child(web_link(
+                "download-diff-themes",
+                t("Download theme files ↗", "Скачать файлы тем ↗"),
+                THEME_FILES_URL,
+                p,
+            ))
+            .into_any_element(),
+    );
     rows
 }
 
@@ -196,8 +235,9 @@ fn install(root: &mut Root, mut theme: ImportedTheme, cx: &mut Cx<'_>) {
         let base = theme.name.clone();
         let same_name = |name: &str| {
             imported.iter().any(|existing| existing.name == name)
-                || ThemeChoice::BUILT_INS
-                    .iter()
+                || ThemeChoice::LIGHT
+                    .into_iter()
+                    .chain(ThemeChoice::DARK)
                     .any(|choice| choice.name(&[]) == Some(name))
         };
         for n in 2.. {

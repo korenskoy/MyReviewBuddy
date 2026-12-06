@@ -1797,7 +1797,14 @@ mod tests {
             use review_buddy_core::highlight::theme::ThemeChoice;
 
             let tmp = tempfile::tempdir().unwrap();
-            let fixture = Harness::with(Opts { root: Some(tmp.path().to_owned()), ..Opts::default() });
+            let fixture = Harness::with(Opts {
+                root: Some(tmp.path().to_owned()),
+                settings: AppSettings {
+                    interface_language: InterfaceLanguage::English,
+                    ..AppSettings::default()
+                },
+                ..Opts::default()
+            });
             let file = tmp.path().join("custom.jsonc");
             std::fs::write(&file, r##"{
                 "name": "Custom Test",
@@ -1806,14 +1813,24 @@ mod tests {
             }"##).unwrap();
             let bad = tmp.path().join("bad.json");
             std::fs::write(&bad, "{}").unwrap();
+            let platform = cx.clone();
             let (scene, cx) = attach(cx, &fixture);
             let root = scene.read_with(cx, |s, _| s.root.clone());
             cx.simulate_resize(size(px(800.), px(900.)));
 
             click(cx, "diff-syntax-theme");
-            click(cx, "diff-syntax-theme-option-3");
+            draw(cx);
+            assert!(cx.debug_bounds("diff-syntax-theme-group-Light").is_some());
+            assert!(cx.debug_bounds("diff-syntax-theme-group-Dark").is_some());
+            cx.simulate_keystrokes("down down down down down down down down enter");
             assert_eq!(fixture.services.settings().diff_theme, ThemeChoice::Dracula);
             assert!(cx.debug_bounds("diff-theme-preview").is_some());
+            click(cx, "diff-syntax-theme");
+            cx.simulate_keystrokes("down down down enter");
+            assert_eq!(fixture.services.settings().diff_theme, ThemeChoice::LightPlus);
+
+            click(cx, "download-diff-themes");
+            assert_eq!(platform.opened_url().as_deref(), Some(theme::THEME_FILES_URL));
 
             let import = |path, cx: &mut VisualTestContext| {
                 root.update(cx, |_, cx| {

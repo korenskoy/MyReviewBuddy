@@ -27,6 +27,7 @@ pub(super) struct Choice<T> {
     pub value: T,
     label: SharedString,
     enabled: bool,
+    group: Option<&'static str>,
 }
 
 impl<T> Choice<T> {
@@ -35,11 +36,17 @@ impl<T> Choice<T> {
             value,
             label: label.into(),
             enabled: true,
+            group: None,
         }
     }
 
     pub fn unavailable(mut self) -> Self {
         self.enabled = false;
+        self
+    }
+
+    pub fn starts_group(mut self, title: &'static str) -> Self {
+        self.group = Some(title);
         self
     }
 }
@@ -189,7 +196,22 @@ pub(super) fn choices<T: Clone + PartialEq + 'static>(
             } else {
                 item
             };
-            menu = menu.child(item);
+            menu = if let Some(title) = option.group {
+                menu.child(
+                    div().flex().flex_col().flex_shrink_0().child(
+                        div()
+                            .debug_selector(|| format!("{id}-group-{title}"))
+                            .px_2()
+                            .pt_1()
+                            .text_size(px(11.))
+                            .text_color(p.muted)
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child(title),
+                    ).child(item),
+                )
+            } else {
+                menu.child(item)
+            };
         }
         let menu = menu.on_mouse_down_out(cx.listener({
             let id = id.clone();

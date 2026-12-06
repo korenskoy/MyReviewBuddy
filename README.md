@@ -23,11 +23,11 @@ selected lines. Use **Fix it** when you want a local change to inspect.
 
 - Unified and split views, syntax highlighting, and expandable context.
 - Choose a monospaced font, style, size, and line height in **Settings → Review → Code**.
-- Pick a diff syntax theme in the same section. Use **Follow app appearance**, GitHub Light,
-  GitHub Dark, Dracula, One Dark, or Nord. The theme changes the diff without recoloring the app.
+- Pick a diff syntax theme in the same section. There are five light and five dark themes,
+  plus **Follow app appearance**. The theme changes the diff without recoloring the app.
 - **Import theme…** reads a VS Code theme file (`.json` or `.jsonc`), not a VS Code extension (`.vsix`).
-  For example, download a [One Dark Pro theme JSON](https://github.com/Binaryify/OneDark-Pro/tree/master/themes)
-  and choose the file. Keep any referenced JSON files in the chosen theme folder.
+  The [theme files linked in Settings](https://github.com/shikijs/textmate-grammars-themes/tree/main/packages/tm-themes/themes)
+  are downloadable from GitHub with **Download raw file**. Keep any referenced JSON files in the chosen theme folder.
   Review Buddy maps [TextMate token colors](https://code.visualstudio.com/api/language-extensions/syntax-highlight-guide)
   to its review lexer. It does not import editor UI styles or VS Code extensions.
 - A file tree, "Viewed" checkboxes that sync with GitHub, and collapsible files.

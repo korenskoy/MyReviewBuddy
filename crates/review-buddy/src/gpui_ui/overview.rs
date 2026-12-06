@@ -18,7 +18,7 @@ use crate::{
 };
 
 use super::{
-    controls::{button, ButtonKind, Palette},
+    controls::{button, web_link, ButtonKind, Palette},
     i18n::{is_russian, t},
     review::markdown,
     settings::font::CodeTypography,
@@ -231,31 +231,6 @@ fn heading(text: &'static str) -> Div {
 
 fn muted(text: impl Into<SharedString>, p: Palette) -> Div {
     div().text_color(p.muted).child(text.into())
-}
-
-fn web_link(
-    id: impl Into<ElementId>,
-    text: impl Into<SharedString>,
-    url: &str,
-    p: Palette,
-) -> AnyElement {
-    let text = text.into();
-    if !url.starts_with("https://") && !url.starts_with("http://") {
-        return div().child(text).into_any_element();
-    }
-    let url = url.to_owned();
-    let id = id.into();
-    div()
-        .id(id.clone())
-        .debug_selector(|| id.to_string())
-        .tab_index(0)
-        .cursor_pointer()
-        .text_color(p.accent)
-        .hover(|style| style.underline())
-        .focus(|style| style.underline())
-        .child(text)
-        .on_click(move |_, _, cx| cx.open_url(&url))
-        .into_any_element()
 }
 
 fn rule(p: Palette) -> Div {

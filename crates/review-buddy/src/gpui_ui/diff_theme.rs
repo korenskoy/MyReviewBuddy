@@ -178,7 +178,11 @@ mod tests {
 
     #[test]
     fn built_in_colors_keep_tokens_readable_on_all_three_line_kinds() {
-        for preset in ThemeChoice::BUILT_INS.into_iter().skip(1) {
+        for (preset, dark_theme) in ThemeChoice::LIGHT
+            .into_iter()
+            .map(|preset| (preset, false))
+            .chain(ThemeChoice::DARK.into_iter().map(|preset| (preset, true)))
+        {
             for dark_ui in [true, false] {
                 let s = AppSettings {
                     diff_theme: preset,
@@ -187,6 +191,7 @@ mod tests {
                 let theme = DiffTheme::from_settings(&s, Palette::new(dark_ui));
                 let base = theme.line(LineKind::Context).background;
                 assert_eq!(base, rgb(preset.colors(&[]).unwrap().background));
+                assert_eq!(luminance(base) < 0.18, dark_theme, "{preset:?}");
                 for kind in [LineKind::Context, LineKind::Addition, LineKind::Deletion] {
                     let line = theme.line(kind);
                     if kind != LineKind::Context {
