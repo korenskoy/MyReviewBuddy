@@ -19,7 +19,7 @@ use review_buddy_core::{
     PRDetail,
 };
 
-use super::{controls::Palette, i18n::t};
+use super::{controls::{web_link, Palette}, i18n::t};
 
 const MAX_IMAGES: usize = 64;
 const MAX_SOURCE_DIMENSION: u32 = 8192;
@@ -43,7 +43,7 @@ impl MarkdownMedia {
         }
     }
 
-    pub(crate) fn image(&self, src: &str, alt: &str, width: Option<u32>) -> AnyElement {
+    pub(crate) fn image(&self, src: &str, alt: &str, width: Option<u32>, link: Option<String>) -> AnyElement {
         MarkdownImage {
             media: self.clone(),
             target: self.scope.resolve(src),
@@ -51,6 +51,7 @@ impl MarkdownMedia {
             width: width
                 .filter(|width| *width > 0)
                 .map(|width| width.min(MAX_RENDER_DIMENSION)),
+            link,
         }
         .into_any_element()
     }
@@ -75,6 +76,7 @@ struct MarkdownImage {
     target: Option<ImageTarget>,
     alt: SharedString,
     width: Option<u32>,
+    link: Option<String>,
 }
 
 impl RenderOnce for MarkdownImage {
@@ -89,11 +91,28 @@ impl RenderOnce for MarkdownImage {
             None => Some(Err(())),
         };
         let width = self.width.map(|width| px(width as f32));
+        let p = Palette::for_window(window);
         if let Some(Ok(image)) = state {
             let image = img(image).max_w_full();
-            return image
+            let image = image
                 .when_some(width, |image, width| image.w(width))
-                .debug_selector(|| format!("markdown-loaded-{}", self.alt))
+                .debug_selector(|| format!("markdown-loaded-{}", self.alt));
+            if let Some(url) = self.link {
+                return div().id("markdown-image-link")
+                    .max_w_full().tab_index(0).cursor_pointer()
+                    .focus(|view| view.border_1().border_color(p.accent))
+                    .child(image).on_click(move |_, _, cx| cx.open_url(&url)).into_any_element();
+            }
+            return image.into_any_element();
+        }
+        if let (Some(Err(())), Some(url)) = (state.as_ref(), self.link.as_deref()) {
+            let label = if self.alt.is_empty() {
+                t("Open linked image ↗", "Открыть ссылку изображения ↗").into()
+            } else {
+                self.alt
+            };
+            return div().max_w_full().whitespace_nowrap().text_sm()
+                .child(web_link("markdown-image-link-fallback", label, url, p))
                 .into_any_element();
         }
         let label = if state.is_none() {
@@ -112,7 +131,7 @@ impl RenderOnce for MarkdownImage {
             .whitespace_nowrap()
             .text_ellipsis()
             .text_sm()
-            .text_color(Palette::for_window(window).muted)
+            .text_color(p.muted)
             .child(text);
         if let Some(width) = width {
             placeholder.w(width)

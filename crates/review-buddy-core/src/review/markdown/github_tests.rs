@@ -136,6 +136,7 @@ fn table_cells_keep_side_by_side_images_and_utf8_ranges() {
             source: "https://example.test/a.png?x=1&y=2".into(),
             alt: "До | после > 2 <br> & ещё".into(),
             width: Some(320),
+            link: None,
         }
     );
     assert_eq!(
@@ -144,9 +145,28 @@ fn table_cells_keep_side_by_side_images_and_utf8_ranges() {
             source: "https://example.test/b(2).png".into(),
             alt: "猫 [2]".into(),
             width: None,
+            link: None,
         }
     );
     assert_eq!(inline_images(second)[0].1.width, Some(90));
+}
+
+#[test]
+fn linked_picture_uses_only_the_img_fallback() {
+    let markup = concat!(
+        r#"<a href="https://example.test/guide?view=1&amp;mode=2"><picture>"#,
+        r#"<source media="(prefers-color-scheme: dark)" srcset="https://example.test/dark.svg">"#,
+        r#"<source srcset="https://example.test/light.svg">"#,
+        r#"<img alt="Open report" src="https://example.test/report.png" width="160">"#,
+        "</picture></a>",
+    );
+    let doc = format!("Before {markup} after");
+    let (range, image) = &inline_images(&doc)[0];
+    assert_eq!(&doc[range.clone()], markup);
+    assert_eq!(image.source, "https://example.test/report.png");
+    assert_eq!(image.alt, "Open report");
+    assert_eq!(image.width, Some(160));
+    assert_eq!(image.link.as_deref(), Some("https://example.test/guide?view=1&mode=2"));
 }
 
 #[test]

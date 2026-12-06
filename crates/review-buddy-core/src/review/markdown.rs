@@ -28,6 +28,7 @@ pub struct MarkdownImage {
     pub source: String,
     pub alt: String,
     pub width: Option<u32>,
+    pub link: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -583,15 +584,13 @@ pub fn inline_images(text: &str) -> Vec<(Range<usize>, MarkdownImage)> {
             i += tail.find("-->").map_or(rest.len(), |end| end + 7);
         } else if let Some(tag) = html_tag(rest) {
             if !tag.closing {
-                if tag.name.eq_ignore_ascii_case("img") {
-                    if let Some(image) = html_image(&tag) {
-                        images.push((i..i + tag.len, image));
-                    }
-                } else if ["script", "style", "textarea", "title"]
-                    .iter().any(|name| tag.name.eq_ignore_ascii_case(name))
-                {
-                    let tail = &rest[tag.len..];
-                    i += closing_tag(tail, tag.name).map_or(rest.len(), |(end, len)| tag.len + end + len);
+                if let Some((len, image)) = html_media(rest, &tag) {
+                    images.push((i..i + len, image));
+                    i += len;
+                    continue;
+                }
+                if let Some(len) = hidden_html(rest, &tag) {
+                    i += len;
                     continue;
                 }
             }
@@ -644,6 +643,7 @@ fn markdown_image(text: &str) -> Option<(usize, MarkdownImage)> {
         source: unescape_markdown(source),
         alt: unescape_markdown(&label[..alt_end]),
         width: None,
+        link: None,
     }))
 }
 
@@ -721,6 +721,16 @@ struct HtmlTag<'a> {
     self_closing: bool,
 }
 
+impl<'a> HtmlTag<'a> {
+    fn is(&self, name: &str) -> bool {
+        self.name.eq_ignore_ascii_case(name)
+    }
+
+    fn attr(&self, key: &str) -> Option<&'a str> {
+        self.attributes.iter().find(|(name, _)| name.eq_ignore_ascii_case(key)).and_then(|(_, value)| *value)
+    }
+}
+
 fn html_head(text: &str, name: &str) -> bool {
     html_tag_start(text).is_some_and(|(head, _, closing)| !closing && head.eq_ignore_ascii_case(name))
 }
@@ -792,24 +802,110 @@ fn closing_tag(text: &str, name: &str) -> Option<(usize, usize)> {
     })
 }
 
+// Only the img fallback of a picture is a loadable resource. A source may refer
+// to an SVG, arbitrary host, or list of URLs. Never fetch it from the PR viewer.
+fn html_media(text: &str, tag: &HtmlTag<'_>) -> Option<(usize, MarkdownImage)> {
+    fn picture_or_img(text: &str, tag: &HtmlTag<'_>) -> Option<(usize, MarkdownImage)> {
+        if !tag.closing && tag.is("img") {
+            return Some((tag.len, html_image(tag)?));
+        }
+        if tag.closing || tag.self_closing || !tag.is("picture") {
+            return None;
+        }
+        let mut tail = &text[tag.len..];
+        let mut image = None;
+        loop {
+            tail = tail.trim_start();
+            let child = html_tag(tail)?;
+            if child.closing && child.is("picture") {
+                return Some((text.len() - tail.len() + child.len, image?));
+            } else if !child.closing && child.is("img") && image.is_none() {
+                image = html_image(&child);
+            } else if child.closing || !child.is("source") {
+                return None;
+            }
+            tail = &tail[child.len..];
+        }
+    }
+    if !tag.closing && !tag.self_closing && tag.is("a") {
+        let tail = text[tag.len..].trim_start();
+        let (len, mut image) = picture_or_img(tail, &html_tag(tail)?)?;
+        let end = tail[len..].trim_start();
+        let closing = html_tag(end)?;
+        if !closing.closing || !closing.is("a") {
+            return None;
+        }
+        image.link = tag.attr("href").map(decode_html_entities);
+        Some((text.len() - end.len() + closing.len, image))
+    } else {
+        picture_or_img(text, tag)
+    }
+}
+
 fn html_image(tag: &HtmlTag<'_>) -> Option<MarkdownImage> {
-    let attr = |key| {
-        tag.attributes.iter().find(|(name, _)| name.eq_ignore_ascii_case(key)).and_then(|(_, value)| *value)
-    };
-    let source = attr("src")?.trim();
+    let source = tag.attr("src")?.trim();
     if source.is_empty() {
         return None;
     }
-    let width = attr("width").map(str::trim).filter(|w| w.bytes().all(|b| b.is_ascii_digit()))
+    let width = tag.attr("width").map(str::trim).filter(|w| w.bytes().all(|b| b.is_ascii_digit()))
         .and_then(|w| w.parse::<u32>().ok()).filter(|w| *w > 0);
     Some(MarkdownImage {
-        source: decode_entities(source),
-        alt: attr("alt").map(decode_entities).unwrap_or_default(),
+        source: decode_html_entities(source),
+        alt: tag.attr("alt").map(decode_html_entities).unwrap_or_default(),
         width,
+        link: None,
     })
 }
 
-fn decode_entities(mut text: &str) -> String {
+fn hidden_html(text: &str, tag: &HtmlTag<'_>) -> Option<usize> {
+    ["script", "style", "textarea", "title", "iframe", "object", "svg", "template"]
+        .iter().any(|name| tag.is(name) && !tag.closing)
+        .then(|| {
+            if tag.self_closing {
+                return tag.len;
+            }
+            closing_tag(&text[tag.len..], tag.name)
+                .map_or(text.len(), |(end, len)| tag.len + end + len)
+        })
+}
+
+/// Inert GitHub HTML read inline. Attributes are ignored except the href of a
+/// paired anchor. The caller must enforce the same URL policy as Markdown links.
+#[derive(Debug, PartialEq, Eq)]
+pub enum InlineHtml<'a> {
+    Ignored,
+    Break,
+    Styled { tag: &'a str, body: &'a str, href: Option<String> },
+}
+
+pub fn inline_html(text: &str) -> Option<(usize, InlineHtml<'_>)> {
+    if let Some(tail) = text.strip_prefix("<!--") {
+        return Some((tail.find("-->").map_or(text.len(), |end| end + 7), InlineHtml::Ignored));
+    }
+    let tag = html_tag(text)?;
+    if let Some(len) = hidden_html(text, &tag) {
+        return Some((len, InlineHtml::Ignored));
+    }
+    if !tag.closing && tag.is("br") {
+        return Some((tag.len, InlineHtml::Break));
+    }
+    if !tag.closing && !tag.self_closing && [
+        "a", "strong", "b", "em", "i", "s", "del", "sub", "sup", "small", "code",
+        "h1", "h2", "h3", "h4", "h5", "h6",
+    ].iter().any(|name| tag.is(name)) {
+        let tail = &text[tag.len..];
+        if let Some((end, len)) = closing_tag(tail, tag.name) {
+            return Some((tag.len + end + len, InlineHtml::Styled {
+                tag: tag.name,
+                body: &tail[..end],
+                href: tag.is("a").then(|| tag.attr("href").map(decode_html_entities)).flatten(),
+            }));
+        }
+    }
+    Some((tag.len, InlineHtml::Ignored))
+}
+
+pub fn decode_html_entities(mut text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     while let Some(amp) = text.find('&') {
         out.push_str(&text[..amp]);

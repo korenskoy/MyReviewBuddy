@@ -9,6 +9,8 @@ mod files_tree;
 mod i18n;
 mod markdown_layout;
 mod markdown_media;
+#[cfg(target_os = "macos")]
+mod mac_icon;
 pub(crate) mod overview;
 pub(crate) mod push;
 pub(crate) mod review;
@@ -190,7 +192,18 @@ pub(super) fn run(args: Vec<String>) -> ExitCode {
         }) {
             Ok(window) => {
                 cx.activate(true);
+                #[cfg(target_os = "macos")]
+                if !mac_icon::install(verify) {
+                    eprintln!("AppKit did not accept the Review Buddy icon");
+                    if verify {
+                        *result.borrow_mut() = ExitCode::FAILURE;
+                        cx.quit();
+                        return;
+                    }
+                }
                 if verify {
+                    #[cfg(target_os = "macos")]
+                    println!("PASS: installed Review Buddy's icon into AppKit");
                     shell::verify_window(window, shape.files, benchmark, result, cx);
                 }
             }

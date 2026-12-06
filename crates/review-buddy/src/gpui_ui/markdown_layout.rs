@@ -106,8 +106,9 @@ pub(crate) fn thumbnail_row(thumbnails: impl IntoIterator<Item = AnyElement>) ->
         .flex_wrap()
         .items_start()
         .gap_1()
-        .children(thumbnails.into_iter().map(|thumbnail| {
+        .children(thumbnails.into_iter().enumerate().map(|(index, thumbnail)| {
             div()
+                .id(("markdown-thumbnail", index))
                 .flex_none()
                 .max_w_full()
                 .flex()

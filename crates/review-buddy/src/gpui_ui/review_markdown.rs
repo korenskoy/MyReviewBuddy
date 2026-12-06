@@ -19,7 +19,8 @@ use review_buddy_core::{
     },
     models::ReviewRevision,
     review::markdown::{
-        inline_images, MarkdownBlock, MarkdownParser, MarkdownTable, TableAlignment,
+        decode_html_entities, inline_html, inline_images, InlineHtml, MarkdownBlock, MarkdownParser,
+        MarkdownTable, TableAlignment,
     },
     PRDetail, PRRef,
 };
@@ -55,6 +56,7 @@ pub(super) fn render_with_anchor(
         original,
         document: None,
         description: None,
+        disclosures: None,
     }
     .render(text, window, "")
     .into_any_element()
@@ -85,11 +87,18 @@ pub(in super::super) fn append_selectable(
         original: &[],
         document: Some(document),
         description: None,
+        disclosures: None,
     }
     .render(text, window, "\n\n")
 }
 
 type Disclosures = Rc<RefCell<HashMap<Vec<usize>, bool>>>;
+
+struct ConversationBody {
+    text: String,
+    blocks: Vec<MarkdownBlock>,
+    disclosures: Disclosures,
+}
 
 pub(crate) struct Description {
     pr: PRRef,
@@ -101,6 +110,7 @@ pub(crate) struct Description {
     media: MarkdownMedia,
     issue_base: Option<String>,
     disclosures: Disclosures,
+    conversation: RefCell<HashMap<String, ConversationBody>>,
 }
 
 impl Description {
@@ -142,6 +152,7 @@ impl Description {
             blocks: OnceCell::new(),
             issue_base,
             disclosures: Default::default(),
+            conversation: Default::default(),
         });
     }
 
@@ -156,6 +167,47 @@ impl Description {
         window: &Window,
         id: impl Into<SharedString>,
     ) -> AnyElement {
+        self.render_document(self.parsed_blocks(), &self.disclosures, palette, code, window, id)
+    }
+
+    pub(crate) fn render_conversation(
+        &self,
+        id: &str,
+        text: &str,
+        palette: Palette,
+        code: &CodeTypography,
+        window: &Window,
+    ) -> AnyElement {
+        let mut cache = self.conversation.borrow_mut();
+        let body = cache.entry(id.to_owned()).or_insert_with(|| ConversationBody {
+            text: text.into(),
+            blocks: MarkdownParser::parse(text),
+            disclosures: Default::default(),
+        });
+        if body.text != text {
+            body.text = text.into();
+            body.blocks = MarkdownParser::parse(text);
+            body.disclosures.borrow_mut().clear();
+        }
+        self.render_document(
+            &body.blocks,
+            &body.disclosures,
+            palette,
+            code,
+            window,
+            format!("conversation-markdown-{id}"),
+        )
+    }
+
+    fn render_document(
+        &self,
+        blocks: &[MarkdownBlock],
+        disclosures: &Disclosures,
+        palette: Palette,
+        code: &CodeTypography,
+        window: &Window,
+        id: impl Into<SharedString>,
+    ) -> AnyElement {
         let mut document = Document::default();
         let body = Renderer {
             palette,
@@ -163,8 +215,9 @@ impl Description {
             original: &[],
             document: Some(&mut document),
             description: Some(self),
+            disclosures: Some(disclosures),
         }
-        .render_blocks(self.parsed_blocks(), window, "");
+        .render_blocks(blocks, window, "");
         document.finish(id, body)
     }
 }
@@ -175,6 +228,7 @@ struct Renderer<'a> {
     original: &'a [String],
     document: Option<&'a mut Document>,
     description: Option<&'a Description>,
+    disclosures: Option<&'a Disclosures>,
 }
 
 impl Renderer<'_> {
@@ -316,10 +370,18 @@ impl Renderer<'_> {
                         (_, 0) => "\n",
                         _ => "\t",
                     };
+                    let body = if text.trim_start().get(..8).is_some_and(|s| s.eq_ignore_ascii_case("<details")) {
+                        let blocks = MarkdownParser::parse(text);
+                        let mut cell_path = path.to_vec();
+                        cell_path.extend([r, c]);
+                        self.blocks(&blocks, style, separator, &mut cell_path).into_any_element()
+                    } else {
+                        self.inline(text, style, separator, Some(alignment))
+                    };
                     div()
                         .min_w_0()
                         .debug_selector(|| format!("markdown-cell-{path:?}-{r}-{c}"))
-                        .child(self.inline(text, style, separator, Some(alignment)))
+                        .child(body)
                         .into_any_element()
                 })
                 .collect()
@@ -347,9 +409,7 @@ impl Renderer<'_> {
     ) -> AnyElement {
         let p = self.palette;
         let key = path.clone();
-        let disclosures = self
-            .description
-            .map(|description| description.disclosures.clone());
+        let disclosures = self.disclosures.cloned();
         let open = disclosures
             .as_ref()
             .and_then(|state| state.borrow().get(&key).copied())
@@ -397,6 +457,7 @@ impl Renderer<'_> {
                     })
             });
         div()
+            .w_full()
             .flex()
             .flex_col()
             .gap_1()
@@ -453,6 +514,7 @@ impl Renderer<'_> {
         let aligned_text = |index, text| {
             div()
                 .id(("markdown-inline-part", index))
+                .when(!matches!(alignment, Some(TextAlign::Center | TextAlign::Right)), |view| view.w_full())
                 .max_w_full()
                 .min_w_0()
                 .child(text)
@@ -489,20 +551,23 @@ impl Renderer<'_> {
                 ));
                 next_separator = "\n";
             }
+            let link = image.link.filter(|url| safe_url(url));
             thumbnails.push(if let Some(description) = self.description {
-                description
-                    .media
-                    .image(&image.source, &image.alt, image.width)
+                description.media.image(&image.source, &image.alt, image.width, link)
             } else {
-                div()
-                    .text_color(p.muted)
-                    .text_sm()
-                    .child(t("Image unavailable", "Изображение недоступно"))
-                    .into_any_element()
+                let fallback = if image.alt.is_empty() {
+                    t("Image unavailable", "Изображение недоступно").to_owned()
+                } else {
+                    image.alt.chars().take(160).collect()
+                };
+                div().max_w_full().whitespace_nowrap().text_ellipsis().text_color(p.muted)
+                    .text_sm().child(fallback).into_any_element()
             });
             end = range.end;
         }
-        parts.push(gallery(thumbnails));
+        if !thumbnails.is_empty() {
+            parts.push(gallery(thumbnails));
+        }
         let after = text[end..].trim();
         if !after.is_empty() {
             parts.push(aligned_text(
@@ -738,6 +803,9 @@ fn inline(
             if span.style.code {
                 style.background_color = Some(p.hover.into());
             }
+            if span.style.small {
+                style.font_size = px(12.).into();
+            }
             let mut run = style.to_run(span.range.len());
             if span.style.code {
                 run.font = code.font.clone();
@@ -818,6 +886,7 @@ struct InlineStyle {
     italic: bool,
     strike: bool,
     code: bool,
+    small: bool,
 }
 
 struct Span {
@@ -848,14 +917,22 @@ impl Inline {
         self.spans.push(Span { range: start..self.text.len(), style, url: url.map(str::to_owned) });
     }
 
+    fn push_prose(&mut self, text: &str, style: InlineStyle) {
+        if text.contains('&') {
+            self.push(&decode_html_entities(text), style, None);
+        } else {
+            self.push(text, style, None);
+        }
+    }
+
     fn scan(&mut self, text: &str, style: InlineStyle, depth: usize, issue_base: Option<&str>) {
         let mut i = 0;
         let mut start = 0;
         while i < text.len() {
             let rest = &text[i..];
-            if issue_base.is_some() && rest.starts_with("\\#") {
-                self.push(&text[start..i], style, None);
-                self.push("#", style, None);
+            if issue_base.is_some() && rest.starts_with("\\#") || rest.starts_with("\\<") {
+                self.push_prose(&text[start..i], style);
+                self.push(&rest[1..2], style, None);
                 i += 2;
                 start = i;
                 continue;
@@ -863,7 +940,7 @@ impl Inline {
             if rest.starts_with('`') {
                 let ticks = rest.bytes().take_while(|b| *b == b'`').count();
                 if let Some(end) = code_end(&rest[ticks..], ticks) {
-                    self.push(&text[start..i], style, None);
+                    self.push_prose(&text[start..i], style);
                     self.push(
                         rest[ticks..ticks + end].trim(),
                         InlineStyle { code: true, ..style },
@@ -876,8 +953,43 @@ impl Inline {
                 }
                 continue;
             }
+            if let Some((len, html)) = inline_html(rest) {
+                self.push_prose(&text[start..i], style);
+                match html {
+                    InlineHtml::Ignored => {}
+                    InlineHtml::Break => self.push("\n", style, None),
+                    InlineHtml::Styled { tag, body, href } => {
+                        let tag = tag.to_ascii_lowercase();
+                        let nested = InlineStyle {
+                            bold: style.bold || matches!(tag.as_str(), "b" | "strong" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6"),
+                            italic: style.italic || matches!(tag.as_str(), "i" | "em"),
+                            strike: style.strike || matches!(tag.as_str(), "s" | "del"),
+                            code: style.code || tag == "code",
+                            small: style.small || matches!(tag.as_str(), "sub" | "sup" | "small"),
+                        };
+                        let first = self.spans.len();
+                        if depth < 8 && !nested.code {
+                            self.scan(body, nested, depth + 1, issue_base);
+                        } else {
+                            self.push_prose(body, nested);
+                        }
+                        if let Some(href) = href.filter(|url| safe_url(url)) {
+                            for span in &mut self.spans[first..] {
+                                span.url = Some(href.clone());
+                            }
+                        }
+                    }
+                }
+                i += len;
+                start = i;
+                continue;
+            }
             let previous = text[..i].chars().next_back();
             let candidate = explicit_link(rest).or_else(|| {
+                let inner = rest.strip_prefix('<')?;
+                let (url, _) = inner.split_once('>')?;
+                safe_url(url).then_some((url, url, url.len() + 2))
+            }).or_else(|| {
                 if previous.is_none_or(|c| c.is_whitespace() || matches!(c, '(' | '[' | '{' | '<'))
                 {
                     bare_link(rest)
@@ -887,7 +999,7 @@ impl Inline {
             });
             if let Some((label, url, len)) = candidate {
                 if safe_url(url) {
-                    self.push(&text[start..i], style, None);
+                    self.push_prose(&text[start..i], style);
                     self.push(if label.is_empty() { url } else { label }, style, Some(url));
                     start = i + len;
                 }
@@ -896,7 +1008,7 @@ impl Inline {
             }
             if let Some(base) = issue_base {
                 if let Some(number) = issue_reference(rest, previous) {
-                    self.push(&text[start..i], style, None);
+                    self.push_prose(&text[start..i], style);
                     i += number.len() + 1;
                     self.push(&rest[..number.len() + 1], style, Some(&format!("{base}/{number}")));
                     start = i;
@@ -906,7 +1018,7 @@ impl Inline {
             if depth < 8 {
                 let in_word = previous.is_some_and(char::is_alphanumeric);
                 if let Some((marker, inner, nested)) = emphasis(rest, in_word, style) {
-                    self.push(&text[start..i], style, None);
+                    self.push_prose(&text[start..i], style);
                     self.scan(inner, nested, depth + 1, issue_base);
                     i += marker.len() * 2 + inner.len();
                     start = i;
@@ -915,7 +1027,7 @@ impl Inline {
             }
             i += rest.chars().next().unwrap().len_utf8();
         }
-        self.push(&text[start..], style, None);
+        self.push_prose(&text[start..], style);
     }
 }
 
@@ -1032,6 +1144,78 @@ fn inline_formats_text_without_rewriting_source() {
     assert!(spans[3].style.code);
     assert!(spans[4].style.italic && spans[4].style.bold);
     assert!(parsed.spans.iter().all(|span| parsed.text.get(span.range.clone()).is_some()));
+}
+
+#[test]
+fn github_bot_inline_html_is_readable_without_attributes_or_execution() {
+    let markup = concat!(
+        r#"<span aria-hidden="true">✅</span> <strong>Preview</strong> &amp; "#,
+        r#"<a href="https://example.test/preview?x=1&amp;y=2"><em>details</em></a><br>"#,
+        r#"<sub>Review effort</sub><script>hidden</script><!-- metadata --> "#,
+        r#"<a href="file:///not-a-web-link">local</a> `<span>` <https://example.test/> \<tag>"#,
+    );
+    let parsed = Inline::parse(markup, None);
+    assert_eq!(
+        parsed.text,
+        "✅ Preview & details\nReview effort local <span> https://example.test/ <tag>"
+    );
+    let is_styled = |text, matches: fn(&InlineStyle) -> bool| {
+        parsed.spans.iter().any(|span| &parsed.text[span.range.clone()] == text && matches(&span.style))
+    };
+    assert!(is_styled("Preview", |s| s.bold));
+    assert!(is_styled("details", |s| s.italic));
+    assert!(is_styled("Review effort", |s| s.small));
+    assert!(is_styled("<span>", |s| s.code));
+    assert_eq!(
+        parsed.spans.iter().filter_map(|s| s.url.as_deref()).collect::<Vec<_>>(),
+        ["https://example.test/preview?x=1&y=2", "https://example.test/"]
+    );
+}
+
+#[cfg(all(test, feature = "gpui-test-support"))]
+#[gpui::test]
+fn github_conversation_renders_linked_badge_and_table_disclosures_at_narrow_width(cx: &mut gpui::TestAppContext) {
+    const NOTE: &str = concat!(
+        r#"<a href="https://example.test/report"><picture><source srcset="https://example.test/dark.svg">"#,
+        r#"<img alt="Open report" src="https://example.test/report.svg"></picture></a>"#, "\n\n",
+        "## <span aria-hidden=\"true\">✅</span> Preview available\n\n",
+        "| Name | Link |\n| --- | --- |\n",
+        "| Mobile preview | <details><summary>Open preview details</summary>Additional text</details> |\n\n",
+        "<sub>Review effort</sub>",
+    );
+    struct Fixture(Description);
+    impl gpui::Render for Fixture {
+        fn render(&mut self, w: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+            let p = Palette::for_window(w);
+            let typography = CodeTypography::from_settings(&Default::default(), w);
+            div().w_full().min_w_0().flex().flex_col().p_3()
+                .child(self.0.render_conversation("fixture", NOTE, p, &typography, w))
+                .child(div().debug_selector(|| "following-entry".into()).child("Next comment"))
+        }
+    }
+
+    let github: Arc<dyn GitHubAPI> = Arc::new(crate::demo::DemoGitHub::synthetic(
+        review_buddy_core::support::synthetic::Shape::SMALL, 0,
+    ));
+    let detail = github.pull_request(&PRRef::new("demo", "synthetic", 1)).unwrap();
+    let mut description = None;
+    Description::update(&mut description, &detail, &github);
+    let platform = cx.clone();
+    let (_, cx) = cx.add_window_view(|_, _| Fixture(description.unwrap()));
+    cx.simulate_resize(gpui::size(px(400.), px(700.)));
+    cx.update(|window, app| window.draw(app).clear());
+    let badge = cx.debug_bounds("markdown-image-link-fallback").unwrap();
+    assert!(badge.size.width > px(40.) && badge.size.height < px(35.), "{badge:?}");
+    cx.simulate_mouse_move(badge.center(), None, gpui::Modifiers::none());
+    cx.simulate_click(badge.center(), gpui::Modifiers::none());
+    assert_eq!(platform.opened_url().as_deref(), Some("https://example.test/report"));
+    let label = cx.debug_bounds("markdown-details-Open preview details").unwrap();
+    assert!(label.size.width > px(90.) && label.size.height < px(65.), "{label:?}");
+    let before = cx.debug_bounds("following-entry").unwrap().top();
+    cx.simulate_mouse_move(label.center(), None, gpui::Modifiers::none());
+    cx.simulate_click(label.center(), gpui::Modifiers::none());
+    cx.update(|window, app| window.draw(app).clear());
+    assert!(cx.debug_bounds("following-entry").unwrap().top() >= before + px(12.));
 }
 
 #[test]

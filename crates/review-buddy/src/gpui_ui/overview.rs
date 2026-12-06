@@ -6,8 +6,8 @@ use std::{
 use gpui::{prelude::*, *};
 use review_buddy_core::{
     models::{
-        CheckState, CodeAnchor, ConversationComment, ConversationReview, MergeMethod, PRDetail,
-        PRMergeStatus, ReviewRevision, ReviewThread,
+        CheckState, CodeAnchor, ConversationComment, ConversationReview, MergeCheck, MergeMethod,
+        PRDetail, PRMergeStatus, ReviewRevision, ReviewThread,
     },
     Date, PRRef,
 };
@@ -18,7 +18,7 @@ use crate::{
 };
 
 use super::{
-    controls::{button, web_link, ButtonKind, Palette},
+    controls::{button, icon, web_link, ButtonKind, Icon, Palette},
     i18n::{is_russian, t},
     review::markdown,
     settings::font::CodeTypography,
@@ -386,7 +386,7 @@ pub(crate) fn render(
             .child(rule(p))
             .child(merge_section(pr, d, view, &op, p, cx))
             .child(rule(p))
-            .child(timeline(pr, d, p, &typography, window, cx))
+            .child(timeline(pr, d, description, p, &typography, window, cx))
             .child(rule(p))
             .child(composer(view, pr, d, &op, window, p, cx));
     }
@@ -694,7 +694,7 @@ fn individual_check_label(state: &str) -> String {
             "SUCCESS" => "Успешно",
             "NEUTRAL" => "Нейтрально",
             "SKIPPED" => "Пропущено",
-            "PENDING" => "Ожидает завершения",
+            "PENDING" => "Ожидает",
             "FAILURE" => "Не пройдено",
             "ERROR" => "Ошибка",
             "CANCELLED" => "Отменено",
@@ -702,11 +702,67 @@ fn individual_check_label(state: &str) -> String {
             "ACTION_REQUIRED" => "Требуется действие",
             "STALE" => "Устарело",
             "STARTUP_FAILURE" => "Ошибка запуска",
+            "UNKNOWN" | "" => "Неизвестно",
             _ => return state.to_lowercase().replace('_', " "),
         };
         label.into()
+    } else if state.is_empty() {
+        "unknown".into()
     } else {
         state.to_lowercase().replace('_', " ")
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum CheckKind {
+    Failing,
+    Waiting,
+    Passed,
+    Neutral,
+    Skipped,
+    Unknown,
+}
+
+impl CheckKind {
+    fn from_state(state: &str) -> Self {
+        match state {
+            "FAILURE" | "ERROR" | "CANCELLED" | "TIMED_OUT" | "ACTION_REQUIRED" | "STALE"
+            | "STARTUP_FAILURE" => Self::Failing,
+            "PENDING" => Self::Waiting,
+            "SUCCESS" => Self::Passed,
+            "NEUTRAL" => Self::Neutral,
+            "SKIPPED" => Self::Skipped,
+            _ => Self::Unknown,
+        }
+    }
+
+    fn count_label(self) -> &'static str {
+        match self {
+            Self::Failing => t("failing", "не пройдено"),
+            Self::Waiting => t("waiting", "в ожидании"),
+            Self::Passed => t("passed", "пройдено"),
+            Self::Neutral => t("neutral", "нейтрально"),
+            Self::Skipped => t("skipped", "пропущено"),
+            Self::Unknown => t("unknown", "неизвестно"),
+        }
+    }
+
+    fn symbol(self, p: Palette) -> AnyElement {
+        let (mark, color) = match self {
+            Self::Failing => ("×", p.danger),
+            Self::Waiting => ("◷", p.accent),
+            Self::Passed => return icon(Icon::Check, p.text).into_any_element(),
+            Self::Neutral => ("–", p.muted),
+            Self::Skipped => ("↷", p.muted),
+            Self::Unknown => ("?", p.muted),
+        };
+        div()
+            .w(px(14.))
+            .flex_none()
+            .text_center()
+            .text_color(color)
+            .child(mark)
+            .into_any_element()
     }
 }
 
@@ -716,85 +772,153 @@ fn checks(
     p: Palette,
     cx: &mut Context<ReviewBuddyWindow>,
 ) -> Div {
-    let failed = status.checks.iter().filter(|c| c.is_failure()).count();
-    let pending = status.checks.iter().filter(|c| c.is_pending()).count();
-    let reported = status.checks.len();
-    let total = status.checks_total.max(reported);
-    let label = check_label(status.check_state);
-    let passed = reported - failed - pending;
-    let summary = if total == 0 {
-        label.into()
-    } else if is_russian() {
-        format!("{label} · Показано {reported} из {total} · Не прошли: {failed}, ждут завершения: {pending}, прошли или пропущены: {passed}")
-    } else {
-        format!("{label} · {reported} of {total} listed · {failed} failing, {pending} pending, {passed} passed or skipped")
-    };
+    use CheckKind::*;
+    const PREVIEW_ROWS: usize = 2;
+    let mut rows = status
+        .checks
+        .iter()
+        .map(|check| (CheckKind::from_state(&check.state), check))
+        .collect::<Vec<_>>();
+    rows.sort_by(|(ak, a), (bk, b)| (ak, &a.name, &a.app).cmp(&(bk, &b.name, &b.app)));
+    let reported = rows.len();
+    let total = status.checks_total;
+    let preview = rows
+        .iter()
+        .take(PREVIEW_ROWS)
+        .take_while(|(kind, _)| matches!(kind, Failing | Waiting))
+        .count();
     let color = match status.check_state {
         CheckState::Failure | CheckState::Error => p.danger,
         CheckState::Success => p.text,
         _ => p.muted,
     };
-    let mut section = column().child(div().text_color(color).child(summary));
-    if reported == 0 {
-        return section;
-    }
-    section = section.child(
-        div().child(
-            control(
-                "overview-checks",
-                if visible {
-                    t("Hide check details", "Скрыть проверки")
-                } else {
-                    t("Show check details", "Показать проверки")
-                },
-                ButtonKind::Normal,
-                p,
-            )
-            .on_click(cx.listener(|root, _, _, cx| {
-                root.overview.checks = !root.overview.checks;
-                cx.notify();
-            })),
-        ),
-    );
-    if visible {
-        let mut sorted = status.checks.iter().collect::<Vec<_>>();
-        sorted.sort_by_key(|check| (!check.is_failure(), !check.is_pending(), &check.name));
-        section = section.child(
-            column()
-                .gap_1()
-                .children(sorted.into_iter().enumerate().map(|(index, check)| {
-                    let state = individual_check_label(&check.state);
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .gap_2()
-                        .child(
-                            div()
-                                .text_color(if check.is_failure() {
-                                    p.danger
-                                } else {
-                                    p.muted
-                                })
-                                .child(state),
-                        )
+    let summary = [Failing, Waiting, Passed, Neutral, Skipped, Unknown]
+        .into_iter()
+        .map(|kind| (kind, rows.iter().filter(|(row, _)| *row == kind).count()))
+        .filter(|&(_, count)| count > 0)
+        .map(|(kind, count)| format!("{count} {}", kind.count_label()))
+        .collect::<Vec<_>>()
+        .join(" · ");
+    let disclosure = if visible {
+        t("Show fewer checks", "Свернуть проверки").to_owned()
+    } else if preview == 0 {
+        format!("{} ({reported})", t("Show checks", "Показать проверки"))
+    } else {
+        format!(
+            "{} ({})",
+            t("Show more checks", "Показать остальные"),
+            reported - preview
+        )
+    };
+    let shown = if visible { reported } else { preview };
+    column()
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    column()
+                        .gap_0()
+                        .flex_1()
+                        .min_w(px(180.))
                         .child(
                             div()
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .child(check.name.clone()),
+                                .text_color(color)
+                                .child(format!("GitHub · {}", check_label(status.check_state))),
                         )
-                        .when_some(check.app.clone(), |node, app| node.child(muted(app, p)))
-                        .when_some(check.url.as_deref(), |node, url| {
-                            node.child(web_link(
-                                ("overview-check-details", index),
-                                t("Details ↗", "Подробнее ↗"),
-                                url,
-                                p,
-                            ))
+                        .when(total > reported, |node| {
+                            node.child(
+                                muted(
+                                    if is_russian() {
+                                        format!("Загружено {reported} из {total} проверок")
+                                    } else {
+                                        format!("{reported} of {total} checks fetched")
+                                    },
+                                    p,
+                                )
+                                .debug_selector(|| "overview-checks-partial".into())
+                                .text_size(px(12.)),
+                            )
                         })
-                })),
-        );
-    }
-    section
+                        .when(!summary.is_empty(), |node| {
+                            node.child(muted(summary, p).text_size(px(12.)))
+                        }),
+                )
+                .when(reported > preview, |node| {
+                    node.child(
+                        control("overview-checks", disclosure, ButtonKind::Normal, p).on_click(
+                            cx.listener(|root, _, _, cx| {
+                                root.overview.checks = !root.overview.checks;
+                                cx.notify();
+                            }),
+                        ),
+                    )
+                }),
+        )
+        .when(shown > 0, |node| {
+            node.child(
+                column().gap_0().children(
+                    rows.into_iter()
+                        .take(shown)
+                        .enumerate()
+                        .map(|(index, (kind, check))| check_row(index, kind, check, p)),
+                ),
+            )
+        })
+}
+
+fn check_row(index: usize, kind: CheckKind, check: &MergeCheck, p: Palette) -> Div {
+    div()
+        .debug_selector(|| format!("overview-check-row-{index}"))
+        .flex()
+        .items_center()
+        .gap_2()
+        .py_1p5()
+        .border_t_1()
+        .border_color(p.border)
+        .child(kind.symbol(p))
+        .child(
+            column()
+                .flex_1()
+                .gap_0()
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(check.name.clone()),
+                )
+                .when_some(check.app.clone(), |node, app| {
+                    node.child(muted(app, p).text_size(px(12.)).line_height(px(16.)))
+                }),
+        )
+        .child(
+            div()
+                .debug_selector(|| format!("overview-check-status-{index}"))
+                .flex_none()
+                .w(px(88.))
+                .text_size(px(12.))
+                .line_height(px(16.))
+                .text_color(if kind == CheckKind::Failing {
+                    p.danger
+                } else {
+                    p.muted
+                })
+                .child(individual_check_label(&check.state)),
+        )
+        .child(div().flex_none().w(px(92.)).text_size(px(12.)).whitespace_nowrap().when_some(
+            check.url.as_deref(),
+            |node, url| {
+                node.child(web_link(
+                    ("overview-check-details", index),
+                    t("Details ↗", "Подробнее ↗"),
+                    url,
+                    p,
+                ))
+            },
+        ))
 }
 
 enum Item<'a> {
@@ -816,6 +940,7 @@ impl Item<'_> {
 fn timeline(
     pr: &PRStore,
     d: &PRDetail,
+    description: Option<&markdown::Description>,
     p: Palette,
     font: &CodeTypography,
     window: &Window,
@@ -851,35 +976,45 @@ fn timeline(
             p,
         ));
     }
-    section.children(items.into_iter().map(|item| match item {
-        Item::Comment(c) => entry(
-            &c.id,
-            &c.author,
-            t("commented", "Комментарий"),
-            c.created_at,
-            c.url.as_deref(),
-            &c.body,
-            p,
-            font,
-            window,
-        ),
-        Item::Review(r) => entry(
-            &r.id,
-            &r.author,
-            match r.state.as_str() {
-                "APPROVED" => t("approved these changes", "Одобрение изменений"),
-                "CHANGES_REQUESTED" => t("requested changes", "Запрос изменений"),
-                "DISMISSED" => t("left a dismissed review", "Отозванное ревью"),
-                _ => t("reviewed", "Ревью"),
-            },
-            r.submitted_at,
-            r.url.as_deref(),
-            &r.body,
-            p,
-            font,
-            window,
-        ),
-        Item::Thread(t) => thread(pr, t, p, font, window, cx).into_any_element(),
+    section.children(items.into_iter().map(|item| {
+        div()
+            .min_w_0()
+            .border_t_1()
+            .border_color(p.border)
+            .pt_2()
+            .pb_1()
+            .child(match item {
+                Item::Comment(c) => entry(
+                    &c.id,
+                    &c.author,
+                    t("Comment", "Комментарий"),
+                    c.created_at,
+                    c.url.as_deref(),
+                    &c.body,
+                    description,
+                    p,
+                    font,
+                    window,
+                ),
+                Item::Review(r) => entry(
+                    &r.id,
+                    &r.author,
+                    match r.state.as_str() {
+                        "APPROVED" => t("Approved", "Одобрение изменений"),
+                        "CHANGES_REQUESTED" => t("Requested changes", "Запрос изменений"),
+                        "DISMISSED" => t("Dismissed review", "Отозванное ревью"),
+                        _ => t("Review", "Ревью"),
+                    },
+                    r.submitted_at,
+                    r.url.as_deref(),
+                    &r.body,
+                    description,
+                    p,
+                    font,
+                    window,
+                ),
+                Item::Thread(t) => thread(pr, t, description, p, font, window, cx).into_any_element(),
+            })
     }))
 }
 
@@ -887,37 +1022,60 @@ fn timeline(
 fn entry(
     id: &str,
     author: &str,
-    verb: &str,
+    event: &str,
     date: Date,
     url: Option<&str>,
     body: &str,
+    description: Option<&markdown::Description>,
     p: Palette,
     font: &CodeTypography,
     window: &Window,
 ) -> AnyElement {
     let date = date.format("%Y-%m-%d %H:%M UTC").to_string();
+    let event_id = format!("overview-event-{id}");
     column()
-        .id(SharedString::from(format!("overview-event-{id}")))
-        .gap_1()
-        .py_2()
+        .id(SharedString::from(event_id.clone()))
+        .debug_selector(|| event_id)
+        .gap_1p5()
         .child(
             div()
+                .w_full()
+                .min_w_0()
                 .flex()
                 .flex_wrap()
-                .gap_2()
+                .gap_x_2()
+                .gap_y_1()
                 .items_center()
                 .child(
                     div()
+                        .flex_none()
+                        .max_w_full()
+                        .truncate()
+                        .debug_selector(|| format!("overview-author-{id}"))
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(format!("@{author}")),
                 )
-                .child(muted(format!("{verb} · {date}"), p))
+                .child(
+                    muted(event.to_owned(), p).flex_none().whitespace_nowrap().text_size(px(12.)),
+                )
+                .child(muted(date, p).flex_none().whitespace_nowrap().text_size(px(12.)))
                 .when_some(url, |node, url| {
-                    node.child(web_link("overview-event-link", "GitHub ↗", url, p))
+                    node.child(
+                        div().flex_none().whitespace_nowrap().text_size(px(12.)).child(web_link(
+                            SharedString::from(format!("overview-event-link-{id}")),
+                            "GitHub ↗",
+                            url,
+                            p,
+                        )),
+                    )
                 }),
         )
         .when(!body.trim().is_empty(), |node| {
-            node.child(markdown::render(body, p, font, window))
+            node.child(if let Some(description) = description {
+                description.render_conversation(id, body, p, font, window)
+            } else {
+                markdown::render_selectable(body, p, font, window, format!("overview-body-{id}"))
+            })
         })
         .into_any_element()
 }
@@ -925,6 +1083,7 @@ fn entry(
 fn thread(
     pr: &PRStore,
     thread: &ReviewThread,
+    description: Option<&markdown::Description>,
     p: Palette,
     font: &CodeTypography,
     window: &Window,
@@ -945,11 +1104,10 @@ fn thread(
     let id = thread.id.clone();
     let pr_ref = pr.pr_ref.clone();
     let mut content = column()
-        .gap_1()
+        .gap_2()
         .border_l_1()
         .border_color(p.border)
         .pl_3()
-        .py_2()
         .child(
             div()
                 .flex()
@@ -991,15 +1149,16 @@ fn thread(
             &c.id,
             &c.author,
             if c.is_pending {
-                t("drafted", "Черновик")
+                t("Draft comment", "Черновик")
             } else if j == 0 {
-                t("commented on code", "Комментарий к коду")
+                t("Code comment", "Комментарий к коду")
             } else {
-                t("replied", "Ответ")
+                t("Reply", "Ответ")
             },
             c.created_at,
             c.url.as_deref(),
             &c.body,
+            description,
             p,
             font,
             window,

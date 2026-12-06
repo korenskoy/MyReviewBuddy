@@ -64,8 +64,8 @@ fn renders_a_batch_of_24_images_and_reads_each_only_once(app: &mut gpui::TestApp
             div().children((0..24).flat_map(|i| {
                 let src = format!("shots/{i}.png");
                 [
-                    self.0.image(&src, "Screenshot", Some(150)),
-                    self.0.image(&src, "", Some(100)),
+                    self.0.image(&src, "Screenshot", Some(150), None),
+                    self.0.image(&src, "", Some(100), None),
                 ]
             }))
         }

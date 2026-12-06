@@ -1,9 +1,12 @@
 use std::sync::mpsc::Receiver;
 
-use gpui::{px, size, Entity, Modifiers, TestAppContext, VisualTestContext};
+use gpui::{
+    px, size, Entity, KeyBinding, KeyUpEvent, Keystroke, Modifiers, TestAppContext, VisualTestContext,
+};
 use review_buddy_core::language::{InterfaceLanguage, Language};
 use review_buddy_core::models::{
-    CheckState, MergeCheck, MergeMethod, PRMergeStatus, ReviewComment, ReviewThread,
+    CheckState, ConversationComment, ConversationReview, MergeCheck, MergeMethod, PRConversation,
+    PRMergeStatus, ReviewComment, ReviewThread,
 };
 
 use crate::{
@@ -51,6 +54,16 @@ fn click(cx: &mut VisualTestContext, id: &'static str) {
     assert!(bounds.right() <= width, "{id} overflows {width:?}: {bounds:?}");
     cx.simulate_mouse_move(bounds.center(), None, Modifiers::none());
     cx.simulate_click(bounds.center(), Modifiers::none());
+    cx.run_until_parked();
+}
+
+fn press_enter(cx: &mut VisualTestContext) {
+    draw(cx);
+    cx.simulate_keystrokes("enter");
+    // GPUI activates focused links and buttons on key release.
+    cx.simulate_event(KeyUpEvent {
+        keystroke: Keystroke::parse("enter").unwrap(),
+    });
     cx.run_until_parked();
 }
 
@@ -244,6 +257,186 @@ fn russian_overview_checks_keep_links_and_merge_guards(cx: &mut TestAppContext) 
     exercise_overview(cx, InterfaceLanguage::Russian);
 }
 
+#[gpui::test]
+fn overview_separates_events_and_prioritizes_checks(cx: &mut TestAppContext) {
+    exercise_overview_layout(cx, InterfaceLanguage::English);
+}
+
+#[gpui::test]
+fn russian_overview_keeps_check_columns_and_event_links_at_400_points(cx: &mut TestAppContext) {
+    exercise_overview_layout(cx, InterfaceLanguage::Russian);
+}
+
+fn exercise_overview_layout(cx: &mut TestAppContext, language: InterfaceLanguage) {
+    const CI: &str = "https://example.test/ci/";
+    const REVIEW: &str = "https://example.test/pr/review";
+    let mut fixture = Harness::with(Opts {
+        threads_every: 0,
+        ..Default::default()
+    });
+    fixture
+        .services
+        .update_settings(|settings| settings.interface_language = language);
+    fixture.demo.set_detail(|detail| {
+        detail.body.clear();
+        detail.viewer_can_push = false;
+        let mut status = PRMergeStatus::new("MERGEABLE", "BLOCKED");
+        status.check_state = CheckState::Pending;
+        status.checks_total = 10;
+        status.checks = [
+            ("A success", "SUCCESS", "pass"),
+            ("A preview", "SKIPPED", "skip"),
+            ("A new state", "UNKNOWN", "unknown"),
+            ("Z test plan", "PENDING", "wait"),
+            ("Z workflow / macOS regression suite with additional feature coverage", "ACTION_REQUIRED", "fail"),
+            ("A lint report", "NEUTRAL", "neutral"),
+            ("Z deferred suite", "PENDING", "wait2"),
+        ]
+        .into_iter()
+        .map(|(name, state, link)| MergeCheck {
+            name: name.into(),
+            app: Some("Synthetic GitHub Actions".into()),
+            state: state.into(),
+            url: Some(format!("{CI}{link}")),
+        })
+        .collect();
+        detail.status = Some(status);
+        let date = chrono::DateTime::from_timestamp(1_750_000_000, 0).unwrap();
+        detail.conversation = Some(PRConversation {
+            comments: vec![
+                ConversationComment {
+                    id: "human".into(),
+                    author: "jamie".into(),
+                    author_avatar_url: None,
+                    body: "I updated the example and ran the unit tests.".into(),
+                    created_at: date + chrono::Duration::minutes(2),
+                    url: None,
+                },
+                ConversationComment {
+                    id: "machine".into(),
+                    author: "example-report[bot]".into(),
+                    author_avatar_url: None,
+                    body: concat!(
+                        "<span aria-hidden=\"true\">✅</span> **The example report is ready.**\n\n",
+                        "| Item | Link |\n| --- | --- |\n",
+                        "| Preview | <details><summary>More about preview</summary>Additional text</details> |\n\n",
+                        "The next event belongs to a different person.",
+                    ).into(),
+                    created_at: date,
+                    url: Some("https://example.test/pr/bot".into()),
+                },
+            ],
+            reviews: vec![ConversationReview {
+                id: "review".into(),
+                author: "kai".into(),
+                author_avatar_url: None,
+                state: "CHANGES_REQUESTED".into(),
+                body: String::new(),
+                submitted_at: date + chrono::Duration::minutes(1),
+                url: Some(REVIEW.into()),
+            }],
+            ..Default::default()
+        });
+    });
+    fixture.load();
+    fixture.s().show_overview = true;
+    cx.update(|app| {
+        app.bind_keys([KeyBinding::new("tab", super::super::shell::NextFocus, None)]);
+    });
+    let opened = cx.clone();
+    let (root, cx, _jobs, _wake) = show(cx, &mut fixture);
+    cx.simulate_resize(size(px(400.), px(1300.)));
+    draw(cx);
+    assert!(cx.debug_bounds("overview-checks-partial").is_some());
+    assert!(cx.debug_bounds("overview-check-row-0").is_some());
+    assert!(cx.debug_bounds("overview-check-row-1").is_some());
+    assert!(cx.debug_bounds("overview-check-row-2").is_none());
+    let collapsed_timeline = cx.debug_bounds("overview-event-machine").unwrap();
+    click(cx, "overview-conversation");
+    cx.simulate_keystrokes("tab tab");
+    press_enter(cx);
+    root.read_with(cx, |root, _| assert!(root.overview.checks));
+    draw(cx);
+    cx.simulate_keystrokes("tab");
+    press_enter(cx);
+    assert_eq!(opened.opened_url().unwrap(), format!("{CI}fail"));
+
+    for width in [400., 1120.] {
+        cx.simulate_resize(size(px(width), px(1300.)));
+        draw(cx);
+        if width == 400. {
+            assert!(
+                cx.debug_bounds("overview-event-machine").unwrap().top() > collapsed_timeline.top()
+            );
+        }
+        let author = cx.debug_bounds("overview-author-machine").unwrap();
+        assert!(author.size.width >= px(100.) && author.size.height <= px(24.), "{author:?}");
+        let mut prior = None;
+        let status_x = cx.debug_bounds("overview-check-status-0").unwrap().left();
+        let details_x = cx.debug_bounds("overview-check-details-0").unwrap().left();
+        for (row, status, details) in [
+            (
+                "overview-check-row-0",
+                "overview-check-status-0",
+                "overview-check-details-0",
+            ),
+            (
+                "overview-check-row-1",
+                "overview-check-status-1",
+                "overview-check-details-1",
+            ),
+            (
+                "overview-check-row-6",
+                "overview-check-status-6",
+                "overview-check-details-6",
+            ),
+        ] {
+            let row = cx.debug_bounds(row).unwrap();
+            let status = cx.debug_bounds(status).unwrap();
+            let details = cx.debug_bounds(details).unwrap();
+            assert_eq!(status.left(), status_x);
+            assert_eq!(details.left(), details_x);
+            assert!(status.right() < details.left() && details.right() <= row.right());
+            assert!(row.right() <= px(width));
+            if let Some(bottom) = prior {
+                assert!(bottom <= row.top());
+            }
+            prior = Some(row.bottom());
+        }
+    }
+
+    for (id, suffix) in [
+        ("overview-check-details-1", "wait2"),
+        ("overview-check-details-2", "wait"),
+        ("overview-check-details-3", "pass"),
+        ("overview-check-details-4", "neutral"),
+        ("overview-check-details-5", "skip"),
+        ("overview-check-details-6", "unknown"),
+    ] {
+        click(cx, id);
+        assert_eq!(opened.opened_url().unwrap(), format!("{CI}{suffix}"));
+    }
+    click(cx, "overview-checks");
+    root.read_with(cx, |root, _| assert!(!root.overview.checks));
+    cx.simulate_resize(size(px(400.), px(1300.)));
+    draw(cx);
+    let bot = cx.debug_bounds("overview-event-machine").unwrap();
+    let review = cx.debug_bounds("overview-event-review").unwrap();
+    let human = cx.debug_bounds("overview-event-human").unwrap();
+    assert_eq!(bot, collapsed_timeline);
+    assert!(bot.bottom() < review.top() && review.bottom() < human.top());
+    assert!(bot.size.height > review.size.height);
+    assert_eq!(bot.left(), human.left());
+    assert_eq!(bot.right(), human.right());
+    assert!(bot.right() <= px(400.));
+    click(cx, "markdown-details-More about preview");
+    let expanded_bot = cx.debug_bounds("overview-event-machine").unwrap();
+    assert!(expanded_bot.bottom() > bot.bottom());
+    assert!(expanded_bot.bottom() < cx.debug_bounds("overview-event-review").unwrap().top());
+    click(cx, "overview-event-link-review");
+    assert_eq!(opened.opened_url().as_deref(), Some(REVIEW));
+}
+
 fn exercise_overview(cx: &mut TestAppContext, language: InterfaceLanguage) {
     let mut fixture = Harness::with(Opts {
         threads_every: 0,
@@ -258,13 +451,21 @@ fn exercise_overview(cx: &mut TestAppContext, language: InterfaceLanguage) {
         status.viewer_can_merge_as_admin = Some(false);
         status.allowed_merge_methods = Some(vec![MergeMethod::Squash]);
         status.check_state = CheckState::Failure;
-        status.checks_total = 2;
-        status.checks = vec![MergeCheck {
-            name: "CI".into(),
-            app: Some("Build".into()),
-            state: "FAILURE".into(),
-            url: Some("https://example.test/ci".into()),
-        }];
+        status.checks_total = 3;
+        status.checks = vec![
+            MergeCheck {
+                name: "CI".into(),
+                app: Some("Build".into()),
+                state: "FAILURE".into(),
+                url: Some("https://example.test/ci".into()),
+            },
+            MergeCheck {
+                name: "Optional lint".into(),
+                app: None,
+                state: "NEUTRAL".into(),
+                url: None,
+            },
+        ];
         detail.status = Some(status);
     });
     fixture.load();

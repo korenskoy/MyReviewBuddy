@@ -6,7 +6,7 @@ edition.workspace = true
 [features]
 default = ["gpui-ui"]
 egui-ui = ["dep:eframe", "dep:egui", "dep:fontdb", "dep:image", "dep:png", "dep:skrifa"]
-gpui-ui = ["dep:gpui", "dep:async-channel", "dep:fontdb", "dep:image", "dep:skrifa", "dep:tempfile", "dep:unicode-segmentation"]
+gpui-ui = ["dep:gpui", "dep:async-channel", "dep:fontdb", "dep:image", "dep:skrifa", "dep:tempfile", "dep:unicode-segmentation", "dep:objc2", "dep:objc2-app-kit", "dep:objc2-foundation"]
 gpui-test-support = ["gpui-ui", "gpui/test-support"]
 
 [dependencies]
@@ -27,3 +27,11 @@ ureq = "2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 core-foundation = "0.9.4"
+objc2 = { version = "0.6", optional = true }
+objc2-foundation = { version = "0.3", default-features = false, features = ["NSData"], optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies.objc2-app-kit]
+version = "0.3"
+default-features = false
+features = ["NSApplication", "NSBitmapImageRep", "NSColor", "NSColorSpace", "NSImage", "NSImageRep", "NSResponder", "objc2-core-foundation"]
+optional = true
