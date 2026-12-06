@@ -5752,6 +5752,7 @@ dependencies = [
  "dirs 7.0.0",
  "serde",
  "serde_json",
+ "serde_json_lenient",
  "sys-locale",
  "ureq",
  "uuid",

@@ -2,6 +2,7 @@ pub(crate) mod ai;
 pub(crate) mod commands;
 pub(crate) mod controls;
 mod diff_geometry;
+mod diff_theme;
 pub(crate) mod discuss;
 pub(crate) mod files_changed;
 mod files_tree;

@@ -474,6 +474,7 @@ pub(crate) fn render(
     let p = Palette::for_window(window);
     let settings = state.services.settings();
     let typography = CodeTypography::from_settings(&settings, window);
+    let theme = super::diff_theme::DiffTheme::from_settings(&settings, p);
     let Some(store) = state.current_pr_mut() else {
         return div().into_any_element();
     };
@@ -515,7 +516,7 @@ pub(crate) fn render(
                     return div().into_any_element();
                 };
                 let tip = tip.as_ref().filter(|tip| tip.row == r);
-                diff_rows::render(root, r, &typography, tip, p, window, cx)
+                diff_rows::render(root, r, &typography, tip, p, &theme, window, cx)
             }),
         )
         .size_full();

@@ -1,6 +1,6 @@
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    canvas, div, fill, point, px, rgb, size, AnyElement, AppContext, Bounds, ClipboardItem,
+    canvas, div, fill, point, px, size, AnyElement, AppContext, Bounds, ClipboardItem,
     Context, CursorStyle, Div, FontWeight, InteractiveElement, IntoElement, ListOffset, ListState,
     MouseButton, ParentElement, Pixels, SharedString, StatefulInteractiveElement, Styled, TextRun,
     Window, WindowAppearance,
@@ -22,6 +22,7 @@ use super::{selection_bar::Tip, visible_file, CodeTypography, ReviewBuddyWindow}
 use crate::gpui_ui::{
     controls::{button, checkbox, ButtonKind, Palette, Tooltip},
     diff_geometry::{line_number, DisplayLine},
+    diff_theme::{change_markers, DiffTheme, LineColors},
     i18n::{is_russian, plural, t},
 };
 
@@ -131,12 +132,14 @@ fn pointer_drag(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn render(
     root: &mut ReviewBuddyWindow,
     ix: usize,
     ty: &CodeTypography,
     tip: Option<&Tip>,
     p: Palette,
+    theme: &DiffTheme,
     window: &mut Window,
     cx: &mut Context<ReviewBuddyWindow>,
 ) -> AnyElement {
@@ -292,8 +295,7 @@ pub(super) fn render(
                     root.files.pan,
                     root.files.number_digits,
                     ty,
-                    p,
-                    dark,
+                    theme,
                     widest,
                     window,
                     cx,
@@ -304,7 +306,7 @@ pub(super) fn render(
                 base.child(lane(DiffSide::Left, &mut widest)).child(
                     lane(DiffSide::Right, &mut widest)
                         .border_l_1()
-                        .border_color(p.border),
+                        .border_color(theme.divider),
                 )
             } else {
                 let side = if right.is_some() {
@@ -510,8 +512,7 @@ fn change_stats(
     dark: bool,
     compact: bool,
 ) -> impl IntoElement {
-    let green = line_colors(LineKind::Addition, p, dark).2;
-    let red = line_colors(LineKind::Deletion, p, dark).2;
+    let (green, red) = change_markers(dark);
     let total = added + removed;
     let green_blocks = match (added, removed) {
         (0, _) => 0,
@@ -590,21 +591,18 @@ fn code_lane(
     pan: Pixels,
     digits: usize,
     ty: &CodeTypography,
-    p: Palette,
-    dark: bool,
+    theme: &DiffTheme,
     widest: &mut Pixels,
     window: &Window,
     cx: &Context<ReviewBuddyWindow>,
 ) -> gpui::Stateful<Div> {
-    let colors = line_colors(kind, p, dark);
+    let colors = theme.line(kind);
     let bg = if matches!(selection, Some(None)) {
-        gpui::Rgba {
-            a: 0.23,
-            ..p.accent
-        }
+        theme.selected_line(colors)
     } else {
-        colors.0
+        colors.background
     };
+    let accent = theme.accent;
     let mut lane = div()
         .id(("lane", usize::from(side == DiffSide::Right)))
         .flex_1()
@@ -630,14 +628,14 @@ fn code_lane(
             .flex_shrink_0()
             .pr_1()
             .text_right()
-            .text_color(p.muted)
+            .text_color(theme.gutter)
             .child(number.map(|n| n.to_string()).unwrap_or_default())
             .when(number.is_some(), |d| {
                 d.cursor_pointer()
                     .hover(move |d| {
                         d.bg(gpui::Rgba {
                             a: 0.18,
-                            ..p.accent
+                            ..accent
                         })
                     })
                     .on_mouse_down(
@@ -668,7 +666,7 @@ fn code_lane(
             .w(ty.size * 1.4)
             .flex_shrink_0()
             .text_center()
-            .text_color(colors.2)
+            .text_color(colors.sign)
             .child(sign),
     );
     if text.is_empty() && target.number(side).is_none() {
@@ -684,9 +682,8 @@ fn code_lane(
         emphasis,
         selection.clone(),
         ty,
-        p,
-        colors.1,
-        dark,
+        colors,
+        accent,
     );
     let shaped = window
         .text_system()
@@ -773,9 +770,8 @@ fn text_runs(
     emphasis: Option<&Range<usize>>,
     selection: Option<Range<usize>>,
     ty: &CodeTypography,
-    p: Palette,
-    emphasis_color: gpui::Rgba,
-    dark: bool,
+    colors: &LineColors,
+    accent: gpui::Rgba,
 ) -> Vec<TextRun> {
     let clamp = |byte| clamp_column(source, byte);
     let selection = selection.map(|r| clamp(r.start)..clamp(r.end));
@@ -799,19 +795,19 @@ fn text_runs(
             let color = tokens
                 .get(token)
                 .filter(|t| t.range().contains(&a))
-                .map_or(p.text, |t| syntax(t.kind, p, dark));
+                .map_or_else(|| colors.token(TokenKind::Plain), |t| colors.token(t.kind));
             let bg = if selection.as_ref().is_some_and(|r| r.contains(&a)) {
                 Some(
                     gpui::Rgba {
                         a: 0.35,
-                        ..p.accent
+                        ..accent
                     }
                     .into(),
                 )
             } else {
                 emphasis
                     .filter(|r| r.contains(&a))
-                    .map(|_| emphasis_color.into())
+                    .map(|_| colors.emphasis.into())
             };
             TextRun {
                 len: display.display_byte(b) - display.display_byte(a),
@@ -831,37 +827,6 @@ fn clamp_column(source: &str, byte: usize) -> usize {
         byte -= 1;
     }
     byte
-}
-
-fn line_colors(kind: LineKind, p: Palette, dark: bool) -> (gpui::Rgba, gpui::Rgba, gpui::Rgba) {
-    let (bg, accent) = match (kind, dark) {
-        (LineKind::Addition, true) => (0x142a24, 0x7ac99a),
-        (LineKind::Addition, false) => (0xe8f5ed, 0x20653d),
-        (LineKind::Deletion, true) => (0x312123, 0xef9fa6),
-        (LineKind::Deletion, false) => (0xffeeee, 0x982e35),
-        _ => return (p.bg, p.bg, p.muted),
-    };
-    (
-        rgb(bg),
-        gpui::Rgba {
-            a: 0.22,
-            ..rgb(accent)
-        },
-        rgb(accent),
-    )
-}
-
-fn syntax(kind: TokenKind, p: Palette, dark: bool) -> gpui::Rgba {
-    use TokenKind::*;
-    match kind {
-        Plain => p.text,
-        Comment => p.muted,
-        Keyword | Attribute => rgb(if dark { 0xccb2f3 } else { 0x713b95 }),
-        Type | Tag => rgb(if dark { 0x86c7ed } else { 0x125583 }),
-        String => rgb(if dark { 0xa2d3b2 } else { 0x216146 }),
-        Number | Constant => rgb(if dark { 0xe9b38e } else { 0x874719 }),
-        Function | Property => rgb(if dark { 0xe5cc92 } else { 0x685019 }),
-    }
 }
 
 pub(super) fn scrollbar(

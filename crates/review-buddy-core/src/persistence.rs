@@ -4,6 +4,7 @@
 
 use crate::ai::{Action, Profile};
 use crate::diff::layout::DiffViewMode;
+use crate::highlight::theme::{ImportedTheme, ThemeChoice, MAX_IMPORTED_THEMES};
 use crate::language::{AiResponseLanguage, InterfaceLanguage, Language};
 use crate::models::{AISummary, CodeAnchor, DiscussThread, FixRequest, FixStatus, PRRef, PreReviewResult, ReviewEvent, ReviewRevision};
 use serde::de::DeserializeOwned;
@@ -45,6 +46,9 @@ pub struct AppSettings {
     pub code_font_face: Option<String>,
     pub code_font_style: Option<String>,
     pub code_line_height: f64,
+    pub diff_theme: ThemeChoice,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub imported_diff_themes: Vec<ImportedTheme>,
     pub hide_whitespace: bool,
 }
 
@@ -67,6 +71,8 @@ impl Default for AppSettings {
             code_font_face: None,
             code_font_style: None,
             code_line_height: 1.65,
+            diff_theme: ThemeChoice::Default,
+            imported_diff_themes: Vec::new(),
             hide_whitespace: false,
         }
     }
@@ -125,6 +131,9 @@ impl AppSettings {
             code_font_face: field::<Option<String>>(obj, "codeFontFace", None).filter(|s| !s.trim().is_empty()),
             code_font_style: field::<Option<String>>(obj, "codeFontStyle", None).filter(|s| !s.trim().is_empty()),
             code_line_height: bounded_number(field(obj, "codeLineHeight", d.code_line_height), CODE_LINE_HEIGHT_RANGE, d.code_line_height),
+            diff_theme: field(obj, "diffTheme", d.diff_theme),
+            imported_diff_themes: field::<Vec<ImportedTheme>>(obj, "importedDiffThemes", Vec::new())
+                .into_iter().take(MAX_IMPORTED_THEMES).collect(),
             hide_whitespace: field(obj, "hideWhitespace", d.hide_whitespace),
         })
     }

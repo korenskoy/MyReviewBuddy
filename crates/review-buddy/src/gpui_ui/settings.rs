@@ -28,6 +28,8 @@ use super::{
 pub(crate) mod font;
 #[path = "settings_input.rs"]
 mod input;
+#[path = "settings_theme.rs"]
+mod theme;
 use font::{Catalog, CodeTypography, SYSTEM};
 use input::{choices, command, note, row, section, Choice, Cx, OpenChoice};
 
@@ -69,6 +71,7 @@ pub(crate) struct SettingsView {
     new_repo: Option<Field>,
     repo_error: Option<RepoError>,
     clone_edit: Option<CloneEdit>,
+    theme_import_notice: Option<theme::Notice>,
     #[cfg(all(test, feature = "gpui-test-support"))]
     choice_captions: HashMap<SharedString, SharedString>,
 }
@@ -100,6 +103,7 @@ impl SettingsView {
             new_repo: None,
             repo_error: None,
             clone_edit: None,
+            theme_import_notice: None,
             #[cfg(all(test, feature = "gpui-test-support"))]
             choice_captions: HashMap::new(),
         }
@@ -346,8 +350,8 @@ fn review_tab(
             ),
         )
         .into_any_element(),
-        code_sample(typography, p).into_any_element(),
     ];
+    font_rows.extend(theme::rows(view, s, typography, p, cx));
     if let Some(limit) = limit {
         font_rows.push(note(limit.message(), p).into_any_element());
     } else if catalog.styles(family).any(|style| {
@@ -376,7 +380,7 @@ fn review_tab(
                 ), p).into_any_element(),
             ],
         ))
-        .child(section(t("Code font", "Шрифт кода"), p, font_rows))
+        .child(section(t("Code", "Код"), p, font_rows))
         .child(section(
             t("Automation", "Автоматизация"),
             p,
@@ -526,33 +530,6 @@ fn language_choices<T: Copy + PartialEq + 'static, const N: usize>(
         cx,
         move |root, value, _| root.state.update_settings(|s| edit(s, value)),
     )
-}
-
-fn code_sample(typography: CodeTypography, p: Palette) -> impl IntoElement {
-    div()
-        .id("code-font-sample")
-        .flex()
-        .flex_col()
-        .flex_shrink_0()
-        .overflow_hidden()
-        .mt_1()
-        .px_3()
-        .py_2()
-        .bg(p.bg)
-        .border_1()
-        .border_color(p.border)
-        .rounded_md()
-        .font(typography.font)
-        .text_size(typography.size)
-        .line_height(typography.row_height)
-        .children(
-            ["let rows = lines.iter();", "// Review the diff"].map(|line| {
-                div()
-                    .h(typography.row_height)
-                    .whitespace_nowrap()
-                    .child(line)
-            }),
-        )
 }
 
 fn toggle(
@@ -1813,6 +1790,51 @@ mod tests {
                     _observe: observe,
                 }
             })
+        }
+
+        #[gpui::test]
+        fn diff_theme_picker_imports_selects_and_removes_without_a_restart(cx: &mut TestAppContext) {
+            use review_buddy_core::highlight::theme::ThemeChoice;
+
+            let tmp = tempfile::tempdir().unwrap();
+            let fixture = Harness::with(Opts { root: Some(tmp.path().to_owned()), ..Opts::default() });
+            let file = tmp.path().join("custom.jsonc");
+            std::fs::write(&file, r##"{
+                "name": "Custom Test",
+                "colors": {"editor.background": "#223344"},
+                "tokenColors": [{"scope": "keyword", "settings": {"foreground": "#ffeeaa"}}],
+            }"##).unwrap();
+            let bad = tmp.path().join("bad.json");
+            std::fs::write(&bad, "{}").unwrap();
+            let (scene, cx) = attach(cx, &fixture);
+            let root = scene.read_with(cx, |s, _| s.root.clone());
+            cx.simulate_resize(size(px(800.), px(900.)));
+
+            click(cx, "diff-syntax-theme");
+            click(cx, "diff-syntax-theme-option-3");
+            assert_eq!(fixture.services.settings().diff_theme, ThemeChoice::Dracula);
+            assert!(cx.debug_bounds("diff-theme-preview").is_some());
+
+            let import = |path, cx: &mut VisualTestContext| {
+                root.update(cx, |_, cx| {
+                    cx.spawn(async move |root, cx| theme::load_path(path, root, cx).await).detach();
+                });
+                cx.run_until_parked();
+                draw(cx);
+            };
+            import(file, cx);
+            assert_eq!(fixture.services.settings().diff_theme, ThemeChoice::Imported(0));
+            root.read_with(cx, |root, _| {
+                assert_eq!(root.settings.choice_captions["diff-syntax-theme"], "Custom Test");
+            });
+            import(bad, cx);
+            assert_eq!(fixture.services.settings().diff_theme, ThemeChoice::Imported(0));
+            root.read_with(cx, |root, _| assert!(root.settings.theme_import_notice.is_some()));
+
+            click(cx, "remove-diff-theme");
+            let settings = fixture.services.settings();
+            assert_eq!(settings.diff_theme, ThemeChoice::Default);
+            assert!(settings.imported_diff_themes.is_empty());
         }
 
         #[gpui::test]

@@ -36,7 +36,7 @@ impl Palette {
         )))
     }
 
-    fn new(dark: bool) -> Self {
+    pub(super) fn new(dark: bool) -> Self {
         let [bg, panel, text, muted, border, accent, danger, hover, selected, primary] = if dark {
             [
                 0x1e1f22, 0x26272b, 0xe9e9eb, 0xb0b1b8, 0x484a50, 0x83b6ff, 0xff9297, 0x393c44,
