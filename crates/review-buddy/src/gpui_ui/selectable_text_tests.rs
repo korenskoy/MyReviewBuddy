@@ -352,7 +352,12 @@ fn pr_markdown_layout_selection_and_media_are_shared_between_surfaces(cx: &mut T
     detail.base_oid = "b".repeat(40);
     detail.head_oid = "c".repeat(40);
     detail.head_repo_name_with_owner = Some("demo/synthetic".into());
-    let source = include_str!("fixtures/pr-render-qa.md")
+    const LONG_LABEL: &str = concat!(
+        "See the full route and how it changes between the initial screen and the final one. ",
+        "This description stays readable when the pane gets narrower than the text. ",
+        "Each step explains what the reviewer should expect to see in the desktop app."
+    );
+    let mut source = include_str!("fixtures/pr-render-qa.md")
         .replace("See #42 for background.", "#42 has background.")
         .replace(
             "## Before and after",
@@ -366,6 +371,9 @@ fn pr_markdown_layout_selection_and_media_are_shared_between_surfaces(cx: &mut T
             "</details>",
             "\n![Hidden screenshot](hidden.png)\n\n</details>",
         );
+    source.push_str(&format!(
+        "\n\n<details><summary>{LONG_LABEL}</summary>More route notes</details>\n"
+    ));
     detail.body = source.clone();
     let spare = AppState::new(fixture.services.clone(), fixture.app.spawner.clone());
     let app = std::mem::replace(&mut fixture.app, spare);
@@ -436,16 +444,44 @@ fn pr_markdown_layout_selection_and_media_are_shared_between_surfaces(cx: &mut T
 
     let toggle = "markdown-details-Details of the route";
     let details_block = "markdown-block-[8]";
-    let collapsed_height = bounds(cx, details_block).size.height;
-    click(cx, toggle);
-    draw(cx);
-    assert!(bounds(cx, details_block).size.height > collapsed_height);
-    assert!(cx
-        .debug_bounds("markdown-loaded-Hidden screenshot")
-        .is_some());
-    assert_eq!(fake.markdown_image_paths.lock().unwrap().len(), 5);
-    click(cx, toggle);
-    assert_eq!(bounds(cx, details_block).size.height, collapsed_height);
+    let label_id = "markdown-details-label-Details of the route";
+    let long_label_id = format!("markdown-details-label-{LONG_LABEL}");
+    for width in [1200., 600.] {
+        cx.simulate_resize(size(px(width), px(1300.)));
+        draw(cx);
+        let check_layout = |cx: &mut VisualTestContext| {
+            let row = bounds(cx, toggle);
+            let label = bounds(cx, label_id);
+            assert!(
+                label.size.width > px(140.) && label.size.height <= px(24.),
+                "{width}: {label:?}"
+            );
+            assert!(row.left() < label.left() && label.right() <= row.right());
+            assert!(label.bottom() <= row.bottom());
+
+            let details = bounds(cx, details_block);
+            let long_label = bounds(cx, &long_label_id);
+            assert!(details.bottom() <= long_label.top());
+            if width == 600. {
+                assert!(long_label.size.height > label.size.height);
+                assert!(long_label.size.height <= label.size.height * 5.);
+            }
+            assert!(long_label.bottom() < bounds(cx, "overview-checks").top());
+        };
+
+        check_layout(cx);
+        let collapsed_height = bounds(cx, details_block).size.height;
+        click(cx, toggle);
+        draw(cx);
+        check_layout(cx);
+        assert!(bounds(cx, details_block).size.height > collapsed_height);
+        assert!(cx
+            .debug_bounds("markdown-loaded-Hidden screenshot")
+            .is_some());
+        assert_eq!(fake.markdown_image_paths.lock().unwrap().len(), 5);
+        click(cx, toggle);
+        assert_eq!(bounds(cx, details_block).size.height, collapsed_height);
+    }
 
     click(cx, "files-tab");
     cx.simulate_resize(size(px(525.), px(1050.)));

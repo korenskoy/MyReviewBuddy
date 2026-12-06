@@ -350,6 +350,8 @@ impl Renderer<'_> {
         let control = div()
             .id("markdown-details-toggle")
             .debug_selector(|| format!("markdown-details-{summary}"))
+            .w_full()
+            .min_w_0()
             .flex()
             .items_start()
             .gap(px(5.))
@@ -358,10 +360,19 @@ impl Renderer<'_> {
                 div()
                     .w(px(12.))
                     .flex_none()
+                    .whitespace_nowrap()
                     .text_color(p.muted)
                     .child(if open { "▾" } else { "▸" }),
             )
-            .child(div().min_w_0().child(Inline::parse(summary, None).text))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .debug_selector(|| format!("markdown-details-label-{summary}"))
+                    .child(Inline::parse(summary, None).text),
+            )
             .when_some(disclosures, |button, state| {
                 button
                     .tab_index(0)
