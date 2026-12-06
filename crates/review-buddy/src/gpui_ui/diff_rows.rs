@@ -20,7 +20,7 @@ use std::{cell::Cell, ops::Range, rc::Rc};
 
 use super::{selection_bar::Tip, visible_file, CodeTypography, ReviewBuddyWindow};
 use crate::gpui_ui::{
-    controls::{button, ButtonKind, Palette, Tooltip},
+    controls::{button, checkbox, ButtonKind, Palette, Tooltip},
     diff_geometry::{line_number, DisplayLine},
     i18n::{is_russian, plural, t},
 };
@@ -410,19 +410,13 @@ pub(super) fn render(
                         .child(format!("{open} {threads}"))
                 }))
                 .child(
-                    file_button(
-                        "view-file",
-                        if mark {
-                            t("☑ Viewed", "☑ Просмотрено")
-                        } else {
-                            t("☐ Viewed", "☐ Просмотрено")
-                        },
+                    on_file_click(
+                        checkbox("view-file", t("Viewed", "Просмотрено"), mark, p)
+                            .debug_selector(|| "view-file".into()),
                         &path,
-                        p,
                         |s, f| s.toggle_viewed(f),
                         cx,
-                    )
-                    .debug_selector(|| "view-file".into()),
+                    ),
                 )
                 .into_any_element()
         }
@@ -555,20 +549,31 @@ fn file_button(
     update: impl Fn(&mut crate::pr_store::PRStore, usize) + 'static,
     cx: &Context<ReviewBuddyWindow>,
 ) -> gpui::Stateful<Div> {
+    on_file_click(
+        button(id, label, ButtonKind::Normal, p).h(px(23.)),
+        path,
+        update,
+        cx,
+    )
+}
+
+fn on_file_click(
+    control: gpui::Stateful<Div>,
+    path: &SharedString,
+    update: impl Fn(&mut crate::pr_store::PRStore, usize) + 'static,
+    cx: &Context<ReviewBuddyWindow>,
+) -> gpui::Stateful<Div> {
     let path = path.clone();
-    button(id, label, ButtonKind::Normal, p)
-        .flex_shrink_0()
-        .h(px(23.))
-        .on_click(cx.listener(move |root, _, _, cx| {
-            let Some(file) = visible_file(root, &path) else {
-                return;
-            };
-            if let Some(store) = root.state.current_pr_mut() {
-                root.files.report_position(store);
-                update(store, file);
-            }
-            cx.notify();
-        }))
+    control.on_click(cx.listener(move |root, _, _, cx| {
+        let Some(file) = visible_file(root, &path) else {
+            return;
+        };
+        if let Some(store) = root.state.current_pr_mut() {
+            root.files.report_position(store);
+            update(store, file);
+        }
+        cx.notify();
+    }))
 }
 
 #[allow(clippy::too_many_arguments)]

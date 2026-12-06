@@ -3,7 +3,7 @@ use review_buddy_core::{ai::Action, diff::layout::DiffViewMode, PRDetail};
 
 use super::{ButtonKind, Palette, ReviewBuddyWindow};
 use crate::gpui_ui::{
-    controls::button,
+    controls::{button, icon, Icon},
     i18n::{plural, t},
     settings::font::CodeTypography,
 };
@@ -49,6 +49,10 @@ fn quiet(
     active: bool,
     p: Palette,
 ) -> Stateful<Div> {
+    quiet_control(id, active, p).child(label.into())
+}
+
+fn quiet_control(id: &'static str, active: bool, p: Palette) -> Stateful<Div> {
     div()
         .id(id)
         .debug_selector(move || id.into())
@@ -68,7 +72,19 @@ fn quiet(
         .when(active, |d| d.bg(p.selected))
         .hover(move |d| d.bg(p.hover))
         .focus(move |d| d.border_color(p.accent))
-        .child(label.into())
+}
+
+fn disclosure(
+    id: &'static str,
+    mark: Icon,
+    label: &'static str,
+    open: bool,
+    p: Palette,
+) -> Stateful<Div> {
+    quiet_control(id, open, p)
+        .gap(px(5.))
+        .child(icon(mark, if open { p.accent } else { p.muted }))
+        .child(label)
 }
 
 impl ReviewBuddyWindow {
@@ -352,13 +368,10 @@ impl ReviewBuddyWindow {
             .gap_1()
             .when(!detail.body.trim().is_empty(), |row| {
                 row.child(
-                    quiet(
+                    disclosure(
                         "pr-description",
-                        if self.description_open {
-                            t("▾ Description", "▾ Описание")
-                        } else {
-                            t("▸ Description", "▸ Описание")
-                        },
+                        Icon::Description,
+                        t("Description", "Описание"),
                         self.description_open,
                         p,
                     )
@@ -369,13 +382,10 @@ impl ReviewBuddyWindow {
                 )
             })
             .child(
-                quiet(
+                disclosure(
                     "ai-summary-tab",
-                    if summary_open {
-                        t("▾ AI summary", "▾ Сводка AI")
-                    } else {
-                        t("▸ AI summary", "▸ Сводка AI")
-                    },
+                    Icon::Summary,
+                    t("AI summary", "Сводка AI"),
                     summary_open,
                     p,
                 )

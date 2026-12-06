@@ -446,9 +446,13 @@ fn shell_summary_keeps_live_diff_filters_and_keyboard_focus(cx: &mut TestAppCont
     assert!(cx.debug_bounds("ai-panel").is_none());
     assert!(fixture.one_shot.configs().is_empty());
 
+    let description_button = cx.debug_bounds("pr-description").unwrap();
+    let summary_button = cx.debug_bounds("ai-summary-tab").unwrap();
     click(cx, "pr-description");
     click(cx, "ai-summary-tab");
     draw(cx);
+    assert_eq!(cx.debug_bounds("pr-description"), Some(description_button));
+    assert_eq!(cx.debug_bounds("ai-summary-tab"), Some(summary_button));
     let diff = cx.debug_bounds("diff-pane").unwrap();
     assert!(diff.size.height > original_diff.size.height / 2.);
     assert!(diff.origin.y > original_diff.origin.y);

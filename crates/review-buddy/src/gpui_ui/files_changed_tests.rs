@@ -1,6 +1,6 @@
 use gpui::{
-    point, px, size, Entity, Modifiers, MouseButton, Pixels, Point, ScrollDelta, ScrollWheelEvent,
-    TestAppContext, VisualTestContext,
+    point, px, size, Entity, KeyUpEvent, Keystroke, Modifiers, MouseButton, Pixels, Point,
+    ScrollDelta, ScrollWheelEvent, TestAppContext, VisualTestContext,
 };
 use review_buddy_core::{
     diff::layout::{DiffViewMode, RowKind},
@@ -91,6 +91,37 @@ fn russian_files_controls_fit_and_search_keeps_focus(cx: &mut TestAppContext) {
     let diff = cx.debug_bounds("diff-pane").unwrap();
     let viewed = cx.debug_bounds("view-file").unwrap();
     assert!(viewed.right() <= diff.right());
+    let square = cx.debug_bounds("checkbox-unchecked").unwrap();
+    assert_eq!(square.size, size(px(14.), px(14.)));
+    assert!(viewed.contains(&square.center()));
+
+    let label = point(viewed.right() - px(8.), viewed.center().y);
+    cx.simulate_mouse_move(label, None, Modifiers::none());
+    cx.simulate_click(label, Modifiers::none());
+    draw(cx);
+    root.read_with(cx, |root, _| {
+        assert!(root.state.current_pr().unwrap().is_viewed(0));
+    });
+    assert_eq!(cx.debug_bounds("checkbox-checked"), Some(square));
+
+    cx.simulate_keystrokes("space");
+    cx.simulate_event(KeyUpEvent {
+        keystroke: Keystroke::parse("space").unwrap(),
+    });
+    draw(cx);
+    root.read_with(cx, |root, _| {
+        assert!(!root.state.current_pr().unwrap().is_viewed(0));
+    });
+    assert_eq!(
+        fixture
+            .demo
+            .calls()
+            .iter()
+            .filter(|call| call.starts_with("setViewed:"))
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        ["setViewed:true", "setViewed:false"]
+    );
 }
 
 #[gpui::test]

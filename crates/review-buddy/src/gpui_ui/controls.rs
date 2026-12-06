@@ -130,6 +130,99 @@ pub(crate) fn button(
         .child(label.into())
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Icon {
+    Description,
+    Summary,
+    Check,
+}
+
+pub(super) fn icon(mark: Icon, color: Rgba) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |bounds, (), window, _| {
+            let at = |x, y| bounds.origin + point(px(x), px(y));
+            let mut path = match mark {
+                Icon::Summary => PathBuilder::fill(),
+                _ => PathBuilder::stroke(px(1.35)),
+            };
+            match mark {
+                Icon::Description => {
+                    for (y, right) in [(3.5, 12.), (7., 12.), (10.5, 9.)] {
+                        path.move_to(at(2., y));
+                        path.line_to(at(right, y));
+                    }
+                }
+                Icon::Summary => {
+                    path.move_to(at(7., 1.5));
+                    path.curve_to(at(12.5, 7.), at(8., 6.));
+                    path.curve_to(at(7., 12.5), at(8., 8.));
+                    path.curve_to(at(1.5, 7.), at(6., 8.));
+                    path.curve_to(at(7., 1.5), at(6., 6.));
+                    path.close();
+                }
+                Icon::Check => {
+                    path.move_to(at(3.2, 7.));
+                    path.line_to(at(5.8, 9.5));
+                    path.line_to(at(10.8, 4.5));
+                }
+            }
+            if let Ok(path) = path.build() {
+                window.paint_path(path, color);
+            }
+        },
+    )
+    .size(px(14.))
+    .flex_none()
+}
+
+pub(super) fn checkbox(
+    id: impl Into<ElementId>,
+    label: &'static str,
+    checked: bool,
+    p: Palette,
+) -> Stateful<Div> {
+    let border = if checked {
+        p.primary.into()
+    } else {
+        Hsla::from(p.muted).opacity(0.7)
+    };
+    div()
+        .id(id)
+        .tab_index(0)
+        .cursor_pointer()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap_1p5()
+        .h(px(23.))
+        .px(px(5.))
+        .rounded_sm()
+        .border_1()
+        .border_color(transparent_black())
+        .text_color(p.text)
+        .whitespace_nowrap()
+        .hover(move |d| d.bg(p.hover))
+        .focus(move |d| d.border_color(p.accent))
+        .child(
+            div()
+                .debug_selector(|| {
+                    if checked { "checkbox-checked" } else { "checkbox-unchecked" }.into()
+                })
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .size(px(14.))
+                .rounded(px(3.))
+                .border_1()
+                .border_color(border)
+                .bg(if checked { p.primary } else { p.bg })
+                .when(checked, |d| d.child(icon(Icon::Check, rgb(0xffffff)))),
+        )
+        .child(label)
+}
+
 actions!(rb_input, [Copy, Cut, Paste, SelectAll, Submit]);
 
 pub(crate) fn bind_keys(cx: &mut App) {
