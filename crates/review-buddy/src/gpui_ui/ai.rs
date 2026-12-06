@@ -23,30 +23,70 @@ type Cx<'a> = Context<'a, ReviewBuddyWindow>;
 
 #[derive(Default)]
 pub(crate) struct ViewState {
-    action: Option<Action>,
-    profile_open: bool,
+    summary_open: bool,
+    summary_profile_open: bool,
+    summary_expanded: bool,
+    pre_review_open: bool,
+    pre_review_profile_open: bool,
 }
 
 impl ViewState {
     pub(crate) fn show(&mut self, action: Action) {
-        if matches!(action, Action::Summary | Action::PreReview) && self.action != Some(action) {
-            self.action = Some(action);
-            self.profile_open = false;
+        match action {
+            Action::Summary => {
+                self.close_pre_review();
+                self.summary_open = true;
+            }
+            Action::PreReview => self.pre_review_open = true,
+            _ => {}
         }
     }
 
     pub(crate) fn close(&mut self) {
+        self.close_pre_review();
+        self.summary_open = false;
+        self.summary_profile_open = false;
+    }
+
+    pub(super) fn reset(&mut self) {
         *self = Self::default();
     }
 
+    pub(super) fn close_pre_review(&mut self) {
+        self.pre_review_open = false;
+        self.pre_review_profile_open = false;
+    }
+
+    pub(super) fn summary_open(&self) -> bool {
+        self.summary_open
+    }
+
+    pub(super) fn toggle_summary(&mut self) {
+        self.summary_open = !self.summary_open;
+        self.summary_profile_open = false;
+    }
+
     pub(crate) fn selected(&self) -> Option<Action> {
-        self.action
+        if self.pre_review_open {
+            Some(Action::PreReview)
+        } else {
+            self.summary_open.then_some(Action::Summary)
+        }
+    }
+
+    fn profile_open(&mut self, action: Action) -> &mut bool {
+        if action == Action::Summary {
+            &mut self.summary_profile_open
+        } else {
+            &mut self.pre_review_profile_open
+        }
     }
 }
 
 pub(crate) fn render(
     view: &mut ViewState,
     state: &mut AppState,
+    max_summary_height: Pixels,
     window: &mut Window,
     cx: &mut Cx<'_>,
 ) -> AnyElement {
@@ -62,26 +102,25 @@ pub(crate) fn render(
         (&store.pre_review_state, store.findings_run.is_some())
     };
     let running = task.is_running();
+    let profile_open = *view.profile_open(action);
     let cancelling = store
         .ai_cancellations
         .get(&action)
         .is_some_and(|c| c.is_cancelled());
     let pr = store.pr_ref.clone();
     let bar = row()
-        .child(
-            div()
-                .flex_1()
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(if is_summary {
-                    "AI summary"
-                } else {
-                    action.label()
-                }),
-        )
+        .when(!is_summary, |bar| {
+            bar.child(
+                div()
+                    .flex_1()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(action.label()),
+            )
+        })
         .child(command(
             "ai-profile",
             "Run profile",
-            if view.profile_open {
+            if profile_open {
                 ButtonKind::Selected
             } else {
                 ButtonKind::Normal
@@ -90,23 +129,27 @@ pub(crate) fn render(
             cx,
             move |root, _, _| {
                 if root.ai.selected() == Some(action) {
-                    root.ai.profile_open = !root.ai.profile_open;
+                    let open = root.ai.profile_open(action);
+                    *open = !*open;
                 }
             },
         ))
-        .child(command(
-            "ai-close",
-            "Back to diff",
-            ButtonKind::Normal,
-            p,
-            cx,
-            |root, _, _| {
-                root.ai.close();
-                if let Some(store) = root.state.current_pr_mut() {
-                    store.show_overview = false;
-                }
-            },
-        ))
+        .when(!is_summary, |bar| {
+            bar.child(command(
+                "ai-close",
+                "Back to diff",
+                ButtonKind::Normal,
+                p,
+                cx,
+                |root, _, _| {
+                    root.ai.close_pre_review();
+                    if let Some(store) = root.state.current_pr_mut() {
+                        store.show_overview = false;
+                        store.wants_focus = true;
+                    }
+                },
+            ))
+        })
         .when(
             (running && !cancelling) || (!running && store.detail.is_some()),
             |bar| {
@@ -115,7 +158,11 @@ pub(crate) fn render(
                 } else if *task != TaskState::Idle {
                     "Retry"
                 } else if result_exists {
-                    "Run again"
+                    if is_summary {
+                        "Regenerate"
+                    } else {
+                        "Run again"
+                    }
                 } else if is_summary {
                     "Generate summary"
                 } else {
@@ -124,7 +171,7 @@ pub(crate) fn render(
                 bar.child(command(
                     if running { "ai-cancel" } else { "ai-run" },
                     label,
-                    if running {
+                    if running || (is_summary && result_exists) {
                         ButtonKind::Normal
                     } else {
                         ButtonKind::Primary
@@ -152,43 +199,64 @@ pub(crate) fn render(
         );
 
     let body = if is_summary {
-        store
-            .summary
-            .as_ref()
-            .map(|summary| summary_result(summary, store, p, &typography, window, cx))
+        store.summary.as_ref().map(|summary| {
+            summary_result(
+                summary,
+                store,
+                view.summary_expanded,
+                p,
+                &typography,
+                window,
+                cx,
+            )
+        })
     } else {
         Some(pre_review_result(store, p, &typography, window, cx))
     };
     col()
         .id("ai-panel")
-        .flex_1()
+        .debug_selector(|| "ai-panel".into())
+        .when(is_summary, |panel| {
+            panel
+                .max_h(max_summary_height)
+                .flex_none()
+                .bg(p.panel)
+                .rounded_md()
+                .border_1()
+                .border_color(p.border)
+                .p_2()
+        })
+        .when(!is_summary, |panel| panel.flex_1().bg(p.bg).p_4())
         .min_h_0()
+        .min_w_0()
         .overflow_y_scroll()
-        .bg(p.bg)
         .text_color(p.text)
-        .p_4()
-        .gap_3()
-        .child(bar)
-        .children(view.profile_open.then(|| {
-            profiles::render(
-                Target {
-                    pr: store.pr_ref.clone(),
-                    thread: None,
-                    action,
-                },
-                store,
-                p,
-                cx,
-            )
-        }))
-        .children(notice(task, p, cx))
-        .children(body)
+        .child(
+            col()
+                .flex_none()
+                .child(bar)
+                .children(profile_open.then(|| {
+                    profiles::render(
+                        Target {
+                            pr: store.pr_ref.clone(),
+                            thread: None,
+                            action,
+                        },
+                        store,
+                        p,
+                        cx,
+                    )
+                }))
+                .children(notice(task, p, cx))
+                .children(body),
+        )
         .into_any_element()
 }
 
 fn summary_result(
     summary: &AISummary,
     store: &PRStore,
+    expanded: bool,
     p: Palette,
     font: &CodeTypography,
     window: &Window,
@@ -200,11 +268,29 @@ fn summary_result(
             .as_ref()
             .is_some_and(|run| run.key.matches_revision(detail))
     });
+    let preview_end = summary
+        .summary
+        .char_indices()
+        .nth(180)
+        .map_or(summary.summary.len(), |(end, _)| end);
+    let preview_end = summary.summary[..preview_end]
+        .match_indices('\n')
+        .nth(2)
+        .map_or(preview_end, |(end, _)| end);
+    let more = preview_end < summary.summary.len()
+        || summary.reading_order.len() > 5
+        || summary.risks.len() > 3;
+    let preview = if expanded || preview_end == summary.summary.len() {
+        std::borrow::Cow::Borrowed(summary.summary.as_str())
+    } else {
+        format!("{}…", summary.summary[..preview_end].trim_end()).into()
+    };
     col()
-        .gap_3()
         .when(outdated, |card| {
             card.child(
                 div()
+                    .id("ai-summary-outdated")
+                    .debug_selector(|| "ai-summary-outdated".into())
                     .text_color(p.danger)
                     .child("Outdated summary. Run it on the current revision."),
             )
@@ -217,37 +303,68 @@ fn summary_result(
                     .map_or_else(|| "Run profile unknown".into(), |run| run.label()),
             ),
         )
-        .child(markdown::render(&summary.summary, p, font, window))
+        .child(markdown::render(&preview, p, font, window))
+        .when(more, |card| {
+            card.child(div().flex().child(command(
+                "ai-summary-more",
+                if expanded { "Show less" } else { "Show more" },
+                ButtonKind::Normal,
+                p,
+                cx,
+                |root, _, _| root.ai.summary_expanded = !root.ai.summary_expanded,
+            )))
+        })
         .when(!summary.reading_order.is_empty(), |card| {
             card.child(
                 div()
                     .font_weight(FontWeight::SEMIBOLD)
                     .child("Suggested reading order"),
             )
-            .children(summary.reading_order.iter().enumerate().map(|(i, item)| {
-                col()
-                    .child(file_link(
-                        store,
-                        &item.path,
-                        format!("ai-order-{i}"),
-                        format!("{}. {}", i + 1, item.path),
-                        p,
-                        cx,
-                    ))
-                    .when(!item.reason.is_empty(), |card| {
-                        card.child(markdown::render(&item.reason, p, font, window))
-                    })
-            }))
+            .children(
+                summary
+                    .reading_order
+                    .iter()
+                    .take(if expanded { usize::MAX } else { 5 })
+                    .enumerate()
+                    .map(|(i, item)| {
+                        col()
+                            .child(file_link(
+                                store,
+                                &item.path,
+                                format!("ai-order-{i}"),
+                                format!("{}. {}", i + 1, item.path),
+                                p,
+                                cx,
+                            ))
+                            .when(!item.reason.is_empty(), |card| {
+                                card.child(markdown::render(&item.reason, p, font, window))
+                            })
+                    }),
+            )
         })
         .when(!summary.risks.is_empty(), |card| {
             card.child(div().font_weight(FontWeight::SEMIBOLD).child("Risky areas"))
-                .children(summary.risks.iter().enumerate().map(|(i, risk)| {
-                    col()
-                        .children(risk.path.as_ref().map(|path| {
-                            file_link(store, path, format!("ai-risk-{i}"), path.clone(), p, cx)
-                        }))
-                        .child(markdown::render(&risk.description, p, font, window))
-                }))
+                .children(
+                    summary
+                        .risks
+                        .iter()
+                        .take(if expanded { usize::MAX } else { 3 })
+                        .enumerate()
+                        .map(|(i, risk)| {
+                            col()
+                                .children(risk.path.as_ref().map(|path| {
+                                    file_link(
+                                        store,
+                                        path,
+                                        format!("ai-risk-{i}"),
+                                        path.clone(),
+                                        p,
+                                        cx,
+                                    )
+                                }))
+                                .child(markdown::render(&risk.description, p, font, window))
+                        }),
+                )
         })
 }
 
@@ -259,31 +376,53 @@ fn file_link(
     p: Palette,
     cx: &mut Cx<'_>,
 ) -> Div {
-    if store
-        .diff
-        .as_ref()
-        .and_then(|d| d.file_index(path))
-        .is_none()
-    {
-        return div().text_color(p.muted).child(label);
+    if let Err(message) = summary_file(store, path) {
+        return div()
+            .text_color(p.muted)
+            .child(format!("{label} · {message}"));
     }
     let pr = store.pr_ref.clone();
     let path = path.to_owned();
-    row().child(command(
-        id,
-        label,
-        ButtonKind::Normal,
-        p,
-        cx,
-        move |root, _, _| {
-            if let Some(store) = current_store(root, &pr) {
-                if let Some(file) = store.diff.as_ref().and_then(|d| d.file_index(&path)) {
+    let element_id = SharedString::from(id.clone());
+    div().child(
+        div()
+            .id(element_id)
+            .debug_selector(move || id.clone())
+            .tab_index(0)
+            .truncate()
+            .cursor_pointer()
+            .text_color(p.accent)
+            .hover(|style| style.underline())
+            .focus(move |style| style.bg(p.selected).underline())
+            .child(label)
+            .on_click(cx.listener(move |root, _, _, cx| {
+                if let Some(store) = current_store(root, &pr) {
+                    let Ok(file) = summary_file(store, &path) else {
+                        return;
+                    };
                     store.scroll_to_file(file);
-                    root.ai.close();
+                    store.wants_focus = true;
+                    cx.notify();
                 }
-            }
-        },
-    ))
+            })),
+    )
+}
+
+fn summary_file(store: &PRStore, path: &str) -> Result<usize, &'static str> {
+    let file = store
+        .diff
+        .as_ref()
+        .and_then(|d| d.file_index(path))
+        .ok_or("Not in diff")?;
+    // Never use the store's reveal behavior for a summary link to a filtered file.
+    if store.options.hidden_files.contains(&file)
+        || !path
+            .to_lowercase()
+            .contains(&store.file_filter.to_lowercase())
+    {
+        return Err("Hidden by file filters");
+    }
+    Ok(file)
 }
 
 fn pre_review_result(

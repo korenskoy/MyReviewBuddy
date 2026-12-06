@@ -15,7 +15,7 @@ use review_buddy_core::{
     },
     persistence::AppSettings,
     support::synthetic::SyntheticDiff,
-    DiffSide, FindingState, FixStatus,
+    AISummary, DiffSide, FindingState, FixStatus, ReadingItem, Risk,
 };
 use serde_json::json;
 
@@ -78,7 +78,7 @@ impl Render for Scene {
                     },
                 ));
             let body = if root.ai.selected().is_some() {
-                render(&mut root.ai, &mut root.state, w, cx)
+                render(&mut root.ai, &mut root.state, px(780.), w, cx)
             } else if root.state.ui.show_discuss_panel {
                 div()
                     .flex_1()
@@ -115,6 +115,19 @@ fn mount<'a>(
     cx.simulate_resize(size(px(1080.), px(900.)));
     let root = scene.read_with(cx, |s, _| s.root.clone());
     (root, cx)
+}
+
+fn mount_shell<'a>(
+    fixture: &mut Harness,
+    cx: &'a mut TestAppContext,
+) -> (Entity<ReviewBuddyWindow>, &'a mut VisualTestContext) {
+    let spare = AppState::new(fixture.services.clone(), fixture.app.spawner.clone());
+    let app = std::mem::replace(&mut fixture.app, spare);
+    cx.add_window_view(move |w, cx| {
+        let (_, idle) = async_channel::bounded(1);
+        let (_, unused_jobs) = Spawner::inline();
+        ReviewBuddyWindow::new(app, unused_jobs, idle, false, w, cx)
+    })
 }
 
 fn draw(cx: &mut VisualTestContext) {
@@ -294,11 +307,10 @@ fn ai_widgets_run_cancel_switch_profiles_and_handle_findings(cx: &mut TestAppCon
             canonical
         );
     }
-    edit_pr(&root, cx, |store| store.pending_scroll = None);
-    click(cx, "ai-order-0");
+    draw(cx);
+    assert!(cx.debug_bounds("ai-order-0").is_none());
     inspect_pr(&root, cx, |store| {
-        assert!(store.pending_scroll.is_some());
-        assert!(store.owner_filter.is_none());
+        assert!(store.owner_filter.is_some());
     });
 
     click(cx, "fixture-pre-review");
@@ -377,6 +389,166 @@ fn ai_widgets_run_cancel_switch_profiles_and_handle_findings(cx: &mut TestAppCon
         .calls()
         .iter()
         .any(|call| call == "startReview"));
+}
+
+#[gpui::test]
+fn shell_summary_keeps_live_diff_filters_and_keyboard_focus(cx: &mut TestAppContext) {
+    let mut fixture = Harness::new();
+    fixture.load();
+    fixture.ensure_worktree().unwrap();
+    let hidden = fixture.path(1);
+    let order_path = fixture.path(2);
+    let risk_path = fixture.path(3);
+    // Exclude the first link by CODEOWNERS and keep several files searchable.
+    fixture
+        .demo
+        .set_codeowners(Ok(Some(format!("/{hidden} @demo/team"))));
+    fixture.act(|store| store.request_codeowners());
+    fixture.s().set_owner_filter(Some(OwnerFilter::Unowned));
+    fixture.s().file_filter = "Feature".into();
+    assert!(fixture.s().options.hidden_files.contains(&1));
+    fixture.s().detail.as_mut().unwrap().body = "Long description.\n\n".repeat(150);
+    fixture.s().summary = Some(AISummary {
+        summary: "Saved summary preview. ".repeat(20),
+        reading_order: vec![
+            ReadingItem {
+                path: hidden,
+                reason: String::new(),
+            },
+            ReadingItem {
+                path: order_path,
+                reason: String::new(),
+            },
+        ],
+        risks: vec![Risk {
+            path: Some(risk_path),
+            description: "Risk description".into(),
+        }],
+        // A saved result without a matching RunStamp is stale, but remains readable.
+        head_sha: None,
+        run: None,
+        created_at: None,
+    });
+
+    cx.update(|app| {
+        app.bind_keys([
+            gpui::KeyBinding::new("tab", crate::gpui_ui::shell::NextFocus, None),
+            gpui::KeyBinding::new("shift-tab", crate::gpui_ui::shell::PreviousFocus, None),
+        ]);
+    });
+    let (root, cx) = mount_shell(&mut fixture, cx);
+    cx.simulate_resize(size(px(1080.), px(900.)));
+    edit_pr(&root, cx, |store| store.wants_focus = true);
+    draw(cx);
+    let diff_focus = cx.update(|w, app| w.focused(app)).unwrap();
+    let original_diff = cx.debug_bounds("files-surface").unwrap();
+    assert!(cx.debug_bounds("ai-panel").is_none());
+    assert!(fixture.one_shot.configs().is_empty());
+
+    click(cx, "pr-description");
+    click(cx, "ai-summary-tab");
+    draw(cx);
+    let diff = cx.debug_bounds("files-surface").unwrap();
+    assert!(diff.size.height > original_diff.size.height / 2.);
+    assert!(cx.debug_bounds("pr-description-body").unwrap().size.height <= px(180.));
+    assert!(cx.debug_bounds("ai-panel").unwrap().size.height <= px(180.));
+    assert!(cx.debug_bounds("ai-summary-outdated").is_some());
+    assert!(cx.debug_bounds("ai-summary-more").is_some());
+    assert!(cx.debug_bounds("ai-order-0").is_none());
+    assert!(fixture.one_shot.configs().is_empty());
+
+    click(cx, "pr-description");
+    click(cx, "ai-summary-more");
+    assert!(root.read_with(cx, |root, _| root.ai.summary_expanded));
+    click(cx, "ai-summary-more");
+    assert!(!root.read_with(cx, |root, _| root.ai.summary_expanded));
+    click(cx, "ai-order-1");
+    draw(cx);
+    inspect_pr(&root, cx, |store| {
+        assert_eq!(store.current_file, 2);
+        assert_eq!(store.file_filter, "Feature");
+        assert!(matches!(store.owner_filter, Some(OwnerFilter::Unowned)));
+    });
+    assert_eq!(cx.update(|w, app| w.focused(app)).unwrap(), diff_focus);
+    assert!(cx.debug_bounds("ai-panel").is_some());
+    cx.simulate_keystrokes("tab");
+    assert_ne!(cx.update(|w, app| w.focused(app)).unwrap(), diff_focus);
+    cx.simulate_keystrokes("shift-tab");
+    assert_eq!(cx.update(|w, app| w.focused(app)).unwrap(), diff_focus);
+
+    click(cx, "ai-risk-0");
+    draw(cx);
+    inspect_pr(&root, cx, |store| {
+        assert_eq!(store.current_file, 3);
+        assert_eq!(store.file_filter, "Feature");
+        assert!(matches!(store.owner_filter, Some(OwnerFilter::Unowned)));
+    });
+    click(cx, "ai-summary-tab");
+    draw(cx);
+    assert!(!root.read_with(cx, |root, _| root.ai.summary_open()));
+    assert_eq!(
+        cx.debug_bounds("files-surface").unwrap().size,
+        original_diff.size
+    );
+    click(cx, "overview-tab");
+    click(cx, "ai-pre-review-tab");
+    click(cx, "files-tab");
+    click(cx, "ai-summary-tab");
+    assert!(fixture.one_shot.configs().is_empty());
+    click(cx, "ai-profile");
+    draw(cx);
+    assert!(cx.debug_bounds("ai-profile-override").is_some());
+    click(cx, "ai-profile");
+
+    fixture
+        .one_shot
+        .set_error(Some("rate limited, private-debug-data"));
+    click(cx, "ai-run");
+    assert_eq!(fixture.one_shot.configs().len(), 1);
+    drain(&root, &fixture, cx);
+    click(cx, "ai-copy-error");
+    let copied = cx.read_from_clipboard().unwrap().text().unwrap();
+    assert!(copied.contains("Rate limit") && !copied.contains("private-debug-data"));
+    inspect_pr(&root, cx, |store| assert!(store.summary.is_some()));
+}
+
+#[gpui::test]
+fn shell_discuss_falls_back_to_one_pane_and_resizes_when_wide(cx: &mut TestAppContext) {
+    let mut fixture = Harness::new();
+    fixture.load();
+    fixture.app.ui.show_discuss_panel = true;
+    let (root, cx) = mount_shell(&mut fixture, cx);
+    cx.simulate_resize(size(px(680.), px(620.)));
+    draw(cx);
+    assert!(cx.debug_bounds("discuss-close").is_some());
+    assert_eq!(
+        cx.debug_bounds("discuss-surface").unwrap().size.width,
+        px(680.)
+    );
+
+    click(cx, "files-tab");
+    draw(cx);
+    assert!(!root.read_with(cx, |root, _| root.state.ui.show_discuss_panel));
+    assert!(cx.debug_bounds("files-surface").is_some());
+    cx.simulate_resize(size(px(1200.), px(800.)));
+    click(cx, "discuss-toggle");
+    draw(cx);
+    let grip = cx.debug_bounds("discuss-resize").unwrap().center();
+    let before = cx.debug_bounds("files-surface").unwrap().size.width;
+    let mut drag = grip;
+    cx.simulate_mouse_move(grip, None, Modifiers::none());
+    cx.simulate_mouse_down(grip, gpui::MouseButton::Left, Modifiers::none());
+    drag.x -= px(20.);
+    cx.simulate_mouse_move(drag, gpui::MouseButton::Left, Modifiers::none());
+    drag.x -= px(45.);
+    cx.simulate_mouse_move(drag, gpui::MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_up(drag, gpui::MouseButton::Left, Modifiers::none());
+    draw(cx);
+    let after = cx.debug_bounds("files-surface").unwrap().size.width;
+    assert!(
+        after < before && after >= px(600.),
+        "files width {before} → {after}"
+    );
 }
 
 #[gpui::test]
