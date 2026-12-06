@@ -1,4 +1,4 @@
-use gpui::{px, size, TestAppContext};
+use gpui::{point, px, size, Modifiers, ScrollDelta, ScrollWheelEvent, TestAppContext, TouchPhase};
 use review_buddy_core::{ai::Action, AISummary, ReadingItem, Risk};
 
 use super::ReviewBuddyWindow;
@@ -34,7 +34,8 @@ fn summary_file_labels_fit_and_reasons_wrap_at_narrow_widths(cx: &mut TestAppCon
         root
     });
 
-    for (width, wide) in [(1080., true), (520., false)] {
+    // At 1080 pt the inbox and file tree can leave less width than the long reason.
+    for (width, wide) in [(1440., true), (520., false)] {
         cx.simulate_resize(size(px(width), px(750.)));
         cx.update(|window, app| {
             window.refresh();
@@ -51,13 +52,30 @@ fn summary_file_labels_fit_and_reasons_wrap_at_narrow_widths(cx: &mut TestAppCon
         }
         let link = cx.debug_bounds("ai-order-0").unwrap();
         let reason = cx.debug_bounds("ai-order-reason-0").unwrap();
+        assert!(reason.size.width >= panel.size.width / 2.);
+        assert!(reason.right() < panel.right());
         if wide {
             assert_eq!(link.top(), reason.top());
+            assert!(link.right() < reason.left());
+        } else if link.top() == reason.top() {
             assert!(link.right() < reason.left());
         } else {
             assert!(link.bottom() <= reason.top());
         }
-        let risk = cx.debug_bounds("ai-risk-reason-0").unwrap();
+        let mut risk = cx.debug_bounds("ai-risk-reason-0").unwrap();
+        if !wide && risk.bottom() >= panel.bottom() {
+            cx.simulate_event(ScrollWheelEvent {
+                position: panel.center(),
+                delta: ScrollDelta::Pixels(point(px(0.), px(-100.))),
+                modifiers: Modifiers::none(),
+                touch_phase: TouchPhase::Moved,
+            });
+            cx.update(|window, app| {
+                window.refresh();
+                window.draw(app).clear();
+            });
+            risk = cx.debug_bounds("ai-risk-reason-0").unwrap();
+        }
         assert!(
             risk.bottom() < panel.bottom(),
             "{risk:?} must fit in {panel:?}"

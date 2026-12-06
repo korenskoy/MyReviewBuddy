@@ -21,7 +21,7 @@ use super::{
         current_store,
         profiles::{self, col, command, copy, notice, row, Target},
     },
-    controls::{button, ButtonKind, Palette},
+    controls::{button, ButtonKind, Palette, Tooltip},
     diff_geometry::DisplayLine,
     review::markdown,
     settings::font::CodeTypography,
@@ -97,7 +97,7 @@ pub(crate) fn render(
                     }
                 })
                 .h(px(24.))
-                .tooltip(|_, cx| cx.new(|_| PanelTooltip("All conversations")).into()),
+                .tooltip(|_, cx| cx.new(|_| Tooltip("All conversations".into())).into()),
             )
         })
         .child(
@@ -119,7 +119,7 @@ pub(crate) fn render(
                 },
             )
             .h(px(24.))
-            .tooltip(|_, cx| cx.new(|_| PanelTooltip("Close Discuss")).into()),
+            .tooltip(|_, cx| cx.new(|_| Tooltip("Close Discuss".into())).into()),
         );
     let body = if let Some(id) = active {
         store.controller(&id);
@@ -139,24 +139,6 @@ pub(crate) fn render(
         .child(bar.flex_none())
         .child(body)
         .into_any_element()
-}
-
-struct PanelTooltip(&'static str);
-
-impl Render for PanelTooltip {
-    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        let p = Palette::for_window(window);
-        div()
-            .px_2()
-            .py_1()
-            .rounded_md()
-            .border_1()
-            .border_color(p.border)
-            .bg(p.panel)
-            .text_color(p.text)
-            .text_xs()
-            .child(self.0)
-    }
 }
 
 fn thread_list(store: &PRStore, p: Palette, cx: &mut Cx<'_>) -> Stateful<Div> {
@@ -654,7 +636,7 @@ fn anchor(
     .child(div().truncate().child(file.to_owned()))
     .child(div().flex_none().child(range.to_owned()))
     .tooltip(|_, cx| {
-        cx.new(|_| PanelTooltip("Show these lines in the diff"))
+        cx.new(|_| Tooltip("Show these lines in the diff".into()))
             .into()
     });
     col()
@@ -694,7 +676,7 @@ fn anchor(
                             ),
                             p,
                         )
-                        .tooltip(|_, cx| cx.new(|_| PanelTooltip("Delete conversation")).into()),
+                        .tooltip(|_, cx| cx.new(|_| Tooltip("Delete conversation".into())).into()),
                     )
                 }),
         )

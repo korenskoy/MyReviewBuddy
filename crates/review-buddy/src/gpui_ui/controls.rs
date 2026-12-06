@@ -61,6 +61,25 @@ impl Palette {
     }
 }
 
+pub(super) struct Tooltip(pub SharedString);
+
+impl Render for Tooltip {
+    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let p = Palette::for_window(window);
+        div()
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .border_1()
+            .border_color(p.border)
+            .bg(p.panel)
+            .text_color(p.text)
+            .text_xs()
+            .max_w(window.viewport_size().width * 0.8)
+            .child(self.0.clone())
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum ButtonKind {
     Normal,

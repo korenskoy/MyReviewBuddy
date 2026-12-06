@@ -12,7 +12,7 @@ use crate::{
 pub(super) mod profiles;
 
 use super::{
-    controls::{ButtonKind, Palette},
+    controls::{ButtonKind, Palette, Tooltip},
     review::markdown,
     settings::font::CodeTypography,
     shell::ReviewBuddyWindow,
@@ -397,7 +397,13 @@ fn basename(path: &str) -> &str {
 }
 
 fn summary_row() -> Div {
-    div().flex().flex_wrap().items_start().min_w_0().gap_x_2()
+    div()
+        .flex()
+        .flex_wrap()
+        .items_start()
+        .w_full()
+        .min_w_0()
+        .gap_x_2()
 }
 
 fn summary_reason(
@@ -410,8 +416,9 @@ fn summary_reason(
     div()
         .id(id)
         .debug_selector(move || format!("{}-{}", id.0, id.1))
+        .flex_1()
         .max_w_full()
-        .min_w_0()
+        .min_w(relative(0.55))
         .child(markdown::render(text, p, font, window))
 }
 
@@ -451,6 +458,7 @@ fn file_link(
     }
     let pr = store.pr_ref.clone();
     let path = path.to_owned();
+    let full_path: SharedString = path.clone().into();
     let element_id = SharedString::from(id.clone());
     link.id(element_id)
         .debug_selector(move || id.clone())
@@ -459,6 +467,7 @@ fn file_link(
         .text_color(p.accent)
         .hover(|style| style.underline())
         .focus(move |style| style.bg(p.selected).underline())
+        .tooltip(move |_, cx| cx.new(|_| Tooltip(full_path.clone())).into())
         .on_click(cx.listener(move |root, _, _, cx| {
             if let Some(store) = current_store(root, &pr) {
                 let Ok(file) = summary_file(store, &path) else {
