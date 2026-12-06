@@ -7,7 +7,7 @@ use review_buddy_core::{
         Action,
     },
     diff::layout::InlineBlockRef,
-    DiscussStatus, DiscussThread, FixStatus, PRRef,
+    CodeAnchor, DiscussStatus, DiscussThread, FixStatus, PRRef,
 };
 
 use crate::{
@@ -30,12 +30,22 @@ use super::{
 
 type Cx<'a> = Context<'a, ReviewBuddyWindow>;
 
+#[cfg(all(test, feature = "gpui-test-support"))]
+mod tests;
+
 #[derive(Default)]
 pub(crate) struct ViewState {
     editor: Option<Editor>,
     scroll: ScrollHandle,
     profile_open: Option<Action>,
     expanded_tools: HashSet<String>,
+    replaces_diff: bool,
+}
+
+impl ViewState {
+    pub(crate) fn set_replaces_diff(&mut self, replaces_diff: bool) {
+        self.replaces_diff = replaces_diff;
+    }
 }
 
 struct Editor {
@@ -70,42 +80,46 @@ pub(crate) fn render(
         .clone()
         .filter(|id| store.discuss_threads.contains_key(id));
     let bar = row()
-        .p_3()
+        .h(px(38.))
+        .gap_1()
+        .px_2()
         .border_b_1()
         .border_color(p.border)
         .when(active.is_some(), |bar| {
-            bar.child(command(
-                "discuss-back",
-                "All conversations",
-                ButtonKind::Normal,
-                p,
-                cx,
-                {
+            bar.child(
+                command("discuss-back", "‹", ButtonKind::Normal, p, cx, {
                     let pr = store.pr_ref.clone();
                     move |root, _, _| {
                         if let Some(store) = current_store(root, &pr) {
                             store.active_discuss_id = None;
                         }
                     }
-                },
-            ))
+                })
+                .h(px(24.))
+                .tooltip(|_, cx| cx.new(|_| PanelTooltip("All conversations")).into()),
+            )
         })
         .child(
             div()
                 .flex_1()
+                .text_size(px(13.))
                 .font_weight(FontWeight::SEMIBOLD)
                 .child("Discuss"),
         )
-        .child(command(
-            "discuss-close",
-            "Close",
-            ButtonKind::Normal,
-            p,
-            cx,
-            |root, _, _| {
-                root.state.ui.show_discuss_panel = false;
-            },
-        ));
+        .child(
+            command(
+                "discuss-close",
+                "×",
+                ButtonKind::Normal,
+                p,
+                cx,
+                |root, _, _| {
+                    root.state.ui.show_discuss_panel = false;
+                },
+            )
+            .h(px(24.))
+            .tooltip(|_, cx| cx.new(|_| PanelTooltip("Close Discuss")).into()),
+        );
     let body = if let Some(id) = active {
         store.controller(&id);
         conversation(view, store, &store.discuss_threads[&id], p, window, cx).into_any_element()
@@ -124,6 +138,24 @@ pub(crate) fn render(
         .child(bar.flex_none())
         .child(body)
         .into_any_element()
+}
+
+struct PanelTooltip(&'static str);
+
+impl Render for PanelTooltip {
+    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let p = Palette::for_window(window);
+        div()
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .border_1()
+            .border_color(p.border)
+            .bg(p.panel)
+            .text_color(p.text)
+            .text_xs()
+            .child(self.0)
+    }
 }
 
 fn thread_list(store: &PRStore, p: Palette, cx: &mut Cx<'_>) -> Stateful<Div> {
@@ -316,9 +348,8 @@ fn conversation(
         )
         .children(fix_details(store, thread, c, p, &font, cx));
 
-    let mut actions = row();
-    if c.can_stop() {
-        actions = actions.child(thread_command(
+    let stop = if c.can_stop() {
+        Some(thread_command(
             "discuss-stop",
             "Stop",
             ButtonKind::Primary,
@@ -329,9 +360,9 @@ fn conversation(
             |store, id| {
                 store.with_controller(id, |c, s| c.stop(s));
             },
-        ));
+        ))
     } else if draft {
-        actions = actions.child(thread_command(
+        Some(thread_command(
             "discuss-stop-draft",
             "Stop draft",
             ButtonKind::Normal,
@@ -342,10 +373,12 @@ fn conversation(
             |store, id| {
                 store.with_controller(id, |c, _| c.cancel_draft());
             },
-        ));
-    }
-    if idle && answered {
-        actions = actions.child(thread_command(
+        ))
+    } else {
+        None
+    };
+    let actions = row().gap_1().children(answered.then(|| {
+        let draft = thread_command(
             "discuss-draft",
             "Draft comment",
             ButtonKind::Normal,
@@ -356,77 +389,32 @@ fn conversation(
             |store, id| {
                 store.with_controller(id, |c, s| c.convert_to_comment(s));
             },
-        ));
-        if !fixing && !stale {
-            actions = actions.child(thread_command(
-                "discuss-fix",
-                "Fix it",
-                ButtonKind::Normal,
-                store,
-                thread,
-                p,
-                cx,
-                |store, id| {
-                    store.with_controller(id, |c, s| c.fix_it(s));
-                },
-            ));
-        }
-    }
-    let show_profiles = c.transfer.is_none();
-    let profile = show_profiles
-        .then_some(view.profile_open)
-        .flatten()
-        .map(|action| {
-            col()
-                .id("discuss-profile-scroll")
-                .max_h(px(185.))
-                .overflow_y_scroll()
-                .child(profiles::render(
-                    Target {
-                        pr: store.pr_ref.clone(),
-                        thread: Some(id.clone()),
-                        action,
-                    },
-                    store,
-                    p,
-                    cx,
-                ))
-        });
-    let profiles = show_profiles.then(|| {
-        row().children(
-            [
-                (
-                    Action::Discuss,
-                    "Discuss profile",
-                    "discuss-profile-discuss",
-                ),
-                (
-                    Action::DraftComment,
-                    "Draft profile",
-                    "discuss-profile-draft",
-                ),
-                (Action::Fix, "Fix profile", "discuss-profile-fix"),
-            ]
-            .into_iter()
-            .map(|(action, label, cmd)| {
-                command(
-                    cmd,
-                    label,
-                    if view.profile_open == Some(action) {
-                        ButtonKind::Selected
-                    } else {
-                        ButtonKind::Normal
-                    },
-                    p,
-                    cx,
-                    move |root, _, _| {
-                        root.discuss.profile_open =
-                            (root.discuss.profile_open != Some(action)).then_some(action);
-                    },
-                )
-            }),
-        )
-    });
+        );
+        let fix = thread_command(
+            "discuss-fix",
+            "Fix it",
+            ButtonKind::Primary,
+            store,
+            thread,
+            p,
+            cx,
+            |store, id| {
+                store.with_controller(id, |c, s| c.fix_it(s));
+            },
+        );
+        row()
+            .gap_1()
+            .child(if idle {
+                draft
+            } else {
+                disabled("Draft comment", p)
+            })
+            .child(if idle && !fixing && !stale {
+                fix
+            } else {
+                disabled("Fix it", p)
+            })
+    }));
     let send = if can_send {
         thread_command(
             "discuss-send",
@@ -439,11 +427,18 @@ fn conversation(
             send,
         )
     } else {
-        button("discuss-send", "Send", ButtonKind::Normal, p)
-            .tab_index(-1)
-            .opacity(0.55)
-            .cursor_default()
+        disabled("Send", p)
     };
+    let profile = c
+        .transfer
+        .is_none()
+        .then(|| profile_toggle(view.profile_open, p, cx));
+    let profile_popup = c
+        .transfer
+        .is_none()
+        .then_some(view.profile_open)
+        .flatten()
+        .map(|action| profile_popup(store, thread, action, p, w, cx));
     col()
         .flex_1()
         .min_h_0()
@@ -453,35 +448,143 @@ fn conversation(
         .child(
             col()
                 .id("discuss-footer")
+                .relative()
                 .flex_none()
-                .max_h(w.viewport_size().height * 0.58)
-                .overflow_y_scroll()
-                .p_3()
-                .gap_2()
+                .p_2()
+                .gap_1()
                 .border_t_1()
                 .border_color(p.border)
-                .children(transfer(store, thread, c, p, cx))
+                .children(transfer(store, thread, c, p, w, cx))
                 .children(match &c.draft_state {
                     TaskState::Running(_) => notice(&c.draft_state, p, cx),
                     _ => None,
                 })
                 .child(actions)
-                .children(profiles)
-                .children(profile)
                 .child(editor)
                 .child(
                     row()
+                        .gap_1()
                         .justify_between()
-                        .child(div().text_xs().text_color(p.muted).child(
-                            if cfg!(target_os = "macos") {
-                                "⌘ Enter to send"
-                            } else {
-                                "Ctrl Enter to send"
-                            },
+                        .child(row().gap_1().children(profile).child(
+                            div().text_xs().text_color(p.muted).child(
+                                if cfg!(target_os = "macos") {
+                                    "⌘↵ send"
+                                } else {
+                                    "Ctrl Enter to send"
+                                },
+                            ),
                         ))
-                        .child(send),
-                ),
+                        .child(row().gap_1().children(stop).child(send)),
+                )
+                .children(profile_popup),
         )
+}
+
+fn disabled(label: &'static str, p: Palette) -> Stateful<Div> {
+    button(
+        (ElementId::from("discuss-disabled"), label),
+        label,
+        ButtonKind::Normal,
+        p,
+    )
+    .tab_index(-1)
+    .opacity(0.55)
+    .cursor_default()
+}
+
+fn profile_toggle(open: Option<Action>, p: Palette, cx: &mut Cx<'_>) -> Stateful<Div> {
+    command(
+        "discuss-profile-discuss",
+        if open.is_some() {
+            "Profiles ▴"
+        } else {
+            "Profiles ▾"
+        },
+        if open.is_some() {
+            ButtonKind::Selected
+        } else {
+            ButtonKind::Normal
+        },
+        p,
+        cx,
+        |root, _, _| {
+            root.discuss.profile_open = root
+                .discuss
+                .profile_open
+                .is_none()
+                .then_some(Action::Discuss);
+        },
+    )
+}
+
+fn profile_popup(
+    store: &PRStore,
+    thread: &DiscussThread,
+    selected: Action,
+    p: Palette,
+    w: &Window,
+    cx: &mut Cx<'_>,
+) -> Deferred {
+    deferred(
+        col()
+            .id("discuss-profile-popup")
+            .absolute()
+            .left_2()
+            .right_2()
+            .bottom(relative(1.))
+            .max_h((w.viewport_size().height * 0.4).min(px(240.)))
+            .occlude()
+            .p_2()
+            .gap_1()
+            .rounded_md()
+            .border_1()
+            .border_color(p.border)
+            .bg(p.bg)
+            .shadow_md()
+            .child(
+                row().gap_1().children(
+                    [
+                        (Action::Discuss, "Discuss", "discuss-profile-select-discuss"),
+                        (
+                            Action::DraftComment,
+                            "Draft comment",
+                            "discuss-profile-draft",
+                        ),
+                        (Action::Fix, "Fix it", "discuss-profile-fix"),
+                    ]
+                    .map(|(action, label, id)| {
+                        command(
+                            id,
+                            label,
+                            if action == selected {
+                                ButtonKind::Selected
+                            } else {
+                                ButtonKind::Normal
+                            },
+                            p,
+                            cx,
+                            move |root, _, _| root.discuss.profile_open = Some(action),
+                        )
+                    }),
+                ),
+            )
+            .child(
+                col()
+                    .id("discuss-profile-scroll")
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .child(profiles::render(
+                        Target {
+                            pr: store.pr_ref.clone(),
+                            thread: Some(thread.id.clone()),
+                            action: selected,
+                        },
+                        store,
+                        p,
+                        cx,
+                    )),
+            ),
+    )
 }
 
 fn anchor(
@@ -493,70 +596,135 @@ fn anchor(
     w: &Window,
     cx: &mut Cx<'_>,
 ) -> Div {
-    let lines = if w.viewport_size().height >= px(540.) {
-        store.lines_for(&t.anchor)
+    let height = w.viewport_size().height;
+    let limit = if height >= px(720.) {
+        6
+    } else if height >= px(540.) {
+        2
     } else {
-        Vec::new()
+        0
     };
+    let lines = (limit > 0).then(|| {
+        // Bound display work without narrowing the actual navigation anchor.
+        let excerpt = CodeAnchor {
+            end_line: t
+                .anchor
+                .end_line
+                .min(t.anchor.start_line.saturating_add(limit - 1)),
+            ..t.anchor.clone()
+        };
+        (
+            store.lines_for(&excerpt),
+            excerpt.end_line < t.anchor.end_line,
+        )
+    });
+    let (pr, thread) = (store.pr_ref.clone(), t.id.clone());
+    let label = t.anchor.label();
+    let (file, range) = label.rsplit_once(' ').unwrap_or((&label, ""));
+    let link = quiet(
+        command(
+            "discuss-anchor",
+            "",
+            ButtonKind::Normal,
+            p,
+            cx,
+            move |root, _, _| {
+                if root.state.ui.show_discuss_panel {
+                    if let Some(store) =
+                        current_store(root, &pr).filter(|store| is_active(store, &thread))
+                    {
+                        let anchor = store.discuss_threads[&thread].anchor.clone();
+                        store.scroll_to_anchor(&anchor);
+                        if root.discuss.replaces_diff {
+                            root.state.ui.show_discuss_panel = false;
+                        }
+                    }
+                }
+            },
+        ),
+        p,
+    )
+    .flex_shrink()
+    .min_w_0()
+    .gap_1()
+    .text_color(p.accent)
+    .font(font.font.clone())
+    .text_size(px(12.))
+    .child(div().truncate().child(file.to_owned()))
+    .child(div().flex_none().child(range.to_owned()))
+    .tooltip(|_, cx| {
+        cx.new(|_| PanelTooltip("Show these lines in the diff"))
+            .into()
+    });
     col()
         .flex_none()
-        .p_3()
+        .p_2()
+        .gap_1()
         .border_b_1()
         .border_color(p.border)
-        .child(
-            div()
-                .font(font.font.clone())
-                .text_size(font.size)
-                .line_height(font.row_height)
-                .child(t.anchor.label()),
-        )
         .when(t.status == DiscussStatus::Outdated, |card| {
-            card.child(div().text_color(p.danger).child("Outdated anchor"))
-        })
-        .child(
-            row()
-                .child(thread_command(
-                    "discuss-anchor",
-                    "Show in diff",
-                    ButtonKind::Normal,
-                    store,
-                    t,
-                    p,
-                    cx,
-                    |store, id| {
-                        let anchor = store.discuss_threads[id].anchor.clone();
-                        store.scroll_to_anchor(&anchor);
-                    },
-                ))
-                .when(idle, |row| {
-                    row.child(thread_command(
-                        "discuss-delete",
-                        "Delete conversation",
-                        ButtonKind::Normal,
-                        store,
-                        t,
-                        p,
-                        cx,
-                        |store, id| store.delete_discuss(id),
-                    ))
-                }),
-        )
-        .when(!lines.is_empty(), |card| {
             card.child(
                 div()
-                    .p_2()
-                    .bg(p.panel)
-                    .rounded_md()
-                    .font(font.font.clone())
-                    .text_size(font.size)
-                    .line_height(font.row_height)
-                    .whitespace_nowrap()
-                    .text_ellipsis()
-                    .overflow_hidden()
-                    .children(lines.iter().take(2).map(|line| div().child(line.clone())))
-                    .when(lines.len() > 2, |snippet| snippet.child("…")),
+                    .text_xs()
+                    .text_color(p.danger)
+                    .child("Outdated anchor"),
             )
         })
+        .child(
+            div()
+                .flex()
+                .min_w_0()
+                .items_center()
+                .justify_between()
+                .gap_1()
+                .child(link)
+                .when(idle, |row| {
+                    row.child(
+                        quiet(
+                            thread_command(
+                                "discuss-delete",
+                                "Delete",
+                                ButtonKind::Normal,
+                                store,
+                                t,
+                                p,
+                                cx,
+                                |store, id| store.delete_discuss(id),
+                            ),
+                            p,
+                        )
+                        .tooltip(|_, cx| cx.new(|_| PanelTooltip("Delete conversation")).into()),
+                    )
+                }),
+        )
+        .when_some(
+            lines.filter(|(lines, _)| !lines.is_empty()),
+            |card, (lines, more)| {
+                card.child(
+                    div()
+                        .px_2()
+                        .py_1()
+                        .bg(p.panel)
+                        .rounded_sm()
+                        .text_color(p.muted)
+                        .font(font.font.clone())
+                        .text_size(px(11.))
+                        .line_height(px(14.))
+                        .children(lines.into_iter().map(|line| div().truncate().child(line)))
+                        .when(more, |snippet| snippet.child("…")),
+                )
+            },
+        )
+}
+
+fn quiet(control: Stateful<Div>, p: Palette) -> Stateful<Div> {
+    control
+        .h(px(22.))
+        .px_2()
+        .bg(transparent_black())
+        .border_color(transparent_black())
+        .text_xs()
+        .text_color(p.muted)
 }
 
 fn prepare_editor(
@@ -649,16 +817,14 @@ fn message(
             ""
         };
         return col()
+            .gap_1()
+            .pl_2()
             .child(
-                row()
-                    .child(command(
+                quiet(
+                    command(
                         format!("discuss-tool-{id}"),
-                        compact(&m.tool_summary()),
-                        if open {
-                            ButtonKind::Selected
-                        } else {
-                            ButtonKind::Normal
-                        },
+                        "",
+                        ButtonKind::Normal,
                         p,
                         cx,
                         move |root, _, _| {
@@ -666,8 +832,24 @@ fn message(
                                 root.discuss.expanded_tools.insert(id.clone());
                             }
                         },
-                    ))
-                    .child(div().text_color(p.muted).child(state)),
+                    ),
+                    p,
+                )
+                .w_full()
+                .min_w_0()
+                .gap_1()
+                .font(font.font.clone())
+                .child(if open { "▾" } else { "›" })
+                .child(div().truncate().child(compact(&m.tool_summary())))
+                .when(!state.is_empty(), |row| {
+                    row.child(
+                        div()
+                            .ml_auto()
+                            .flex_none()
+                            .text_color(if m.tool_failed { p.danger } else { p.muted })
+                            .child(state),
+                    )
+                }),
             )
             .when(open, |card| {
                 let contents = [m.tool_input.as_deref(), m.tool_result.as_deref()]
@@ -677,6 +859,13 @@ fn message(
                     .join("\n\n");
                 card.child(
                     div()
+                        .id((
+                            ElementId::from("discuss-tool-details"),
+                            SharedString::from(m.id.clone()),
+                        ))
+                        .debug_selector(|| "discuss-tool-details".into())
+                        .max_h(px(160.))
+                        .overflow_y_scroll()
                         .p_2()
                         .bg(p.panel)
                         .font(font.font.clone())
@@ -693,47 +882,37 @@ fn message(
                 )))
             });
     }
-    let author = match m.role {
-        Role::User => "You",
-        Role::Assistant => "Assistant",
-        Role::Error => "Error",
-        Role::System => "Session",
-        Role::Tool => unreachable!(),
+    let caption = match m.role {
+        Role::Error => Some(("Error".into(), p.danger)),
+        Role::System => Some(("Session".into(), p.muted)),
+        Role::Assistant if show_run => m.run.as_ref().map(|run| (run.label(), p.muted)),
+        _ => None,
     };
-    col()
-        .p_2()
-        .rounded_md()
-        .bg(if m.role == Role::User { p.panel } else { p.bg })
-        .child(
-            row()
-                .justify_between()
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(if m.role == Role::Error {
-                            p.danger
-                        } else {
-                            p.muted
-                        })
-                        .child(author),
-                )
-                .when(!m.text.is_empty(), |bar| {
-                    bar.child(copy(
-                        format!("discuss-copy-{}", m.id),
-                        "Copy",
-                        m.text.clone(),
-                        p,
-                        cx,
-                    ))
-                }),
-        )
-        .children(
-            show_run
-                .then(|| m.run.as_ref())
-                .flatten()
-                .map(|run| div().text_sm().text_color(p.muted).child(run.label())),
-        )
+    let user = m.role == Role::User;
+    let content = col()
+        .gap_0()
+        .when(user, |card| {
+            card.max_w(relative(0.9))
+                .px_2()
+                .py_1()
+                .rounded_lg()
+                .bg(p.selected)
+        })
+        .children(caption.map(|(label, color)| div().text_xs().text_color(color).child(label)))
         .child(markdown::render(&m.text, p, font, w))
+        .when(!m.text.is_empty(), |card| {
+            card.child(div().flex().justify_end().child(quiet(
+                copy(
+                    format!("discuss-copy-{}", m.id),
+                    "Copy",
+                    m.text.clone(),
+                    p,
+                    cx,
+                ),
+                p,
+            )))
+        });
+    col().when(user, |outer| outer.items_end()).child(content)
 }
 
 fn transfer(
@@ -741,6 +920,7 @@ fn transfer(
     t: &DiscussThread,
     c: &DiscussController,
     p: Palette,
+    w: &Window,
     cx: &mut Cx<'_>,
 ) -> Option<Div> {
     let transfer = c.transfer.as_ref()?;
@@ -757,7 +937,7 @@ fn transfer(
             .child(
                 col()
                     .id("discuss-transfer-preview")
-                    .max_h(px(100.))
+                    .max_h((w.viewport_size().height * 0.12).min(px(100.)))
                     .overflow_y_scroll()
                     .bg(p.panel)
                     .p_2()
