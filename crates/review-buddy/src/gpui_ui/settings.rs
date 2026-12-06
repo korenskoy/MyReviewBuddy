@@ -165,7 +165,9 @@ pub(crate) fn render(
         Tab::Accounts => accounts_tab(view, p, cx),
         Tab::Ai => ai_tab(view, state, &settings, p, cx),
         Tab::Repositories => repos_tab(view, &settings, p, cx),
-    };
+    }
+    // Measure wrapped text at the same width the form will use for painting.
+    .w(window.viewport_size().width.min(px(580.)));
     div()
         .size_full()
         .flex()
@@ -184,6 +186,13 @@ pub(crate) fn render(
                 .overflow_y_scroll()
                 .min_h_0()
                 .flex_1()
+                .when(view.open_choice.is_some(), |scroll| {
+                    scroll.on_scroll_wheel(cx.listener(|root, _, _, cx| {
+                        if root.settings.open_choice.take().is_some() {
+                            cx.notify();
+                        }
+                    }))
+                })
                 .child(content),
         )
         .into_any_element()
@@ -194,8 +203,6 @@ fn form() -> Div {
         .flex()
         .flex_col()
         .gap_3()
-        .w_full()
-        .max_w(px(580.))
         .mx_auto()
         .p_4()
 }
@@ -1409,7 +1416,9 @@ fn ai_tab(
                 note(t(
                     "Automatic does not force a language. Changes apply to future answers and do not rewrite existing content.",
                     "Автоматический режим не задаёт язык. Настройка влияет только на будущие ответы и не меняет существующие.",
-                ), p).into_any_element(),
+                ), p)
+                .debug_selector(|| "ai-response-language-note".into())
+                .into_any_element(),
             ],
         ))
         .child(section(t("Default profile", "Профиль по умолчанию"), p, defaults))
@@ -1734,7 +1743,10 @@ mod tests {
             rt::Spawner,
             tests::support::{Harness, Opts},
         };
-        use gpui::{size, Modifiers, Render, TestAppContext, VisualTestContext};
+        use gpui::{
+            point, size, Modifiers, Render, ScrollDelta, ScrollWheelEvent, TestAppContext, TouchPhase,
+            VisualTestContext,
+        };
 
         struct Scene {
             root: Entity<Root>,
@@ -1750,16 +1762,21 @@ mod tests {
             }
         }
 
-        fn click(cx: &mut VisualTestContext, id: &'static str) {
+        fn draw(cx: &mut VisualTestContext) {
             cx.update(|window, app| {
                 window.refresh();
                 window.draw(app).clear();
             });
+        }
+
+        fn click(cx: &mut VisualTestContext, id: &'static str) {
+            draw(cx);
             let bounds = cx
                 .debug_bounds(id)
                 .unwrap_or_else(|| panic!("Missing control {id}"));
+            let width = cx.update(|window, _| window.viewport_size().width);
             assert!(
-                bounds.left() >= px(0.) && bounds.right() <= px(420.),
+                bounds.left() >= px(0.) && bounds.right() <= width,
                 "{id}: {bounds:?}"
             );
             cx.simulate_mouse_move(bounds.center(), None, Modifiers::none());
@@ -1793,12 +1810,69 @@ mod tests {
                     _observe: observe,
                 }
             });
-            cx.simulate_resize(size(px(420.), px(680.)));
+            cx.simulate_resize(size(px(800.), px(680.)));
             let root = scene.read_with(cx, |s, _| s.root.clone());
 
             click(cx, "AI");
+            draw(cx);
+            let hint = cx.debug_bounds("ai-response-language-note").unwrap();
+            let wide_card = cx.debug_bounds("settings-card-Language").unwrap();
+            assert!(hint.size.height >= px(34.), "{hint:?}");
+            assert!(hint.bottom() + px(8.) <= wide_card.bottom(), "{hint:?} {wide_card:?}");
+
+            cx.simulate_resize(size(px(420.), px(680.)));
+            draw(cx);
+            let toggle = cx.debug_bounds("ai-response-language").unwrap();
+            let card = cx.debug_bounds("settings-card-Language").unwrap();
+            let title = cx.debug_bounds("settings-title-Default profile").unwrap();
+            let provider = cx.debug_bounds("default-provider").unwrap();
+            let profile = cx.debug_bounds("settings-card-Default profile").unwrap();
+            let actions = cx.debug_bounds("settings-title-Profiles by action").unwrap();
+            assert_eq!(title.top() - card.bottom(), actions.top() - profile.bottom());
+            assert_eq!(actions.top() - profile.bottom(), px(12.));
+
             click(cx, "ai-response-language");
+            draw(cx);
+            assert_eq!(cx.debug_bounds("ai-response-language"), Some(toggle));
+            assert_eq!(cx.debug_bounds("settings-card-Language"), Some(card));
+            assert_eq!(
+                cx.debug_bounds("settings-title-Default profile"),
+                Some(title)
+            );
+            assert_eq!(cx.debug_bounds("default-provider"), Some(provider));
+            let first_option = cx.debug_bounds("ai-response-language-option-0").unwrap();
+            assert!(first_option.top() > toggle.bottom());
+            assert!(first_option.left() >= toggle.left() && first_option.right() <= toggle.right());
+            let assert_closed = |cx: &mut VisualTestContext| {
+                root.read_with(cx, |root, _| assert!(root.settings.open_choice.is_none()));
+            };
+            click(cx, "ai-response-language");
+            assert_closed(cx);
+            click(cx, "ai-response-language");
+            let outside = point(card.left() - px(2.), toggle.center().y);
+            cx.simulate_mouse_move(outside, None, Modifiers::none());
+            cx.simulate_click(outside, Modifiers::none());
+            assert_closed(cx);
+
+            click(cx, "ai-response-language");
+            cx.simulate_mouse_move(outside, None, Modifiers::none());
+            cx.simulate_event(ScrollWheelEvent {
+                position: outside,
+                delta: ScrollDelta::Pixels(point(px(0.), px(-20.))),
+                modifiers: Modifiers::none(),
+                touch_phase: TouchPhase::Moved,
+            });
+            assert_closed(cx);
+
+            cx.simulate_resize(size(px(420.), px(200.)));
+            click(cx, "ai-response-language");
+            draw(cx);
+            assert!(cx.debug_bounds("ai-response-language-option-0").unwrap().top() >= px(0.));
+            assert!(
+                cx.debug_bounds("ai-response-language-option-3").unwrap().bottom() <= px(200.)
+            );
             click(cx, "ai-response-language-option-1");
+            cx.simulate_resize(size(px(420.), px(680.)));
             let after_ai = services.settings();
             assert_eq!(after_ai.interface_language, InterfaceLanguage::English);
             assert_eq!(after_ai.ai_response_language, AiResponseLanguage::Interface);

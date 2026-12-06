@@ -1,7 +1,10 @@
+use std::{cell::Cell, rc::Rc};
+
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    div, px, AnyElement, Context, Div, FocusHandle, InteractiveElement, IntoElement, ParentElement,
-    ScrollHandle, SharedString, Stateful, StatefulInteractiveElement, Styled, Window,
+    anchored, deferred, div, px, relative, AnyElement, Bounds, Context, Div, FocusHandle,
+    InteractiveElement, IntoElement, ParentElement, ScrollHandle, SharedString, Stateful,
+    StatefulInteractiveElement, Styled, Window,
 };
 
 use super::super::{
@@ -11,6 +14,8 @@ use super::super::{
 use super::SettingsView;
 
 pub(super) type Cx<'a> = Context<'a, Root>;
+
+const CHOICE_WIDTH: f32 = 250.;
 
 pub(super) struct OpenChoice {
     id: SharedString,
@@ -91,8 +96,7 @@ pub(super) fn choices<T: Clone + PartialEq + 'static>(
     let mut list = div()
         .flex()
         .flex_col()
-        .gap_0p5()
-        .w(px(250.))
+        .w(px(CHOICE_WIDTH))
         .min_w_0()
         .max_w_full();
     let toggle = button(id.clone(), "", ButtonKind::Normal, p)
@@ -132,19 +136,30 @@ pub(super) fn choices<T: Clone + PartialEq + 'static>(
         })),
     );
     if let Some(open) = view.open_choice.as_ref().filter(|open| open.id == id) {
+        // The trigger handles its own click even though it sits outside the menu.
+        let trigger = Rc::new(Cell::new(Bounds::default()));
+        list = list.on_children_prepainted({
+            let trigger = trigger.clone();
+            move |children, window, _| {
+                trigger.set(children[0].intersect(&window.content_mask().bounds));
+            }
+        });
         let focused = open.index;
         let mut menu = div()
             .id((gpui::ElementId::from(id.clone()), "options"))
             .track_scroll(&open.scroll)
             .overflow_y_scroll()
+            .w(px(CHOICE_WIDTH))
             .max_h(px(164.))
             .flex_shrink_0()
             .flex()
             .flex_col()
+            .occlude()
             .bg(p.bg)
             .border_1()
             .border_color(p.border)
             .rounded_md()
+            .shadow_md()
             .p_1();
         for (index, option) in options.iter().enumerate() {
             let item = div()
@@ -176,20 +191,30 @@ pub(super) fn choices<T: Clone + PartialEq + 'static>(
             };
             menu = menu.child(item);
         }
-        list = list.child(menu).on_mouse_down_out(cx.listener({
+        let menu = menu.on_mouse_down_out(cx.listener({
             let id = id.clone();
-            move |root, _, _, cx| {
-                if root
-                    .settings
-                    .open_choice
-                    .as_ref()
-                    .is_some_and(|open| open.id == id)
+            move |root, event: &gpui::MouseDownEvent, _, cx| {
+                if !trigger.get().contains(&event.position)
+                    && root
+                        .settings
+                        .open_choice
+                        .as_ref()
+                        .is_some_and(|open| open.id == id)
                 {
                     root.settings.open_choice = None;
                     cx.notify();
                 }
             }
         }));
+        // Keep the popup outside the form's layout and its scrolling clip.
+        list = list.child(deferred(
+            div()
+                .absolute()
+                .left_0()
+                .top(relative(1.))
+                .mt_1()
+                .child(anchored().child(menu)),
+        ));
     }
     list.on_key_down(cx.listener(move |root, event: &gpui::KeyDownEvent, _, cx| {
         let key = event.keystroke.key.as_str();
@@ -261,6 +286,8 @@ pub(super) fn row(label: impl Into<SharedString>, control: impl IntoElement) -> 
 
 pub(super) fn note(text: impl Into<SharedString>, p: Palette) -> Div {
     div()
+        .w_full()
+        .min_w_0()
         .text_size(px(12.))
         .line_height(px(17.))
         .text_color(p.muted)
@@ -275,12 +302,21 @@ pub(super) fn section(
     div()
         .flex()
         .flex_col()
+        .flex_none()
         .gap_1p5()
-        .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child(title))
         .child(
             div()
+                .debug_selector(|| format!("settings-title-{title}"))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .child(title),
+        )
+        .child(
+            div()
+                .debug_selector(|| format!("settings-card-{title}"))
                 .flex()
                 .flex_col()
+                .w_full()
+                .min_w_0()
                 .gap_1()
                 .px_3()
                 .py_2()
