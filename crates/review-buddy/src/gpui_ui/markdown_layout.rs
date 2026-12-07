@@ -13,22 +13,35 @@ pub(crate) fn list_row(
     body: AnyElement,
     palette: Palette,
 ) -> Stateful<Div> {
+    let indent = (marker.chars().count() as f32 * 8.).max(18.) + 6.;
+    marked_row(id, marker, indent, body, palette)
+}
+
+pub(super) fn marked_row(
+    id: impl Into<ElementId>,
+    marker: SharedString,
+    indent: f32,
+    body: AnyElement,
+    palette: Palette,
+) -> Stateful<Div> {
+    // Measure the text at the padded width of the row. A zero-basis flex
+    // sibling can be measured at zero inside intrinsically sized quotes.
     div()
         .id(id)
+        .relative()
         .w_full()
         .min_w_0()
-        .flex()
-        .items_start()
-        .gap(px(6.))
+        .pl(px(indent))
         .child(
             div()
-                .flex_none()
-                .min_w(px(18.))
+                .absolute()
+                .left_0()
+                .top_0()
                 .whitespace_nowrap()
                 .text_color(palette.muted)
                 .child(marker),
         )
-        .child(div().flex_1().min_w_0().flex().flex_col().child(body))
+        .child(body)
 }
 
 /// Each cell is one rendered element. Missing cells leave empty tracks in their row.
@@ -40,7 +53,12 @@ pub(crate) fn table(
     palette: Palette,
 ) -> Stateful<Div> {
     let columns = rows.iter().map(Vec::len).fold(header.len(), usize::max);
-    let viewport = div().id(id).w_full().min_w_0().overflow_x_scroll();
+    let viewport = div()
+        .id(id)
+        .w_full()
+        .min_w_0()
+        .flex_shrink_0()
+        .overflow_x_scroll();
     if columns == 0 {
         return viewport;
     }
@@ -61,7 +79,7 @@ pub(crate) fn table(
                 .chain(rows)
                 .enumerate()
                 .map(|(row, cells)| {
-                    div().id(("markdown-row", row)).flex().children(
+                    div().id(("markdown-row", row)).flex().flex_shrink_0().children(
                         cells
                             .into_iter()
                             .map(Some)

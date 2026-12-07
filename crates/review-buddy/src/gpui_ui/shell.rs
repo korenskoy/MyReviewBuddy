@@ -902,6 +902,10 @@ impl ReviewBuddyWindow {
                     .min_h_0()
                     .min_w_0();
                 if !discussing || discuss_width.is_some() {
+                    let primary_width = workspace_width - discuss_width
+                        .filter(|_| discussing)
+                        .map(|width| width + sidebars::GRIP)
+                        .unwrap_or_default();
                     let mut primary = div().flex().flex_col().flex_1().min_h_0().min_w_0();
                     if overview {
                         primary = primary.child(self.overview_pre_review(palette, cx)).child(
@@ -909,23 +913,20 @@ impl ReviewBuddyWindow {
                                 &mut self.overview,
                                 &mut self.state,
                                 self.description.as_ref(),
+                                primary_width,
                                 window,
                                 cx,
                             ),
                         );
                     } else {
-                        let files_surface = workspace_width - discuss_width
-                            .filter(|_| discussing)
-                            .map(|width| width + sidebars::GRIP)
-                            .unwrap_or_default();
-                        let tree_max = (files_surface - px(340.) - sidebars::GRIP)
+                        let tree_max = (primary_width - px(340.) - sidebars::GRIP)
                             .clamp(Sidebar::Files.min(), Sidebar::Files.max());
                         let tree_width = self.sidebars.width(Sidebar::Files, window_width, tree_max);
                         let tree_resize = (tree_max > Sidebar::Files.min()).then(|| {
                             sidebars::grip(Sidebar::Files, tree_width, tree_max, palette, cx)
                                 .into_any_element()
                         });
-                        let width = files_surface - tree_width -
+                        let width = primary_width - tree_width -
                             if tree_resize.is_some() { sidebars::GRIP } else { px(0.) };
                         let metadata = self
                             .state

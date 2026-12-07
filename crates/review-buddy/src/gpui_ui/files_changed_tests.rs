@@ -42,6 +42,45 @@ fn jump(root: &Entity<ReviewBuddyWindow>, file: usize, cx: &mut VisualTestContex
 }
 
 #[gpui::test]
+fn diff_spacing_separates_visible_files_but_not_the_first_header(cx: &mut TestAppContext) {
+    let mut fixture = crate::tests::support::Harness::new();
+    fixture.load();
+    fixture.s().options.collapsed.insert(0);
+    fixture.s().rebuild_layout(true);
+    fixture.app.ui.show_sidebar = false;
+    let spare = AppState::new(fixture.services.clone(), fixture.app.spawner.clone());
+    let state = std::mem::replace(&mut fixture.app, spare);
+    let (_wake, idle) = async_channel::bounded(1);
+    let (_, jobs) = Spawner::inline();
+    let (root, cx) = cx.add_window_view(move |window, cx| {
+        ReviewBuddyWindow::new(state, jobs, idle, false, window, cx)
+    });
+    cx.simulate_resize(size(px(1000.), px(720.)));
+
+    for mode in [DiffViewMode::Unified, DiffViewMode::Split] {
+        root.update(cx, |root, cx| {
+            root.state.current_pr_mut().unwrap().set_mode(mode);
+            cx.notify();
+        });
+        draw(cx);
+        let first = cx.debug_bounds("diff-file-header-0").unwrap();
+        let second = cx.debug_bounds("diff-file-header-1").unwrap();
+        let top = root.read_with(cx, |root, _| root.files.diff_list.viewport_bounds().top());
+        assert_eq!(first.top(), top);
+        assert_eq!(second.top() - first.bottom(), px(12.));
+        assert_eq!(second.size.height, first.size.height);
+    }
+
+    root.update(cx, |root, cx| {
+        root.state.current_pr_mut().unwrap().file_filter = "File1.swift".into();
+        cx.notify();
+    });
+    draw(cx);
+    let top = root.read_with(cx, |root, _| root.files.diff_list.viewport_bounds().top());
+    assert_eq!(cx.debug_bounds("diff-file-header-1").unwrap().top(), top);
+}
+
+#[gpui::test]
 fn russian_files_controls_fit_and_search_keeps_focus(cx: &mut TestAppContext) {
     use review_buddy_core::language::InterfaceLanguage;
 

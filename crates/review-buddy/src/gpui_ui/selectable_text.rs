@@ -16,6 +16,18 @@ const COPY: &str = if cfg!(target_os = "macos") {
     "ctrl-c"
 };
 
+#[cfg(all(test, feature = "gpui-test-support"))]
+thread_local! {
+    static MEASURE_PAINT_OVERFLOW: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(all(test, feature = "gpui-test-support"))]
+pub(super) fn paint_overflow_count(draw: impl FnOnce()) -> usize {
+    MEASURE_PAINT_OVERFLOW.set(Some(0));
+    draw();
+    MEASURE_PAINT_OVERFLOW.replace(None).unwrap()
+}
+
 pub(super) fn bind_keys(cx: &mut App) {
     cx.bind_keys([KeyBinding::new(COPY, Copy, Some(CONTEXT))]);
 }
@@ -140,7 +152,7 @@ impl Element for Scope {
         &mut self,
         id: Option<&GlobalElementId>,
         _: Option<&InspectorElementId>,
-        _: Bounds<Pixels>,
+        _bounds: Bounds<Pixels>,
         _: &mut (),
         window: &mut Window,
         cx: &mut App,
@@ -169,6 +181,26 @@ impl Element for Scope {
         }
         self.frame.hits.borrow_mut().clear();
         self.child.prepaint(window, cx);
+        #[cfg(all(test, feature = "gpui-test-support"))]
+        MEASURE_PAINT_OVERFLOW.with(|count| {
+            if let Some(n) = count.get() {
+                let overflows = self
+                    .frame
+                    .hits
+                    .borrow()
+                    .iter()
+                    .filter(|hit| {
+                        let last = hit.text.char_indices().next_back().map(|(i, _)| i);
+                        last.and_then(|i| hit.layout.position_for_index(i))
+                            .is_some_and(|p| {
+                                let bottom = hit.hitbox.bounds.bottom().min(_bounds.bottom());
+                                p.y + hit.layout.line_height() > bottom + px(1.)
+                            })
+                    })
+                    .count();
+                count.set(Some(n + overflows));
+            }
+        });
         state
     }
 

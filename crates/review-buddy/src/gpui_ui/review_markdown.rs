@@ -289,12 +289,9 @@ impl Renderer<'_> {
                             separator,
                         ))
                         .into_any_element(),
-                    MarkdownBlock::Quote(inner) => div()
-                        .border_l_2()
-                        .border_color(p.border)
-                        .pl_2()
-                        .child(self.blocks(inner, style, separator, path))
-                        .into_any_element(),
+                    MarkdownBlock::Quote(inner) => {
+                        self.quote(inner, style, separator, path).into_any_element()
+                    }
                     MarkdownBlock::List(list) => div()
                         .w_full()
                         .min_w_0()
@@ -340,11 +337,39 @@ impl Renderer<'_> {
                     .id(ElementId::named_usize("markdown-block", i))
                     .w_full()
                     .min_w_0()
+                    .flex_shrink_0()
                     .debug_selector(|| format!("markdown-block-{path:?}"))
                     .child(body);
                 path.pop();
                 node
             }))
+    }
+
+    fn quote(
+        &mut self,
+        blocks: &[MarkdownBlock],
+        style: &TextStyle,
+        separator: &str,
+        path: &mut Vec<usize>,
+    ) -> Div {
+        let p = self.palette;
+        let quote = div().flex().flex_col().min_w_0().border_l_2().pl_2();
+        let Some((label, color, rest)) = alert(blocks, p) else {
+            return quote
+                .border_color(p.border)
+                .child(self.blocks(blocks, style, separator, path));
+        };
+        quote
+            .border_color(color)
+            .gap_1()
+            .child(
+                div()
+                    .text_color(color)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .debug_selector(|| "markdown-alert".into())
+                    .child(label),
+            )
+            .child(self.blocks(&rest, style, separator, path))
     }
 
     fn table(
@@ -422,43 +447,31 @@ impl Renderer<'_> {
         } else {
             summary
         };
-        let control = div()
-            .id("markdown-details-toggle")
-            .debug_selector(|| format!("markdown-details-{summary}"))
+        let label = div()
             .w_full()
             .min_w_0()
-            .flex()
-            .items_start()
-            .gap(px(5.))
-            .text_color(p.text)
-            .child(
-                div()
-                    .w(px(12.))
-                    .flex_none()
-                    .whitespace_nowrap()
-                    .text_color(p.muted)
-                    .child(if open { "▾" } else { "▸" }),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .debug_selector(|| format!("markdown-details-label-{summary}"))
-                    .child(Inline::parse(summary, None).text),
-            )
-            .when_some(disclosures, |button, state| {
-                button
-                    .tab_index(0)
-                    .cursor_pointer()
-                    .hover(|hover| hover.text_color(p.accent))
-                    .focus(|focus| focus.text_color(p.accent))
-                    .on_click(move |_, window, _| {
-                        state.borrow_mut().insert(key.clone(), !open);
-                        window.refresh();
-                    })
-            });
+            .debug_selector(|| format!("markdown-details-label-{summary}"))
+            .child(Inline::parse(summary, None).text);
+        let control = markdown_layout::marked_row(
+            "markdown-details-toggle",
+            if open { "▾" } else { "▸" }.into(),
+            17.,
+            label.into_any_element(),
+            p,
+        )
+        .debug_selector(|| format!("markdown-details-{summary}"))
+        .text_color(p.text)
+        .when_some(disclosures, |button, state| {
+            button
+                .tab_index(0)
+                .cursor_pointer()
+                .hover(|hover| hover.text_color(p.accent))
+                .focus(|focus| focus.text_color(p.accent))
+                .on_click(move |_, window, _| {
+                    state.borrow_mut().insert(key.clone(), !open);
+                    window.refresh();
+                })
+        });
         div()
             .w_full()
             .flex()
@@ -469,6 +482,9 @@ impl Renderer<'_> {
             .when(open, |view| {
                 view.child(
                     div()
+                        .flex()
+                        .flex_col()
+                        .min_w_0()
                         .border_l_1()
                         .border_color(p.border)
                         .pl_2()
@@ -580,6 +596,30 @@ impl Renderer<'_> {
         }
         column.children(parts).into_any_element()
     }
+}
+
+fn alert(
+    blocks: &[MarkdownBlock],
+    p: Palette,
+) -> Option<(&'static str, gpui::Rgba, Vec<MarkdownBlock>)> {
+    let [MarkdownBlock::Paragraph(first), rest @ ..] = blocks else {
+        return None;
+    };
+    let (marker, content) = first.split_once('\n').unwrap_or((first, ""));
+    let (label, color) = match marker.trim() {
+        "[!NOTE]" => (t("Note", "Примечание"), p.accent),
+        "[!TIP]" => (t("Tip", "Совет"), p.accent),
+        "[!IMPORTANT]" => (t("Important", "Важно"), p.accent),
+        "[!WARNING]" => (t("Warning", "Предупреждение"), p.danger),
+        "[!CAUTION]" => (t("Caution", "Осторожно"), p.danger),
+        _ => return None,
+    };
+    let mut body = Vec::with_capacity(rest.len() + usize::from(!content.is_empty()));
+    if !content.is_empty() {
+        body.push(MarkdownBlock::Paragraph(content.to_owned()));
+    }
+    body.extend_from_slice(rest);
+    Some((label, color, body))
 }
 
 fn suggestion(

@@ -354,7 +354,8 @@ pub(super) fn render(
             } else {
                 t("Collapse file", "Свернуть файл")
             };
-            base.h(ty.row_height.max(px(30.)))
+            let header = base.h(ty.row_height.max(px(30.)))
+                .debug_selector(|| format!("diff-file-header-{f}"))
                 .gap(px(if compact_russian { 3. } else { 7. }))
                 .px(px(7.))
                 .bg(p.panel)
@@ -435,8 +436,12 @@ pub(super) fn render(
                         |s, f| s.toggle_viewed(f),
                         cx,
                     ),
-                )
-                .into_any_element()
+                );
+            if root.files.rows.file_at(0) == Some(f) {
+                header.into_any_element()
+            } else {
+                div().pt(px(12.)).child(header).into_any_element()
+            }
         }
         RowKind::HunkHeader => {
             let h = row.a as usize;

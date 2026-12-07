@@ -67,6 +67,121 @@ fn press_enter(cx: &mut VisualTestContext) {
     cx.run_until_parked();
 }
 
+#[gpui::test]
+fn bot_markdown_does_not_paint_over_other_conversation_events(cx: &mut TestAppContext) {
+    let deploy = r#"
+### <span aria-hidden="true">✅</span> Deploy Preview ready
+
+| Name | Link |
+| :---: | :--- |
+| Latest commit | 0123456789abcdef0123456789abcdef01234567 |
+| Latest deploy log | <https://builds.example.test/projects/artificial-looking-slug/deploys/0123456789abcdef01234567> |
+| Deploy Preview | <https://deploy-preview-10000--some-long-example-project.example.test><br><span>Ready to review</span> |
+| Preview on mobile | <details><summary>Toggle QR Code</summary>Scan the QR code on a test device.</details> |
+
+*To change this notification, use [project settings](https://builds.example.test/settings).*
+"#;
+    let report = r#"
+[Explain Change →](https://review.example.test/sample-change)
+
+> [!IMPORTANT]
+> ### Review skipped
+>
+> Automatic reviews are disabled on this repository. Open the dashboard to check the configuration or ask for a new review.
+>
+> <details><summary>Configuration</summary>
+>
+> Change `reviews.review_status` in the project configuration.
+>
+> </details>
+>
+> Use the checkbox below to retry:
+> - [ ] Run configuration review again
+
+**Summarized by Review Bot**
+
+<details><summary>Walkthrough</summary>
+
+| Module | Summary |
+| :---: | :--- |
+| Settings | Shared config |
+
+</details>
+
+<details><summary>Review notes</summary>
+
+- [ ] Read the deployment checklist
+
+</details>
+"#;
+    let date = chrono::DateTime::from_timestamp(1_750_000_000, 0).unwrap();
+    let mut fixture = Harness::with(Opts {
+        threads_every: 0,
+        ..Default::default()
+    });
+    fixture.demo.set_detail(|detail| {
+        detail.body.clear();
+        detail.conversation = Some(PRConversation {
+            comments: [
+                ("deploy", deploy),
+                ("report", report),
+                ("redeploy", deploy),
+                ("human", "The deployment is ready for another look."),
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(i, (id, body))| ConversationComment {
+                id: id.into(),
+                author: id.into(),
+                author_avatar_url: None,
+                body: body.into(),
+                created_at: date + chrono::Duration::minutes(i as i64),
+                url: None,
+            })
+            .collect(),
+            ..Default::default()
+        });
+    });
+    fixture.load();
+    fixture.s().show_overview = true;
+    let (_, cx, _, _) = show(cx, &mut fixture);
+
+    for width in [400., 640., 1120.] {
+        cx.simulate_resize(size(px(width), px(2200.)));
+        assert_eq!(
+            super::super::selectable_text::paint_overflow_count(|| draw(cx)),
+            0,
+            "text paints beyond its allocated height at {width} pt"
+        );
+        let report = cx.debug_bounds("overview-event-report").unwrap();
+        let following = cx.debug_bounds("overview-author-redeploy").unwrap();
+        let alert = cx.debug_bounds("markdown-alert").unwrap();
+        assert!(alert.top() > report.top() && alert.bottom() < report.bottom());
+        assert!(report.bottom() < following.top());
+
+        for id in [
+            "markdown-details-label-Configuration",
+            "markdown-details-label-Walkthrough",
+            "markdown-details-label-Review notes",
+        ] {
+            let label = cx.debug_bounds(id).unwrap();
+            assert!(
+                label.size.width > px(55.) && label.size.height <= px(24.),
+                "{id}: {label:?}"
+            );
+            assert!(label.bottom() < following.top());
+        }
+    }
+
+    let before = cx.debug_bounds("overview-author-redeploy").unwrap().top();
+    click(cx, "markdown-details-Walkthrough");
+    assert_eq!(
+        super::super::selectable_text::paint_overflow_count(|| draw(cx)),
+        0
+    );
+    assert!(cx.debug_bounds("overview-author-redeploy").unwrap().top() > before);
+}
+
 fn drain(root: &Entity<ReviewBuddyWindow>, cx: &mut VisualTestContext, jobs: &Receiver<Job>) {
     // The test spawner posts model results. Drawing may also request a commit diff.
     loop {

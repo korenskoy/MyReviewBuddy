@@ -241,6 +241,7 @@ pub(crate) fn render(
     view: &mut ViewState,
     state: &mut AppState,
     description: Option<&markdown::Description>,
+    width: Pixels,
     window: &mut Window,
     cx: &mut Context<ReviewBuddyWindow>,
 ) -> AnyElement {
@@ -286,8 +287,8 @@ pub(crate) fn render(
         ),
     ];
     let mut page = column()
-        .max_w(px(900.))
-        .w_full()
+        // Give wrapped Markdown a definite width during both measurement and paint.
+        .w(width.min(px(900.)))
         .p_4()
         .gap_4()
         .child(
@@ -979,6 +980,7 @@ fn timeline(
     section.children(items.into_iter().map(|item| {
         div()
             .min_w_0()
+            .flex_shrink_0()
             .border_t_1()
             .border_color(p.border)
             .pt_2()
