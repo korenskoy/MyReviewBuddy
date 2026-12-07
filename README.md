@@ -10,7 +10,9 @@
   · <a href="#install">Installation</a> · <a href="#build-from-source">Build from source</a>
 </p>
 
-![Dark split diff with the file tree, a pinned file header, and expandable context](docs/screenshots/split.png)
+![Dark split diff of a generated PR, with a pinned file header and expandable context](docs/screenshots/split.png)
+
+*Review Buddy’s split diff, shown with a built-in demo PR rather than live GitHub data.*
 
 ## Install
 
@@ -43,8 +45,6 @@ requests and your own PRs. Use **Settings → Repositories** to manage the repos
   avatars when available, and render GitHub Markdown tables, alerts, images, and collapsible
   sections. Use GitHub to toggle task-list checkboxes. Failing and pending checks appear
   first. Merge, close, and reopen actions follow GitHub permissions and repository rules.
-
-![Light PR Overview showing failed and pending checks and a rendered review-bot comment](docs/screenshots/summary.png)
 
 You can select and copy text from the description, AI Summary, Discuss messages, and AI errors.
 
