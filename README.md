@@ -10,9 +10,9 @@
   · <a href="#install">Installation</a> · <a href="#build-from-source">Build from source</a>
 </p>
 
-![Dark split diff of a generated PR, with a pinned file header and expandable context](docs/screenshots/split.png)
+![Dark unified diff in Review Buddy 0.7.3, with the file tree and an inline review thread](docs/screenshots/files.png)
 
-*Review Buddy’s split diff, shown with a built-in demo PR rather than live GitHub data.*
+*Captured from the [0.7.3 release build](https://github.com/korenskoy/MyReviewBuddy/releases/tag/v0.7.3) with the built-in demo PR.*
 
 ## Install
 
