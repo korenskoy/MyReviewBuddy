@@ -1,10 +1,10 @@
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    div, px, uniform_list, AnyElement, AppContext, Context, Div, Entity, FocusHandle, Focusable,
+    div, px, uniform_list, AppContext, Context, Div, Entity, FocusHandle, Focusable,
     InteractiveElement, IntoElement, ParentElement, Pixels, ScrollStrategy, SharedString, Stateful,
     StatefulInteractiveElement, Styled, UniformListScrollHandle, Window,
 };
-use review_buddy_core::{codeowners::CodeOwners, DiffSet, FileStatus};
+use review_buddy_core::{DiffSet, FileStatus};
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
@@ -14,6 +14,7 @@ use super::{
     controls::{button, ButtonKind, Palette, TextInput, TextInputEvent},
     files_changed::visible_file,
     i18n::{is_russian, t},
+    settings::input::{select, Choice, ChoiceStyle, ChoiceView},
     shell::ReviewBuddyWindow,
 };
 use crate::{
@@ -36,9 +37,7 @@ pub(super) struct FileTreeView {
     scroll: UniformListScrollHandle,
     focus: Option<FocusHandle>,
     search: Option<Entity<TextInput>>,
-    owners_open: bool,
-    owners_key: Option<Arc<CodeOwners>>,
-    owners: Vec<(Option<OwnerFilter>, SharedString)>,
+    pub(super) owner_select: ChoiceView,
     order_open: bool,
 }
 
@@ -67,9 +66,6 @@ impl FileTreeView {
             (None, None) => false,
             _ => true,
         };
-        if changed_diff {
-            self.owners_key = None;
-        }
         if self.dirty
             || changed_diff
             || self.query != store.file_filter
@@ -136,27 +132,6 @@ impl FileTreeView {
             self.active = Some(store.current_file);
             if let Some(&ix) = self.item_by_file.get(&store.current_file) {
                 self.scroll.scroll_to_item(ix, ScrollStrategy::Top);
-            }
-        }
-        if self.owners_open {
-            if let OwnerLookup::Ready(rules, matches) = &store.owner_lookup {
-                if self
-                    .owners_key
-                    .as_ref()
-                    .is_none_or(|old| !Arc::ptr_eq(old, rules))
-                    || changed_diff
-                {
-                    self.owners_key = Some(rules.clone());
-                    self.owners = [(None, "".into()), (Some(OwnerFilter::Unowned), "".into())]
-                        .into_iter()
-                        .chain(matches.choices.iter().map(|(id, label)| {
-                            (Some(OwnerFilter::Owner(id.clone())), label.clone().into())
-                        }))
-                        .collect();
-                }
-            } else {
-                self.owners_key = None;
-                self.owners.clear();
             }
         }
     }
@@ -261,12 +236,7 @@ pub(super) fn render(
     )
     .track_scroll(view.scroll.clone())
     .size_full();
-    let owner_label = match &store.owner_filter {
-        Some(OwnerFilter::Unowned) => t("Unowned", "Без владельца"),
-        _ => store
-            .owner_filter_label()
-            .unwrap_or_else(|| t("Code owner", "Владелец кода")),
-    };
+    let owner_select = owner_select(&mut view.owner_select, store, width, p, cx);
     let file = store
         .current_diff_file()
         .filter(|f| view.item_by_file.contains_key(f));
@@ -285,7 +255,7 @@ pub(super) fn render(
     .focus(move |d| d.border_color(p.accent))
     .on_click(cx.listener(|root, _, _, cx| {
         root.files.tree.order_open = !root.files.tree.order_open;
-        root.files.tree.owners_open = false;
+        root.files.tree.owner_select.close();
         cx.notify();
     }));
     let total = store.files().len();
@@ -320,35 +290,7 @@ pub(super) fn render(
                 .flex_wrap()
                 .gap_1()
                 .text_size(px(11.))
-                .child(
-                    button(
-                        "owner-filter",
-                        owner_label.to_owned(),
-                        if store.owner_filter.is_some() || view.owners_open {
-                            ButtonKind::Selected
-                        } else {
-                            ButtonKind::Normal
-                        },
-                        p,
-                    )
-                    .min_w_0()
-                    .max_w_full()
-                    .overflow_hidden()
-                    .h(px(23.))
-                    .tab_index(0)
-                    .focus(move |d| d.border_color(p.accent))
-                    .on_click(cx.listener(|root, _, _, cx| {
-                        let tree = &mut root.files.tree;
-                        tree.owners_open = !tree.owners_open;
-                        tree.order_open = false;
-                        if tree.owners_open {
-                            if let Some(store) = root.state.current_pr_mut() {
-                                store.request_codeowners();
-                            }
-                        }
-                        cx.notify();
-                    })),
-                )
+                .child(owner_select)
                 .child(
                     button(
                         "tree-mode",
@@ -372,7 +314,6 @@ pub(super) fn render(
                 )
                 .children(file.map(|_| order_button.h(px(23.)))),
         )
-        .children(view.owners_open.then(|| owner_menu(view, store, p, cx)))
         .children((view.order_open && file.is_some()).then(|| {
             order_menu(
                 store.files()[file.unwrap()].path(),
@@ -558,91 +499,64 @@ fn row(
         }))
 }
 
-fn owner_menu(
-    view: &FileTreeView,
+fn owner_select(
+    view: &mut ChoiceView,
     store: &PRStore,
+    width: Pixels,
     p: Palette,
     cx: &mut Context<ReviewBuddyWindow>,
-) -> AnyElement {
-    if !matches!(store.owner_lookup, OwnerLookup::Ready(..)) {
-        let message = match &store.owner_lookup {
-            OwnerLookup::Missing => t("No CODEOWNERS file", "Нет файла CODEOWNERS"),
-            OwnerLookup::Failed(_) => t(
-                "Could not load CODEOWNERS. Reopen to retry.",
-                "Не удалось загрузить CODEOWNERS. Откройте список снова.",
-            ),
-            _ => t("Loading CODEOWNERS…", "Загрузка CODEOWNERS…"),
-        };
-        return div()
-            .px_2()
-            .py_1()
-            .text_xs()
-            .text_color(p.muted)
-            .child(message)
-            .children(store.owner_filter.is_some().then(|| {
-                button(
-                    "clear-code-owner",
-                    t("All owners", "Все владельцы"),
-                    ButtonKind::Normal,
-                    p,
-                )
-                .tab_index(0)
-                .on_click(cx.listener(|root, _, _, cx| {
-                    if let Some(store) = root.state.current_pr_mut() {
-                        store.set_owner_filter(None);
-                    }
-                    cx.notify();
-                }))
-            }))
-            .into_any_element();
+) -> Div {
+    let unowned = t("Unowned", "Без владельца");
+    let label = match &store.owner_filter {
+        Some(OwnerFilter::Unowned) => unowned,
+        _ => store
+            .owner_filter_label()
+            .unwrap_or_else(|| t("Code owner", "Владелец кода")),
+    };
+    let mut options = vec![Choice::new(None, t("All owners", "Все владельцы"))];
+    match &store.owner_lookup {
+        OwnerLookup::Ready(_, matches) => {
+            options.push(Choice::new(Some(OwnerFilter::Unowned), unowned));
+            options.extend(matches.choices.iter().map(|(id, label)| {
+                Choice::new(Some(OwnerFilter::Owner(id.clone())), label.clone())
+            }));
+        }
+        status => {
+            let message = match status {
+                OwnerLookup::Missing => t("No CODEOWNERS file", "Нет файла CODEOWNERS"),
+                OwnerLookup::Failed(_) => t(
+                    "Could not load CODEOWNERS. Reopen to retry.",
+                    "Не удалось загрузить CODEOWNERS. Откройте список снова.",
+                ),
+                _ => t("Loading CODEOWNERS…", "Загрузка CODEOWNERS…"),
+            };
+            options.push(Choice::new(None, message).unavailable());
+        }
     }
-    let height = view.owners.len().min(7) as f32 * 25.;
-    uniform_list(
-        "codeowners-menu",
-        view.owners.len(),
-        cx.processor(move |root, range: std::ops::Range<usize>, _, cx| {
-            range
-                .map(|ix| {
-                    let (owner, label) = root.files.tree.owners[ix].clone();
-                    let label = match &owner {
-                        None => t("All owners", "Все владельцы").into(),
-                        Some(OwnerFilter::Unowned) => t("Unowned", "Без владельца").into(),
-                        Some(OwnerFilter::Owner(_)) => label,
-                    };
-                    let selected = root
-                        .state
-                        .current_pr()
-                        .is_some_and(|s| s.owner_filter == owner);
-                    button(
-                        ix,
-                        label,
-                        if selected {
-                            ButtonKind::Selected
-                        } else {
-                            ButtonKind::Normal
-                        },
-                        p,
-                    )
-                    .w_full()
-                    .h(px(25.))
-                    .min_w_0()
-                    .overflow_hidden()
-                    .tab_index(0)
-                    .focus(move |d| d.border_color(p.accent))
-                    .on_click(cx.listener(move |root, _, _, cx| {
-                        root.files.tree.owners_open = false;
-                        if let Some(store) = root.state.current_pr_mut() {
-                            store.set_owner_filter(owner.clone());
-                        }
-                        cx.notify();
-                    }))
-                })
-                .collect()
-        }),
+    select(
+        view,
+        |root| &mut root.files.tree.owner_select,
+        "owner-filter",
+        label.to_owned(),
+        store.owner_filter.clone(),
+        options,
+        ChoiceStyle::Compact {
+            menu_width: width - px(8.),
+            active: store.owner_filter.is_some(),
+            on_open: |root| {
+                if let Some(store) = root.state.current_pr_mut() {
+                    store.request_codeowners();
+                }
+            },
+        },
+        p,
+        cx,
+        |root, owner, _| {
+            if let Some(store) = root.state.current_pr_mut() {
+                store.set_owner_filter(owner);
+            }
+        },
     )
-    .h(px(height))
-    .w_full()
-    .into_any_element()
 }
 
 fn order_menu(

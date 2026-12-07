@@ -243,6 +243,63 @@ impl ProviderAdapter for CatalogAdapter {
 }
 
 #[gpui::test]
+fn model_caption_fits_in_the_inline_summary(cx: &mut TestAppContext) {
+    let mut fixture = Harness::with_adapters(Opts::default(), |services| {
+        services
+            .adapters
+            .insert(Provider::OpenCode, Arc::new(CatalogAdapter::default()));
+    });
+    fixture.load();
+    let (root, cx) = mount_shell(&mut fixture, cx);
+    root.update(cx, |root, cx| {
+        root.state.ui.show_sidebar = false;
+        root.ai.show(Action::Summary);
+        root.ai.summary_profile_open = true;
+        cx.notify();
+    });
+
+    for (width, height) in [(900., 740.), (660., 650.)] {
+        cx.simulate_resize(size(px(width), px(height)));
+        for (model, max_height) in [("opencode/subq-savant-1.4-free", 46.), (GO_MODEL, 100.)] {
+            edit_pr(&root, cx, |store| {
+                store.ai_overrides.insert(
+                    Action::Summary,
+                    Profile {
+                        provider: Provider::OpenCode,
+                        model: Some(model.into()),
+                        effort: None,
+                    },
+                );
+            });
+            draw(cx);
+            let trigger = cx.debug_bounds("ai-model").unwrap();
+            let caption = cx.debug_bounds("ai-model-value").unwrap();
+            let effort = cx.debug_bounds("ai-effort").unwrap();
+            assert!(
+                caption.left() - trigger.left() <= px(11.),
+                "{model}: {caption:?}"
+            );
+            assert!(
+                caption.size.width >= trigger.size.width - px(36.),
+                "{model}: {caption:?}"
+            );
+            assert!(
+                caption.bottom() <= trigger.bottom(),
+                "{caption:?} outside {trigger:?}"
+            );
+            assert!(
+                trigger.bottom() < effort.top(),
+                "{trigger:?} overlaps {effort:?}"
+            );
+            assert!(
+                trigger.size.height <= px(max_height),
+                "{model}: {trigger:?}"
+            );
+        }
+    }
+}
+
+#[gpui::test]
 fn ai_widgets_run_cancel_switch_profiles_and_handle_findings(cx: &mut TestAppContext) {
     let adapter = Arc::new(CatalogAdapter::default());
     let mut fixture = Harness::with_adapters(Opts::default(), |services| {

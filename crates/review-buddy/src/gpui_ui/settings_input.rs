@@ -3,8 +3,8 @@ use std::{cell::Cell, collections::HashMap, rc::Rc};
 use gpui::prelude::FluentBuilder;
 use gpui::{
     anchored, deferred, div, point, px, relative, AnyElement, AppContext, Bounds, Context, Div,
-    Entity, FocusHandle, Focusable, InteractiveElement, IntoElement, ParentElement, ScrollHandle,
-    SharedString, Stateful, StatefulInteractiveElement, Styled, Subscription, Window,
+    Entity, FocusHandle, Focusable, InteractiveElement, IntoElement, ParentElement, Pixels,
+    ScrollHandle, SharedString, Stateful, StatefulInteractiveElement, Styled, Subscription, Window,
 };
 use review_buddy_core::ai::Model;
 
@@ -18,6 +18,16 @@ use super::SettingsView;
 pub(super) type Cx<'a> = Context<'a, Root>;
 
 const CHOICE_WIDTH: f32 = 250.;
+
+pub(in crate::gpui_ui) enum ChoiceStyle {
+    Plain,
+    Model,
+    Compact {
+        menu_width: Pixels,
+        active: bool,
+        on_open: fn(&mut Root),
+    },
+}
 
 struct OpenChoice {
     id: SharedString,
@@ -167,7 +177,7 @@ pub(super) fn choices<T: Clone + PartialEq + 'static>(
         current,
         selected,
         options,
-        false,
+        ChoiceStyle::Plain,
         p,
         cx,
         change,
@@ -195,7 +205,16 @@ pub(in crate::gpui_ui) fn model_choices(
         )
         .collect();
     select(
-        view, access, id, current, selected, options, true, p, cx, change,
+        view,
+        access,
+        id,
+        current,
+        selected,
+        options,
+        ChoiceStyle::Model,
+        p,
+        cx,
+        change,
     )
 }
 
@@ -206,7 +225,7 @@ pub(in crate::gpui_ui) fn select<T: Clone + PartialEq + 'static>(
     current: impl Into<SharedString>,
     selected: T,
     options: Vec<Choice<T>>,
-    model_menu: bool,
+    style: ChoiceStyle,
     p: Palette,
     cx: &mut Cx<'_>,
     change: impl Fn(&mut Root, T, &mut Cx<'_>) + Clone + 'static,
@@ -217,6 +236,16 @@ pub(in crate::gpui_ui) fn select<T: Clone + PartialEq + 'static>(
     view.captions.insert(id.clone(), current.clone());
     let open = view.open_choice.as_ref().filter(|open| open.id == id);
     let shown = open.is_some();
+    let model_menu = matches!(style, ChoiceStyle::Model);
+    let (trigger_width, menu_width, active, on_open) = match style {
+        ChoiceStyle::Compact {
+            menu_width,
+            active,
+            on_open,
+        } => (px(124.), menu_width, active || shown, Some(on_open)),
+        _ => (px(CHOICE_WIDTH), px(CHOICE_WIDTH), false, None),
+    };
+    let compact = on_open.is_some();
     let filter = open.and_then(|open| open.filter.as_ref().map(|(input, _)| input.clone()));
     let query = open.map_or_else(String::new, |open| open.query(cx));
     let options: Rc<[_]> = options.into();
@@ -229,6 +258,9 @@ pub(in crate::gpui_ui) fn select<T: Clone + PartialEq + 'static>(
     let first = (!query.is_empty())
         .then(|| visible.iter().position(|&i| options[i].enabled))
         .flatten();
+    let selected_index = visible
+        .iter()
+        .position(|&i| options[i].enabled && options[i].value == selected);
     let focus = view.focus(id.clone(), cx);
     let confirm = {
         let id = id.clone();
@@ -260,7 +292,7 @@ pub(in crate::gpui_ui) fn select<T: Clone + PartialEq + 'static>(
                 return;
             }
             view.close();
-            if model_menu {
+            if model_menu || compact {
                 window.focus(&focus);
             }
             if let Some(option) = option {
@@ -272,54 +304,85 @@ pub(in crate::gpui_ui) fn select<T: Clone + PartialEq + 'static>(
     let mut list = div()
         .flex()
         .flex_col()
-        .w(px(CHOICE_WIDTH))
+        .w(trigger_width)
         .min_w_0()
         .max_w_full();
-    let toggle = button(id.clone(), "", ButtonKind::Normal, p)
+    let kind = if active {
+        ButtonKind::Selected
+    } else {
+        ButtonKind::Normal
+    };
+    let toggle = button(id.clone(), "", kind, p)
         .debug_selector({
             let id = id.clone();
             move || id.to_string()
         })
         .w_full()
         .justify_between()
+        .when(compact, |toggle| {
+            toggle
+                .relative()
+                .h(px(23.))
+                .pr(px(22.))
+                .overflow_hidden()
+                .focus(move |style| style.border_1().border_color(p.accent))
+        })
         .when(model_menu, |toggle| {
             toggle
+                .relative()
                 .h_auto()
                 .min_h(px(28.))
+                .pr(px(25.))
                 .py_1()
+                .overflow_hidden()
                 .line_height(px(18.))
-                .gap_1()
-                .focus(move |style| style.border_1().px(px(9.)).border_color(p.accent))
+                .focus(move |style| style.border_1().border_color(p.accent))
         })
         .child(
             div()
+                .debug_selector(|| format!("{id}-value"))
                 .min_w_0()
-                .when(model_menu, |label| label.whitespace_normal())
+                // Measure wrapped text at the same definite width we paint.
+                .when(model_menu, |label| {
+                    label.w_full().flex_none().whitespace_normal()
+                })
+                .when(compact, |label| label.w_full().flex_none())
                 .when(!model_menu, |label| label.truncate())
                 .child(current),
         )
         .child(
             div()
                 .flex_none()
-                .when(model_menu, |arrow| arrow.h(px(18.)))
+                .when(model_menu || compact, |arrow| {
+                    arrow
+                        .absolute()
+                        .right(px(9.))
+                        .top_0()
+                        .bottom_0()
+                        .flex()
+                        .items_center()
+                })
                 .text_color(p.muted)
                 .child(if shown { "▴" } else { "▾" }),
         );
     list = list.child(focusable(toggle, &focus).on_click(cx.listener({
         let id = id.clone();
+        let focus = focus.clone();
         move |root, _, window, cx| {
             let view = access(root);
             if view.open_choice.as_ref().is_some_and(|open| open.id == id) {
                 view.close();
             } else {
-                view.open_choice = Some(OpenChoice::new(
-                    id.clone(),
-                    None,
-                    model_menu,
-                    access,
-                    window,
-                    cx,
-                ));
+                let index = if compact { selected_index } else { None };
+                let open = OpenChoice::new(id.clone(), index, model_menu, access, window, cx);
+                if let Some(index) = index {
+                    open.scroll.scroll_to_item(index);
+                }
+                view.open_choice = Some(open);
+                if let Some(on_open) = on_open {
+                    window.focus(&focus);
+                    on_open(root);
+                }
             }
             cx.notify();
         }
@@ -340,7 +403,13 @@ pub(in crate::gpui_ui) fn select<T: Clone + PartialEq + 'static>(
             .track_scroll(&open.scroll)
             .overflow_y_scroll()
             .min_h_0()
-            .max_h(px(if model_menu { 296. } else { 164. }))
+            .max_h(px(if model_menu {
+                296.
+            } else if compact {
+                192.
+            } else {
+                164.
+            }))
             .flex()
             .flex_col();
         for (index, &original_index) in visible.iter().enumerate() {
@@ -353,6 +422,7 @@ pub(in crate::gpui_ui) fn select<T: Clone + PartialEq + 'static>(
                 .flex_shrink_0()
                 .rounded_sm()
                 .text_color(if option.enabled { p.text } else { p.muted })
+                .when(compact, |item| item.whitespace_normal())
                 .child(option.label.clone());
             let item = if option.enabled {
                 let active =
@@ -366,7 +436,7 @@ pub(in crate::gpui_ui) fn select<T: Clone + PartialEq + 'static>(
                         let focus = focus.clone();
                         move |root, _, window, cx| {
                             access(root).close();
-                            if model_menu {
+                            if model_menu || compact {
                                 window.focus(&focus);
                             }
                             change(root, value.clone(), cx);
@@ -438,7 +508,7 @@ pub(in crate::gpui_ui) fn select<T: Clone + PartialEq + 'static>(
         } else {
             results
         }
-        .w(px(CHOICE_WIDTH))
+        .w(menu_width)
         .flex_shrink_0()
         .occlude()
         .bg(p.bg)
@@ -471,7 +541,18 @@ pub(in crate::gpui_ui) fn select<T: Clone + PartialEq + 'static>(
                 .child(anchored().child(menu)),
         ));
     }
-    list.on_key_down(
+    list.when(compact, |list| {
+        let id = id.clone();
+        list.capture_action(cx.listener(move |root, _: &Dismiss, _, cx| {
+            let view = access(root);
+            if view.open_choice.as_ref().is_some_and(|open| open.id == id) {
+                view.close();
+                cx.stop_propagation();
+                cx.notify();
+            }
+        }))
+    })
+    .on_key_down(
         cx.listener(move |root, event: &gpui::KeyDownEvent, window, cx| {
             let key = event.keystroke.key.as_str();
             let view = access(root);
@@ -489,9 +570,7 @@ pub(in crate::gpui_ui) fn select<T: Clone + PartialEq + 'static>(
                 if !same {
                     view.open_choice = Some(OpenChoice::new(
                         id.clone(),
-                        visible
-                            .iter()
-                            .position(|&i| options[i].enabled && options[i].value == selected),
+                        selected_index,
                         model_menu,
                         access,
                         window,
@@ -515,6 +594,11 @@ pub(in crate::gpui_ui) fn select<T: Clone + PartialEq + 'static>(
                     };
                     if let Some(index) = open.index {
                         open.scroll.scroll_to_item(index);
+                    }
+                }
+                if !same {
+                    if let Some(on_open) = on_open {
+                        on_open(root);
                     }
                 }
             } else if matches!(key, "tab") && same {

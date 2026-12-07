@@ -201,6 +201,122 @@ fn current_file_header_stays_clickable_and_is_pushed_up_by_the_next_file(cx: &mu
 }
 
 #[gpui::test]
+fn owner_select_overlays_tree_and_filters_files(cx: &mut TestAppContext) {
+    use crate::{
+        pr_store::{OwnerFilter, OwnerLookup},
+        tests::support::Harness,
+    };
+    use review_buddy_core::language::InterfaceLanguage;
+
+    cx.update(|app| {
+        app.bind_keys([gpui::KeyBinding::new(
+            "escape",
+            crate::gpui_ui::shell::Dismiss,
+            None,
+        )]);
+    });
+    let mut fixture = Harness::new();
+    fixture.load();
+    let path = fixture.path(0);
+    fixture
+        .demo
+        .set_codeowners(Ok(Some(format!("/{path} @demo/platform\n"))));
+    fixture.app.ui.show_sidebar = false;
+    let spare = AppState::new(fixture.services.clone(), fixture.app.spawner.clone());
+    let state = std::mem::replace(&mut fixture.app, spare);
+    let (_wake, idle) = async_channel::bounded(1);
+    let (_, jobs) = Spawner::inline();
+    let (root, cx) = cx.add_window_view(move |window, cx| {
+        ReviewBuddyWindow::new(state, jobs, idle, false, window, cx)
+    });
+    let click = |cx: &mut VisualTestContext, id| {
+        let at = cx.debug_bounds(id).unwrap().center();
+        cx.simulate_mouse_move(at, None, Modifiers::none());
+        cx.simulate_click(at, Modifiers::none());
+        draw(cx);
+    };
+    cx.simulate_resize(size(px(400.), px(680.)));
+    root.update(cx, |root, cx| {
+        root.state
+            .update_settings(|s| s.interface_language = InterfaceLanguage::Russian);
+        cx.notify();
+    });
+    draw(cx);
+
+    let tree = cx.debug_bounds("files-tree").unwrap();
+    let button = cx.debug_bounds("owner-filter").unwrap();
+    assert_eq!(button.size.height, px(23.));
+    assert!(cx.debug_bounds("owner-filter-value").unwrap().size.width > px(90.));
+    click(cx, "owner-filter");
+    root.read_with(cx, |root, _| {
+        assert!(matches!(
+            root.state.current_pr().unwrap().owner_lookup,
+            OwnerLookup::Loading(_)
+        ));
+    });
+    assert_eq!(cx.debug_bounds("files-tree"), Some(tree));
+    assert!(cx.debug_bounds("owner-filter-option-2").is_none());
+    root.update(cx, |root, cx| {
+        for job in fixture.take_jobs() {
+            job(&mut root.state);
+        }
+        cx.notify();
+    });
+    draw(cx);
+    let menu = cx.debug_bounds("owner-filter-results").unwrap();
+    assert!(menu.top() >= button.bottom());
+    assert!(menu.bottom() > tree.top());
+    assert_eq!(cx.debug_bounds("files-tree"), Some(tree));
+    assert_eq!(cx.debug_bounds("owner-filter"), Some(button));
+
+    click(cx, "owner-filter-option-2");
+    root.read_with(cx, |root, _| {
+        let store = root.state.current_pr().unwrap();
+        assert_eq!(
+            store.owner_filter,
+            Some(OwnerFilter::Owner("@demo/platform".into()))
+        );
+        assert_eq!(store.options.hidden_files.len(), store.files().len() - 1);
+        assert!(!store.options.hidden_files.contains(&0));
+        assert_eq!(
+            root.files.tree.owner_select.captions["owner-filter"],
+            "@demo/platform"
+        );
+        assert!(!root.files.tree.owner_select.is_open());
+    });
+    assert_eq!(cx.debug_bounds("files-tree").unwrap().top(), tree.top());
+
+    cx.simulate_keystrokes("down");
+    draw(cx);
+    root.read_with(cx, |root, _| assert!(root.files.tree.owner_select.is_open()));
+    cx.simulate_keystrokes("escape");
+    draw(cx);
+    root.read_with(cx, |root, _| assert!(!root.files.tree.owner_select.is_open()));
+
+    click(cx, "owner-filter");
+    cx.simulate_keystrokes("up enter");
+    draw(cx);
+    root.read_with(cx, |root, _| {
+        let store = root.state.current_pr().unwrap();
+        assert_eq!(store.owner_filter, Some(OwnerFilter::Unowned));
+        assert_eq!(store.options.hidden_files.len(), 1);
+        assert!(store.options.hidden_files.contains(&0));
+    });
+
+    cx.simulate_resize(size(px(1100.), px(680.)));
+    draw(cx);
+    let tree = cx.debug_bounds("files-tree").unwrap();
+    click(cx, "owner-filter");
+    assert_eq!(cx.debug_bounds("files-tree"), Some(tree));
+    click(cx, "owner-filter-option-0");
+    root.read_with(cx, |root, _| {
+        let store = root.state.current_pr().unwrap();
+        assert!(store.owner_filter.is_none());
+        assert!(store.options.hidden_files.is_empty());
+    });
+}
+
+#[gpui::test]
 fn russian_files_controls_fit_and_search_keeps_focus(cx: &mut TestAppContext) {
     use review_buddy_core::language::InterfaceLanguage;
 

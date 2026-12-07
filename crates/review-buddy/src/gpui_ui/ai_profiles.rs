@@ -15,7 +15,7 @@ use super::super::{
     controls::{button, ButtonKind, Palette},
     i18n::{self, t},
     selectable_text::Document,
-    settings::input::{model_choices, select, Choice, ChoiceView},
+    settings::input::{model_choices, select, Choice, ChoiceStyle, ChoiceView},
     shell::ReviewBuddyWindow,
 };
 
@@ -291,7 +291,7 @@ pub(in crate::gpui_ui) fn render(
                     .into_iter()
                     .map(|choice| Choice::new(choice, choice.label()))
                     .collect(),
-                false,
+                ChoiceStyle::Plain,
                 p,
                 cx,
                 {
@@ -406,7 +406,7 @@ pub(in crate::gpui_ui) fn render(
                                     .map(|level| Choice::new(Some(level.clone()), level.clone())),
                             )
                             .collect(),
-                        false,
+                        ChoiceStyle::Plain,
                         p,
                         cx,
                         {

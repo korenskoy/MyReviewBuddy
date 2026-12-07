@@ -5724,7 +5724,7 @@ dependencies = [
 
 [[package]]
 name = "review-buddy"
-version = "0.7.4"
+version = "0.7.5"
 dependencies = [
  "async-channel 2.5.0",
  "chrono",
@@ -5748,7 +5748,7 @@ dependencies = [
 
 [[package]]
 name = "review_buddy_core"
-version = "0.7.4"
+version = "0.7.5"
 dependencies = [
  "base64",
  "chrono",
