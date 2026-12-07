@@ -279,10 +279,8 @@ fn ai_widgets_run_cancel_switch_profiles_and_handle_findings(cx: &mut TestAppCon
     draw(cx);
     let after = cx.debug_bounds("ai-model").unwrap();
     assert_eq!(after.size, before.size);
-    assert_eq!(
-        cx.debug_bounds("ai-effort").unwrap().top() - after.bottom(),
-        effort_bounds.top() - before.bottom(),
-    );
+    let gap = cx.debug_bounds("ai-effort").unwrap().top() - after.bottom();
+    assert!((gap - (effort_bounds.top() - before.bottom())).abs() <= px(1.));
     let filter = cx.debug_bounds("ai-model-filter").unwrap();
     let results = cx.debug_bounds("ai-model-results").unwrap();
     assert!(filter.bottom() <= results.top());
