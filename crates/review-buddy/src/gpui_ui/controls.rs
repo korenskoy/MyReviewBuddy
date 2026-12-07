@@ -335,6 +335,10 @@ impl TextInput {
         &self.value
     }
 
+    pub(super) fn is_composing(&self) -> bool {
+        self.marked.is_some()
+    }
+
     pub(super) fn placeholder(&self) -> &str {
         self.placeholder.as_str()
     }

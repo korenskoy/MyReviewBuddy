@@ -16,7 +16,7 @@ use super::{
     i18n::{self, t},
     review::markdown,
     selectable_text::Document,
-    settings::font::CodeTypography,
+    settings::{font::CodeTypography, input::ChoiceView},
     shell::ReviewBuddyWindow,
 };
 use profiles::{col, command, notice, row, Target};
@@ -30,10 +30,12 @@ pub(crate) struct ViewState {
     summary_expanded: bool,
     pre_review_open: bool,
     pre_review_profile_open: bool,
+    pub(super) profile_choices: ChoiceView,
 }
 
 impl ViewState {
     pub(crate) fn show(&mut self, action: Action) {
+        self.profile_choices.close();
         match action {
             Action::Summary => {
                 self.close_pre_review();
@@ -55,6 +57,7 @@ impl ViewState {
     }
 
     pub(super) fn close_pre_review(&mut self) {
+        self.profile_choices.close();
         self.pre_review_open = false;
         self.pre_review_profile_open = false;
     }
@@ -64,6 +67,7 @@ impl ViewState {
     }
 
     pub(super) fn toggle_summary(&mut self) {
+        self.profile_choices.close();
         self.summary_open = !self.summary_open;
         self.summary_profile_open = false;
     }
@@ -133,6 +137,7 @@ pub(crate) fn render(
                 if root.ai.selected() == Some(action) {
                     let open = root.ai.profile_open(action);
                     *open = !*open;
+                    root.ai.profile_choices.close();
                 }
             },
         ))
@@ -245,6 +250,7 @@ pub(crate) fn render(
                             action,
                         },
                         store,
+                        &mut view.profile_choices,
                         p,
                         cx,
                     )

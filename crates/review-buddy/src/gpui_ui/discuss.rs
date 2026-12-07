@@ -25,7 +25,7 @@ use super::{
     diff_geometry::DisplayLine,
     i18n::{self, t},
     review::markdown,
-    settings::font::CodeTypography,
+    settings::{font::CodeTypography, input::ChoiceView},
     shell::ReviewBuddyWindow,
     text_editor::{TextEditor, TextEditorEvent},
 };
@@ -40,6 +40,7 @@ pub(crate) struct ViewState {
     editor: Option<Editor>,
     scroll: ScrollHandle,
     profile_open: Option<Action>,
+    pub(super) profile_choices: ChoiceView,
     expanded_tools: HashSet<String>,
     replaces_diff: bool,
 }
@@ -446,7 +447,7 @@ fn conversation(
         .is_none()
         .then_some(view.profile_open)
         .flatten()
-        .map(|action| profile_popup(store, thread, action, p, w, cx));
+        .map(|action| profile_popup(&mut view.profile_choices, store, thread, action, p, w, cx));
     col()
         .flex_1()
         .min_h_0()
@@ -516,6 +517,7 @@ fn profile_toggle(open: Option<Action>, p: Palette, cx: &mut Cx<'_>) -> Stateful
         p,
         cx,
         |root, _, _| {
+            root.discuss.profile_choices.close();
             root.discuss.profile_open = root
                 .discuss
                 .profile_open
@@ -526,77 +528,81 @@ fn profile_toggle(open: Option<Action>, p: Palette, cx: &mut Cx<'_>) -> Stateful
 }
 
 fn profile_popup(
+    choices: &mut ChoiceView,
     store: &PRStore,
     thread: &DiscussThread,
     selected: Action,
     p: Palette,
     w: &Window,
     cx: &mut Cx<'_>,
-) -> Deferred {
-    deferred(
-        col()
-            .id("discuss-profile-popup")
-            .absolute()
-            .left_2()
-            .right_2()
-            .bottom(relative(1.))
-            .max_h((w.viewport_size().height * 0.4).min(px(240.)))
-            .occlude()
-            .p_2()
-            .gap_1()
-            .rounded_md()
-            .border_1()
-            .border_color(p.border)
-            .bg(p.bg)
-            .shadow_md()
-            .child(
-                row().gap_1().children(
-                    [
-                        (
-                            Action::Discuss,
-                            i18n::action(Action::Discuss),
-                            "discuss-profile-select-discuss",
-                        ),
-                        (
-                            Action::DraftComment,
-                            t("Draft comment", "Черновик комментария"),
-                            "discuss-profile-draft",
-                        ),
-                        (Action::Fix, t("Fix it", "Исправить"), "discuss-profile-fix"),
-                    ]
-                    .map(|(action, label, id)| {
-                        command(
-                            id,
-                            label,
-                            if action == selected {
-                                ButtonKind::Selected
-                            } else {
-                                ButtonKind::Normal
-                            },
-                            p,
-                            cx,
-                            move |root, _, _| root.discuss.profile_open = Some(action),
-                        )
-                    }),
-                ),
-            )
-            .child(
-                col()
-                    .id("discuss-profile-scroll")
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .child(profiles::render(
-                        Target {
-                            pr: store.pr_ref.clone(),
-                            thread: Some(thread.id.clone()),
-                            action: selected,
+) -> Stateful<Div> {
+    // The footer paints this last. A deferred parent cannot contain a deferred select menu.
+    col()
+        .id("discuss-profile-popup")
+        .absolute()
+        .left_2()
+        .right_2()
+        .bottom(relative(1.))
+        .max_h((w.viewport_size().height * 0.4).min(px(240.)))
+        .occlude()
+        .p_2()
+        .gap_1()
+        .rounded_md()
+        .border_1()
+        .border_color(p.border)
+        .bg(p.bg)
+        .shadow_md()
+        .child(
+            row().gap_1().children(
+                [
+                    (
+                        Action::Discuss,
+                        i18n::action(Action::Discuss),
+                        "discuss-profile-select-discuss",
+                    ),
+                    (
+                        Action::DraftComment,
+                        t("Draft comment", "Черновик комментария"),
+                        "discuss-profile-draft",
+                    ),
+                    (Action::Fix, t("Fix it", "Исправить"), "discuss-profile-fix"),
+                ]
+                .map(|(action, label, id)| {
+                    command(
+                        id,
+                        label,
+                        if action == selected {
+                            ButtonKind::Selected
+                        } else {
+                            ButtonKind::Normal
                         },
-                        store,
                         p,
                         cx,
-                    )),
+                        move |root, _, _| {
+                            root.discuss.profile_choices.close();
+                            root.discuss.profile_open = Some(action);
+                        },
+                    )
+                }),
             ),
-    )
+        )
+        .child(
+            col()
+                .id("discuss-profile-scroll")
+                .min_h_0()
+                .overflow_y_scroll()
+                .child(profiles::render(
+                    Target {
+                        pr: store.pr_ref.clone(),
+                        thread: Some(thread.id.clone()),
+                        action: selected,
+                    },
+                    store,
+                    choices,
+                    p,
+                    cx,
+                )),
+        )
 }
 
 fn anchor(
@@ -821,6 +827,7 @@ fn prepare_editor(
         .is_some_and(|editor| editor.thread == *id && editor.pr == *pr);
     if changed {
         view.profile_open = None;
+        view.profile_choices.close();
         view.expanded_tools.clear();
         view.scroll = ScrollHandle::new();
         let input =

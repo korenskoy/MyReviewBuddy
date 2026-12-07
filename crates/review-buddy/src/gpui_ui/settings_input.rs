@@ -1,15 +1,17 @@
-use std::{cell::Cell, rc::Rc};
+use std::{cell::Cell, collections::HashMap, rc::Rc};
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    anchored, deferred, div, px, relative, AnyElement, Bounds, Context, Div, FocusHandle,
-    InteractiveElement, IntoElement, ParentElement, ScrollHandle, SharedString, Stateful,
-    StatefulInteractiveElement, Styled, Window,
+    anchored, deferred, div, point, px, relative, AnyElement, AppContext, Bounds, Context, Div,
+    Entity, FocusHandle, Focusable, InteractiveElement, IntoElement, ParentElement, ScrollHandle,
+    SharedString, Stateful, StatefulInteractiveElement, Styled, Subscription, Window,
 };
+use review_buddy_core::ai::Model;
 
 use super::super::{
-    controls::{button, ButtonKind, Palette},
-    shell::ReviewBuddyWindow as Root,
+    controls::{button, ButtonKind, Palette, Submit, TextInput, TextInputEvent},
+    i18n::t,
+    shell::{Dismiss, ReviewBuddyWindow as Root, SubmitReview},
 };
 use super::SettingsView;
 
@@ -17,13 +19,77 @@ pub(super) type Cx<'a> = Context<'a, Root>;
 
 const CHOICE_WIDTH: f32 = 250.;
 
-pub(super) struct OpenChoice {
+struct OpenChoice {
     id: SharedString,
     index: Option<usize>,
     scroll: ScrollHandle,
+    filter: Option<(Entity<TextInput>, Subscription)>,
 }
 
-pub(super) struct Choice<T> {
+impl OpenChoice {
+    fn new(
+        id: SharedString,
+        index: Option<usize>,
+        model_menu: bool,
+        access: fn(&mut Root) -> &mut ChoiceView,
+        window: &mut Window,
+        cx: &mut Cx<'_>,
+    ) -> Self {
+        let filter = model_menu.then(|| {
+            let input = cx.new(|cx| TextInput::new("", t("Filter models…", "Фильтр моделей…"), cx));
+            let events = cx.subscribe(&input, move |root, _, event, cx| {
+                if matches!(event, TextInputEvent::Changed) {
+                    if let Some(open) = &mut access(root).open_choice {
+                        open.index = None;
+                        open.scroll.set_offset(point(px(0.), px(0.)));
+                        cx.notify();
+                    }
+                }
+            });
+            window.focus(&input.focus_handle(cx));
+            (input, events)
+        });
+        Self {
+            id,
+            index,
+            scroll: ScrollHandle::new(),
+            filter,
+        }
+    }
+
+    fn query(&self, cx: &gpui::App) -> String {
+        self.filter.as_ref().map_or_else(String::new, |(input, _)| {
+            input.read(cx).value().trim().to_lowercase()
+        })
+    }
+}
+
+#[derive(Default)]
+pub(in crate::gpui_ui) struct ChoiceView {
+    focus: HashMap<SharedString, FocusHandle>,
+    open_choice: Option<OpenChoice>,
+    #[cfg(all(test, feature = "gpui-test-support"))]
+    pub(in crate::gpui_ui) captions: HashMap<SharedString, SharedString>,
+}
+
+impl ChoiceView {
+    fn focus(&mut self, id: SharedString, cx: &mut Cx<'_>) -> FocusHandle {
+        self.focus
+            .entry(id)
+            .or_insert_with(|| cx.focus_handle().tab_index(0).tab_stop(true))
+            .clone()
+    }
+
+    pub(in crate::gpui_ui) fn is_open(&self) -> bool {
+        self.open_choice.is_some()
+    }
+
+    pub(in crate::gpui_ui) fn close(&mut self) -> bool {
+        self.open_choice.take().is_some()
+    }
+}
+
+pub(in crate::gpui_ui) struct Choice<T> {
     pub value: T,
     label: SharedString,
     enabled: bool,
@@ -67,7 +133,7 @@ pub(super) fn command(
     let id = id.into();
     focusable(
         button(id.clone(), label, kind, p),
-        &view.focus(id.clone(), cx),
+        &view.choices.focus(id.clone(), cx),
     )
     .debug_selector(move || id.to_string())
     .on_click(cx.listener({
@@ -94,12 +160,115 @@ pub(super) fn choices<T: Clone + PartialEq + 'static>(
     cx: &mut Cx<'_>,
     change: impl Fn(&mut Root, T, &mut Cx<'_>) + Clone + 'static,
 ) -> Div {
+    select(
+        &mut view.choices,
+        |root| &mut root.settings.choices,
+        id,
+        current,
+        selected,
+        options,
+        false,
+        p,
+        cx,
+        change,
+    )
+}
+
+pub(in crate::gpui_ui) fn model_choices(
+    view: &mut ChoiceView,
+    access: fn(&mut Root) -> &mut ChoiceView,
+    id: impl Into<SharedString>,
+    selected: Option<String>,
+    models: &[Model],
+    p: Palette,
+    cx: &mut Cx<'_>,
+    change: impl Fn(&mut Root, Option<String>, &mut Cx<'_>) + Clone + 'static,
+) -> Div {
+    let default = t("Provider default", "По умолчанию у провайдера");
+    let current = selected.as_deref().unwrap_or(default).to_owned();
+    let options = std::iter::once(Choice::new(None, default))
+        .chain(
+            models
+                .iter()
+                .filter(|model| model.id != "default")
+                .map(|model| Choice::new(Some(model.id.clone()), model.id.clone())),
+        )
+        .collect();
+    select(
+        view, access, id, current, selected, options, true, p, cx, change,
+    )
+}
+
+pub(in crate::gpui_ui) fn select<T: Clone + PartialEq + 'static>(
+    view: &mut ChoiceView,
+    access: fn(&mut Root) -> &mut ChoiceView,
+    id: impl Into<SharedString>,
+    current: impl Into<SharedString>,
+    selected: T,
+    options: Vec<Choice<T>>,
+    model_menu: bool,
+    p: Palette,
+    cx: &mut Cx<'_>,
+    change: impl Fn(&mut Root, T, &mut Cx<'_>) + Clone + 'static,
+) -> Div {
     let id = id.into();
     let current = current.into();
     #[cfg(all(test, feature = "gpui-test-support"))]
-    view.choice_captions.insert(id.clone(), current.clone());
+    view.captions.insert(id.clone(), current.clone());
     let open = view.open_choice.as_ref().filter(|open| open.id == id);
     let shown = open.is_some();
+    let filter = open.and_then(|open| open.filter.as_ref().map(|(input, _)| input.clone()));
+    let query = open.map_or_else(String::new, |open| open.query(cx));
+    let options: Rc<[_]> = options.into();
+    let visible: Rc<[_]> = options
+        .iter()
+        .enumerate()
+        .filter(|(_, option)| query.is_empty() || option.label.to_lowercase().contains(&query))
+        .map(|(index, _)| index)
+        .collect();
+    let first = (!query.is_empty())
+        .then(|| visible.iter().position(|&i| options[i].enabled))
+        .flatten();
+    let focus = view.focus(id.clone(), cx);
+    let confirm = {
+        let id = id.clone();
+        let options = options.clone();
+        let visible = visible.clone();
+        let change = change.clone();
+        let focus = focus.clone();
+        move |root: &mut Root, window: &mut Window, cx: &mut Cx<'_>| {
+            let view = access(root);
+            let Some(open) = view.open_choice.as_ref().filter(|open| open.id == id) else {
+                return;
+            };
+            let current_query = open.query(cx);
+            let option = if current_query == query {
+                open.index
+                    .or(first)
+                    .and_then(|index| visible.get(index).copied())
+            } else if current_query.is_empty() {
+                None
+            } else {
+                // Enter can arrive before the first frame with the new filter.
+                options.iter().position(|option| {
+                    option.enabled && option.label.to_lowercase().contains(&current_query)
+                })
+            }
+            .and_then(|index| options.get(index))
+            .filter(|option| option.enabled);
+            if option.is_none() && !current_query.is_empty() {
+                return;
+            }
+            view.close();
+            if model_menu {
+                window.focus(&focus);
+            }
+            if let Some(option) = option {
+                change(root, option.value.clone(), cx);
+            }
+            cx.notify();
+        }
+    };
     let mut list = div()
         .flex()
         .flex_col()
@@ -113,35 +282,48 @@ pub(super) fn choices<T: Clone + PartialEq + 'static>(
         })
         .w_full()
         .justify_between()
-        .child(div().min_w_0().truncate().child(current))
+        .when(model_menu, |toggle| {
+            toggle
+                .h_auto()
+                .min_h(px(28.))
+                .py_1()
+                .line_height(px(18.))
+                .gap_1()
+                .focus(move |style| style.border_1().px(px(9.)).border_color(p.accent))
+        })
+        .child(
+            div()
+                .min_w_0()
+                .when(model_menu, |label| label.whitespace_normal())
+                .when(!model_menu, |label| label.truncate())
+                .child(current),
+        )
         .child(
             div()
                 .flex_none()
+                .when(model_menu, |arrow| arrow.h(px(18.)))
                 .text_color(p.muted)
                 .child(if shown { "▴" } else { "▾" }),
         );
-    list = list.child(
-        focusable(toggle, &view.focus(id.clone(), cx)).on_click(cx.listener({
-            let id = id.clone();
-            move |root, _, _, cx| {
-                if root
-                    .settings
-                    .open_choice
-                    .as_ref()
-                    .is_some_and(|open| open.id == id)
-                {
-                    root.settings.open_choice = None;
-                } else {
-                    root.settings.open_choice = Some(OpenChoice {
-                        id: id.clone(),
-                        index: None,
-                        scroll: ScrollHandle::new(),
-                    });
-                }
-                cx.notify();
+    list = list.child(focusable(toggle, &focus).on_click(cx.listener({
+        let id = id.clone();
+        move |root, _, window, cx| {
+            let view = access(root);
+            if view.open_choice.as_ref().is_some_and(|open| open.id == id) {
+                view.close();
+            } else {
+                view.open_choice = Some(OpenChoice::new(
+                    id.clone(),
+                    None,
+                    model_menu,
+                    access,
+                    window,
+                    cx,
+                ));
             }
-        })),
-    );
+            cx.notify();
+        }
+    })));
     if let Some(open) = view.open_choice.as_ref().filter(|open| open.id == id) {
         // The trigger handles its own click even though it sits outside the menu.
         let trigger = Rc::new(Cell::new(Bounds::default()));
@@ -151,27 +333,21 @@ pub(super) fn choices<T: Clone + PartialEq + 'static>(
                 trigger.set(children[0].intersect(&window.content_mask().bounds));
             }
         });
-        let focused = open.index;
-        let mut menu = div()
+        let focused = open.index.or(first);
+        let mut results = div()
             .id((gpui::ElementId::from(id.clone()), "options"))
+            .debug_selector(|| format!("{id}-results"))
             .track_scroll(&open.scroll)
             .overflow_y_scroll()
-            .w(px(CHOICE_WIDTH))
-            .max_h(px(164.))
-            .flex_shrink_0()
+            .min_h_0()
+            .max_h(px(if model_menu { 296. } else { 164. }))
             .flex()
-            .flex_col()
-            .occlude()
-            .bg(p.bg)
-            .border_1()
-            .border_color(p.border)
-            .rounded_md()
-            .shadow_md()
-            .p_1();
-        for (index, option) in options.iter().enumerate() {
+            .flex_col();
+        for (index, &original_index) in visible.iter().enumerate() {
+            let option = &options[original_index];
             let item = div()
-                .id((id.clone(), index))
-                .debug_selector(|| format!("{id}-option-{index}"))
+                .id((id.clone(), original_index))
+                .debug_selector(|| format!("{id}-option-{original_index}"))
                 .px_2()
                 .py_1()
                 .flex_shrink_0()
@@ -187,8 +363,12 @@ pub(super) fn choices<T: Clone + PartialEq + 'static>(
                     .on_click(cx.listener({
                         let change = change.clone();
                         let value = option.value.clone();
-                        move |root, _, _, cx| {
-                            root.settings.open_choice = None;
+                        let focus = focus.clone();
+                        move |root, _, window, cx| {
+                            access(root).close();
+                            if model_menu {
+                                window.focus(&focus);
+                            }
                             change(root, value.clone(), cx);
                             cx.notify();
                         }
@@ -196,34 +376,87 @@ pub(super) fn choices<T: Clone + PartialEq + 'static>(
             } else {
                 item
             };
-            menu = if let Some(title) = option.group {
-                menu.child(
-                    div().flex().flex_col().flex_shrink_0().child(
-                        div()
-                            .debug_selector(|| format!("{id}-group-{title}"))
-                            .px_2()
-                            .pt_1()
-                            .text_size(px(11.))
-                            .text_color(p.muted)
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child(title),
-                    ).child(item),
+            results = if let Some(title) = option.group {
+                results.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_shrink_0()
+                        .child(
+                            div()
+                                .debug_selector(|| format!("{id}-group-{title}"))
+                                .px_2()
+                                .pt_1()
+                                .text_size(px(11.))
+                                .text_color(p.muted)
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .child(title),
+                        )
+                        .child(item),
                 )
             } else {
-                menu.child(item)
+                results.child(item)
             };
         }
+        let menu = if let Some(filter) = filter {
+            let submit = confirm.clone();
+            let dismiss_focus = focus.clone();
+            div()
+                .id((gpui::ElementId::from(id.clone()), "filter-menu"))
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .flex_none()
+                        .debug_selector(|| format!("{id}-filter"))
+                        .child(filter.clone()),
+                )
+                .child(results.when(visible.is_empty(), |results| {
+                    results.child(
+                        div()
+                            .debug_selector(|| format!("{id}-no-matches"))
+                            .px_2()
+                            .py_1()
+                            .text_color(p.muted)
+                            .child(t("No matching models", "Модели не найдены")),
+                    )
+                }))
+                .capture_action(cx.listener(move |root, _: &Submit, window, cx| {
+                    if !filter.read(cx).is_composing() {
+                        submit(root, window, cx);
+                        cx.stop_propagation();
+                    }
+                }))
+                .capture_action(cx.listener(move |root, _: &Dismiss, window, cx| {
+                    access(root).close();
+                    window.focus(&dismiss_focus);
+                    cx.stop_propagation();
+                    cx.notify();
+                }))
+                .capture_action(|_: &SubmitReview, _, cx| cx.stop_propagation())
+        } else {
+            results
+        }
+        .w(px(CHOICE_WIDTH))
+        .flex_shrink_0()
+        .occlude()
+        .bg(p.bg)
+        .border_1()
+        .border_color(p.border)
+        .rounded_md()
+        .shadow_md()
+        .p_1();
         let menu = menu.on_mouse_down_out(cx.listener({
             let id = id.clone();
             move |root, event: &gpui::MouseDownEvent, _, cx| {
                 if !trigger.get().contains(&event.position)
-                    && root
-                        .settings
+                    && access(root)
                         .open_choice
                         .as_ref()
                         .is_some_and(|open| open.id == id)
                 {
-                    root.settings.open_choice = None;
+                    access(root).close();
                     cx.notify();
                 }
             }
@@ -238,61 +471,66 @@ pub(super) fn choices<T: Clone + PartialEq + 'static>(
                 .child(anchored().child(menu)),
         ));
     }
-    list.on_key_down(cx.listener(move |root, event: &gpui::KeyDownEvent, _, cx| {
-        let key = event.keystroke.key.as_str();
-        let same = root
-            .settings
-            .open_choice
-            .as_ref()
-            .is_some_and(|open| open.id == id);
-        if key == "escape" && same {
-            root.settings.open_choice = None;
-        } else if matches!(key, "enter" | "space") && same {
-            if let Some(index) = root.settings.open_choice.take().and_then(|open| open.index) {
-                if let Some(option) = options.get(index).filter(|option| option.enabled) {
-                    change(root, option.value.clone(), cx);
+    list.on_key_down(
+        cx.listener(move |root, event: &gpui::KeyDownEvent, window, cx| {
+            let key = event.keystroke.key.as_str();
+            let view = access(root);
+            let same = view.open_choice.as_ref().is_some_and(|open| open.id == id);
+            if key == "escape" && same {
+                view.close();
+                if model_menu {
+                    window.focus(&focus);
                 }
-            }
-        } else if matches!(key, "enter" | "space" | "up" | "down") {
-            if !same {
-                root.settings.open_choice = Some(OpenChoice {
-                    id: id.clone(),
-                    index: options
-                        .iter()
-                        .position(|option| option.enabled && option.value == selected),
-                    scroll: ScrollHandle::new(),
-                });
-            }
-            if let Some(open) = &mut root.settings.open_choice {
-                open.index = match (key, same) {
-                    ("up", true) => (0..open.index.unwrap_or(options.len()))
-                        .rev()
-                        .find(|&i| options[i].enabled)
-                        .or(open.index),
-                    ("down", true) => ((open.index.map_or(0, |i| i + 1))..options.len())
-                        .find(|&i| options[i].enabled)
-                        .or(open.index),
-                    ("up", false) => open
-                        .index
-                        .or_else(|| options.iter().rposition(|option| option.enabled)),
-                    _ => open
-                        .index
-                        .or_else(|| options.iter().position(|option| option.enabled)),
-                };
-                if let Some(index) = open.index {
-                    open.scroll.scroll_to_item(index);
+            } else if key == "space" && same && model_menu {
+                return; // Space belongs to the filter field.
+            } else if matches!(key, "enter" | "space") && same {
+                confirm(root, window, cx);
+            } else if matches!(key, "enter" | "space" | "up" | "down") {
+                if !same {
+                    view.open_choice = Some(OpenChoice::new(
+                        id.clone(),
+                        visible
+                            .iter()
+                            .position(|&i| options[i].enabled && options[i].value == selected),
+                        model_menu,
+                        access,
+                        window,
+                        cx,
+                    ));
                 }
+                if let Some(open) = &mut view.open_choice {
+                    let index = open.index.or(first);
+                    open.index = match (key, same) {
+                        ("up", true) => (0..index.unwrap_or(visible.len()))
+                            .rev()
+                            .find(|&i| options[visible[i]].enabled)
+                            .or(index),
+                        ("down", true) => (index.map_or(0, |i| i + 1)..visible.len())
+                            .find(|&i| options[visible[i]].enabled)
+                            .or(index),
+                        ("up", false) => {
+                            index.or_else(|| visible.iter().rposition(|&i| options[i].enabled))
+                        }
+                        _ => index.or_else(|| visible.iter().position(|&i| options[i].enabled)),
+                    };
+                    if let Some(index) = open.index {
+                        open.scroll.scroll_to_item(index);
+                    }
+                }
+            } else if matches!(key, "tab") && same {
+                view.close();
+                if model_menu {
+                    window.focus(&focus);
+                }
+                cx.notify();
+                return;
+            } else {
+                return;
             }
-        } else if matches!(key, "tab") && same {
-            root.settings.open_choice = None;
+            cx.stop_propagation();
             cx.notify();
-            return;
-        } else {
-            return;
-        }
-        cx.stop_propagation();
-        cx.notify();
-    }))
+        }),
+    )
 }
 
 pub(super) fn row(label: impl Into<SharedString>, control: impl IntoElement) -> Div {

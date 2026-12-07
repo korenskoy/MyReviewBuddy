@@ -53,6 +53,7 @@ fn click(cx: &mut VisualTestContext, id: &'static str) {
     let target = cx
         .debug_bounds(id)
         .unwrap_or_else(|| panic!("Missing control {id}"));
+    cx.simulate_mouse_move(target.center(), None, Modifiers::none());
     cx.simulate_click(target.center(), Modifiers::none());
     draw(cx);
 }
@@ -171,6 +172,17 @@ fn narrow_pane_reveals_original_anchor_and_keeps_composer_below_disclosures(
     );
     click(cx, "discuss-profile-fix");
     click(cx, "ai-profile-override");
+    click(cx, "ai-provider");
+    click(cx, "ai-provider-option-1");
+    draw(cx);
+    root.read_with(cx, |root, _| {
+        let store = root.state.current_pr().unwrap();
+        assert_eq!(
+            store.controllers[&id].profiles[&Action::Fix].provider,
+            review_buddy_core::ai::Provider::Codex
+        );
+        assert!(!root.discuss.profile_choices.is_open());
+    });
     click(cx, "discuss-profile-draft");
     click(cx, "ai-profile-override");
     click(cx, "discuss-profile-discuss");

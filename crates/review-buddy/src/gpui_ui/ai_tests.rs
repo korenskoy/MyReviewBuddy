@@ -5,8 +5,9 @@ use std::{
 };
 
 use gpui::{
-    div, prelude::*, px, size, AppContext, Context, Entity, Modifiers, Render, Subscription,
-    TestAppContext, VisualTestContext, Window,
+    div, point, prelude::*, px, size, AppContext, Context, Entity, KeyBinding, Modifiers, Render,
+    ScrollDelta, ScrollWheelEvent, Subscription, TestAppContext, TouchPhase, VisualTestContext,
+    Window,
 };
 use review_buddy_core::{
     ai::{
@@ -22,9 +23,9 @@ use serde_json::json;
 use crate::{
     app::AppState,
     gpui_ui::{
-        controls::{ButtonKind, Palette},
+        controls::{self, ButtonKind, Palette},
         discuss,
-        shell::ReviewBuddyWindow,
+        shell::{Dismiss, ReviewBuddyWindow},
         text_editor::TextEditor,
     },
     pr_store::{OwnerFilter, PRStore, TaskState},
@@ -98,7 +99,11 @@ fn mount<'a>(
     fixture: &mut Harness,
     cx: &'a mut TestAppContext,
 ) -> (Entity<ReviewBuddyWindow>, &'a mut VisualTestContext) {
-    cx.update(TextEditor::bind_keys);
+    cx.update(|app| {
+        TextEditor::bind_keys(app);
+        controls::bind_keys(app);
+        app.bind_keys([KeyBinding::new("escape", Dismiss, None)]);
+    });
     let spare = AppState::new(fixture.services.clone(), fixture.app.spawner.clone());
     let app = std::mem::replace(&mut fixture.app, spare);
     let (scene, cx) = cx.add_window_view(move |w, cx| {
@@ -187,13 +192,24 @@ struct CatalogAdapter {
     runs: Mutex<Vec<(Profile, PathBuf, String)>>,
 }
 
+const ZEN_MODEL: &str = "opencode/fixture-provider-model-with-a-long-catalog-id";
+const GO_MODEL: &str = "opencode-go/fixture-provider-model-with-a-long-catalog-id";
+
 impl ProviderAdapter for CatalogAdapter {
     fn catalog(&self, _: &Path) -> Result<Vec<Model>, ProviderError> {
-        Ok(vec![Model {
-            id: "fixture".into(),
-            label: "Fixture model".into(),
-            effort: Effort::Levels(vec!["high".into()]),
-        }])
+        Ok([ZEN_MODEL, GO_MODEL]
+            .into_iter()
+            .map(|id| Model {
+                id: id.into(),
+                label: "Fixture model".into(),
+                effort: Effort::Levels(vec!["high".into()]),
+            })
+            .chain((0..30).map(|i| Model {
+                id: format!("opencode/extra-{i}"),
+                label: String::new(),
+                effort: Effort::Fixed,
+            }))
+            .collect())
     }
 
     fn supports(&self, _: Action) -> Result<(), ProviderError> {
@@ -246,16 +262,78 @@ fn ai_widgets_run_cancel_switch_profiles_and_handle_findings(cx: &mut TestAppCon
     click(cx, "fixture-summary");
     click(cx, "ai-profile");
     click(cx, "ai-profile-override");
-    click(cx, "ai-provider-OpenCode");
+    click(cx, "ai-provider");
+    click(cx, "ai-provider-option-2");
     for _ in 0..100 {
         draw(cx);
-        if cx.debug_bounds("ai-model-fixture").is_some() {
+        if cx.debug_bounds("ai-model").is_some() && cx.debug_bounds("ai-refresh-catalog").is_some()
+        {
             break;
         }
         std::thread::sleep(Duration::from_millis(1));
     }
-    click(cx, "ai-model-fixture");
-    click(cx, "ai-effort-high");
+    let effort_bounds = cx.debug_bounds("ai-effort").unwrap();
+    let before = cx.debug_bounds("ai-model").unwrap();
+    assert!(cx.debug_bounds("ai-model-option-0").is_none());
+    click(cx, "ai-model");
+    draw(cx);
+    let after = cx.debug_bounds("ai-model").unwrap();
+    assert_eq!(after.size, before.size);
+    assert_eq!(
+        cx.debug_bounds("ai-effort").unwrap().top() - after.bottom(),
+        effort_bounds.top() - before.bottom(),
+    );
+    let filter = cx.debug_bounds("ai-model-filter").unwrap();
+    let results = cx.debug_bounds("ai-model-results").unwrap();
+    assert!(filter.bottom() <= results.top());
+    assert!(results.size.height >= px(270.));
+    click(cx, "ai-model-option-1");
+    draw(cx);
+    root.read_with(cx, |root, _| {
+        assert_eq!(root.ai.profile_choices.captions["ai-model"], ZEN_MODEL);
+    });
+    assert!(cx.debug_bounds("ai-model").unwrap().size.height > px(28.));
+    click(cx, "ai-model");
+    draw(cx);
+    let filter = cx.debug_bounds("ai-model-filter").unwrap();
+    let results = cx.debug_bounds("ai-model-results").unwrap();
+    let first_option = cx.debug_bounds("ai-model-option-0").unwrap();
+    let position = results.center();
+    cx.simulate_mouse_move(position, None, Modifiers::none());
+    cx.simulate_event(ScrollWheelEvent {
+        position,
+        delta: ScrollDelta::Pixels(point(px(0.), px(-160.))),
+        modifiers: Modifiers::none(),
+        touch_phase: TouchPhase::Moved,
+    });
+    draw(cx);
+    assert_eq!(cx.debug_bounds("ai-model-filter"), Some(filter));
+    assert!(cx
+        .debug_bounds("ai-model-option-0")
+        .is_none_or(|option| option.top() < first_option.top()));
+    cx.simulate_input("not-a-model");
+    draw(cx);
+    assert!(cx.debug_bounds("ai-model-no-matches").is_some());
+    cx.simulate_keystrokes("enter");
+    root.read_with(cx, |root, _| {
+        assert!(root.ai.profile_choices.is_open());
+        assert_eq!(root.ai.profile_choices.captions["ai-model"], ZEN_MODEL);
+    });
+    cx.simulate_keystrokes("escape");
+    root.read_with(cx, |root, _| assert!(!root.ai.profile_choices.is_open()));
+    click(cx, "ai-model");
+    draw(cx);
+    cx.simulate_input("  OPENCODE-GO/  ");
+    draw(cx);
+    let bounds = cx.debug_bounds("ai-model-results").unwrap();
+    assert!(bounds.size.height < px(100.));
+    cx.simulate_keystrokes("down enter");
+    draw(cx);
+    root.read_with(cx, |root, _| {
+        assert_eq!(root.ai.profile_choices.captions["ai-model"], GO_MODEL);
+    });
+    click(cx, "ai-effort");
+    click(cx, "ai-effort-option-1");
     click(cx, "ai-profile");
     click(cx, "ai-run");
     click(cx, "ai-cancel");
@@ -289,7 +367,7 @@ fn ai_widgets_run_cancel_switch_profiles_and_handle_findings(cx: &mut TestAppCon
             result.run.as_ref().unwrap().key.profile,
             Profile {
                 provider: Provider::OpenCode,
-                model: Some("fixture".into()),
+                model: Some(GO_MODEL.into()),
                 effort: Some("high".into())
             }
         );
@@ -697,7 +775,8 @@ fn discuss_widgets_restore_stop_transfer_draft_and_commit_locally(cx: &mut TestA
 
     click(cx, "discuss-profile-discuss");
     click(cx, "ai-profile-override");
-    click(cx, "ai-provider-Codex");
+    click(cx, "ai-provider");
+    click(cx, "ai-provider-option-1");
     click(cx, "discuss-profile-discuss");
     click(cx, "review-text-editor");
     cx.simulate_keystrokes("n e w");

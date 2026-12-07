@@ -15,6 +15,7 @@ use super::super::{
     controls::{button, ButtonKind, Palette},
     i18n::{self, t},
     selectable_text::Document,
+    settings::input::{model_choices, select, Choice, ChoiceView},
     shell::ReviewBuddyWindow,
 };
 
@@ -237,9 +238,15 @@ impl Target {
 pub(in crate::gpui_ui) fn render(
     target: Target,
     store: &PRStore,
+    view: &mut ChoiceView,
     p: Palette,
     cx: &mut Cx<'_>,
 ) -> Div {
+    let access: fn(&mut ReviewBuddyWindow) -> &mut ChoiceView = if target.thread.is_some() {
+        |root| &mut root.discuss.profile_choices
+    } else {
+        |root| &mut root.ai.profile_choices
+    };
     let action = target.action;
     let custom = target.over(store).is_some();
     let profile = store
@@ -274,30 +281,35 @@ pub(in crate::gpui_ui) fn render(
         panel = panel.child(div().text_color(p.muted).child(profile_caption(&profile)));
     } else {
         panel = panel.child(
-            row()
-                .child(t("Provider", "Провайдер"))
-                .children(Provider::ALL.map(|choice| {
+            col().child(t("Provider", "Провайдер")).child(select(
+                view,
+                access,
+                "ai-provider",
+                provider.label(),
+                provider,
+                Provider::ALL
+                    .into_iter()
+                    .map(|choice| Choice::new(choice, choice.label()))
+                    .collect(),
+                false,
+                p,
+                cx,
+                {
                     let target = target.clone();
-                    command(
-                        format!("ai-provider-{}", choice.label()),
-                        choice.label(),
-                        selected(choice == provider),
-                        p,
-                        cx,
-                        move |root, _, _| {
-                            target.update(root, |profile| {
-                                Some(if profile.provider == choice {
-                                    profile
-                                } else {
-                                    Profile {
-                                        provider: choice,
-                                        ..Profile::default()
-                                    }
-                                })
+                    move |root, choice, _| {
+                        target.update(root, |profile| {
+                            Some(if profile.provider == choice {
+                                profile
+                            } else {
+                                Profile {
+                                    provider: choice,
+                                    ..Profile::default()
+                                }
                             })
-                        },
-                    )
-                })),
+                        });
+                    }
+                },
+            )),
         );
         if services.adapters.contains_key(&provider) {
             let catalog = services.catalog(provider, &cwd);
@@ -347,49 +359,27 @@ pub(in crate::gpui_ui) fn render(
             let selected_model = models
                 .iter()
                 .find(|entry| entry.id == model.unwrap_or("default"));
-            panel = panel.child(
-                col().child(t("Model", "Модель")).child(
-                    row()
-                        .gap_1()
-                        .id("ai-model-catalog")
-                        .max_h(px(116.))
-                        .overflow_y_scroll()
-                        .children(
-                            std::iter::once((
-                                None,
-                                t("Provider default", "По умолчанию у провайдера"),
-                            ))
-                            .chain(
-                                models
-                                    .iter()
-                                    .filter(|m| m.id != "default")
-                                    .map(|m| (Some(m.id.as_str()), m.label.as_str())),
-                            )
-                            .map(|(choice, label)| {
-                                let target = target.clone();
-                                let chosen = choice.map(str::to_owned);
-                                command(
-                                    format!("ai-model-{}", choice.unwrap_or("default")),
-                                    label.to_owned(),
-                                    selected(choice == model),
-                                    p,
-                                    cx,
-                                    move |root, _, _| {
-                                        target.update(root, |mut profile| {
-                                            if profile.provider == provider
-                                                && profile.model != chosen
-                                            {
-                                                profile.model = chosen.clone();
-                                                profile.effort = None;
-                                            }
-                                            Some(profile)
-                                        });
-                                    },
-                                )
-                            }),
-                        ),
-                ),
-            );
+            panel = panel.child(col().child(t("Model", "Модель")).child(model_choices(
+                view,
+                access,
+                "ai-model",
+                profile.model.clone(),
+                models,
+                p,
+                cx,
+                {
+                    let target = target.clone();
+                    move |root, chosen, _| {
+                        target.update(root, |mut profile| {
+                            if profile.provider == provider && profile.model != chosen {
+                                profile.model = chosen;
+                                profile.effort = None;
+                            }
+                            Some(profile)
+                        });
+                    }
+                },
+            )));
             let effort = selected_model.map(|m| &m.effort);
             if matches!(effort, Some(Effort::Fixed)) && profile.effort.is_none() {
                 panel = panel.child(t(
@@ -401,40 +391,37 @@ pub(in crate::gpui_ui) fn render(
                     Some(Effort::Levels(levels)) => levels.as_slice(),
                     _ => &[],
                 };
+                let default = t("Default effort", "Глубина анализа по умолчанию");
                 panel = panel.child(
-                    col().child(t("Effort", "Глубина анализа")).child(
-                        row().children(
-                            std::iter::once(None)
-                                .chain(levels.iter().map(|s| Some(s.as_str())))
-                                .map(|choice| {
-                                    let target = target.clone();
-                                    let chosen = choice.map(str::to_owned);
-                                    let model = profile.model.clone();
-                                    command(
-                                        format!("ai-effort-{}", choice.unwrap_or("default")),
-                                        choice
-                                            .unwrap_or(t(
-                                                "Default effort",
-                                                "Глубина анализа по умолчанию",
-                                            ))
-                                            .to_owned(),
-                                        selected(choice == profile.effort.as_deref()),
-                                        p,
-                                        cx,
-                                        move |root, _, _| {
-                                            target.update(root, |mut profile| {
-                                                if profile.provider == provider
-                                                    && profile.model == model
-                                                {
-                                                    profile.effort = chosen.clone();
-                                                }
-                                                Some(profile)
-                                            });
-                                        },
-                                    )
-                                }),
-                        ),
-                    ),
+                    col().child(t("Effort", "Глубина анализа")).child(select(
+                        view,
+                        access,
+                        "ai-effort",
+                        profile.effort.as_deref().unwrap_or(default).to_owned(),
+                        profile.effort.clone(),
+                        std::iter::once(Choice::new(None, default))
+                            .chain(
+                                levels
+                                    .iter()
+                                    .map(|level| Choice::new(Some(level.clone()), level.clone())),
+                            )
+                            .collect(),
+                        false,
+                        p,
+                        cx,
+                        {
+                            let target = target.clone();
+                            let model = profile.model.clone();
+                            move |root, effort, _| {
+                                target.update(root, |mut profile| {
+                                    if profile.provider == provider && profile.model == model {
+                                        profile.effort = effort;
+                                    }
+                                    Some(profile)
+                                });
+                            }
+                        },
+                    )),
                 );
             }
         }
@@ -463,12 +450,4 @@ pub(in crate::gpui_ui) fn render(
         }
     }
     panel
-}
-
-fn selected(is_selected: bool) -> ButtonKind {
-    if is_selected {
-        ButtonKind::Selected
-    } else {
-        ButtonKind::Normal
-    }
 }

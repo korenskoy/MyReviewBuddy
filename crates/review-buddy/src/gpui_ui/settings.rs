@@ -1,14 +1,14 @@
 use gpui::prelude::FluentBuilder;
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::BTreeSet,
     path::Path,
     sync::{Arc, Mutex},
 };
 
 use gpui::{
-    div, px, AnyElement, AppContext, Context, Div, Entity, FocusHandle, Focusable,
-    InteractiveElement, IntoElement, ParentElement, ScrollHandle, SharedString,
-    StatefulInteractiveElement, Styled, Subscription, Window,
+    div, px, AnyElement, AppContext, Context, Div, Entity, Focusable, InteractiveElement,
+    IntoElement, ParentElement, ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
+    Subscription, Window,
 };
 use review_buddy_core::{
     ai::{Action, Effort, Profile, Provider},
@@ -27,11 +27,11 @@ use super::{
 #[path = "settings_font.rs"]
 pub(crate) mod font;
 #[path = "settings_input.rs"]
-mod input;
+pub(super) mod input;
 #[path = "settings_theme.rs"]
 mod theme;
 use font::{Catalog, CodeTypography, SYSTEM};
-use input::{choices, command, note, row, section, Choice, Cx, OpenChoice};
+use input::{choices, command, model_choices, note, row, section, Choice, ChoiceView, Cx};
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 enum Tab {
@@ -64,16 +64,13 @@ impl Tab {
 
 pub(crate) struct SettingsView {
     tab: Tab,
-    focus: HashMap<SharedString, FocusHandle>,
     scroll: ScrollHandle,
-    open_choice: Option<OpenChoice>,
+    choices: ChoiceView,
     accounts: Accounts,
     new_repo: Option<Field>,
     repo_error: Option<RepoError>,
     clone_edit: Option<CloneEdit>,
     theme_import_notice: Option<theme::Notice>,
-    #[cfg(all(test, feature = "gpui-test-support"))]
-    choice_captions: HashMap<SharedString, SharedString>,
 }
 
 impl Default for SettingsView {
@@ -90,9 +87,8 @@ impl SettingsView {
     fn new(backend: Arc<dyn AccountStore>) -> Self {
         Self {
             tab: Tab::default(),
-            focus: HashMap::new(),
             scroll: ScrollHandle::new(),
-            open_choice: None,
+            choices: ChoiceView::default(),
             accounts: Accounts {
                 backend,
                 field: None,
@@ -104,8 +100,6 @@ impl SettingsView {
             repo_error: None,
             clone_edit: None,
             theme_import_notice: None,
-            #[cfg(all(test, feature = "gpui-test-support"))]
-            choice_captions: HashMap::new(),
         }
     }
 
@@ -116,14 +110,7 @@ impl SettingsView {
     fn select_tab(&mut self, tab: Tab) {
         self.tab = tab;
         self.scroll = ScrollHandle::new();
-        self.open_choice = None;
-    }
-
-    fn focus(&mut self, id: SharedString, cx: &mut Cx<'_>) -> FocusHandle {
-        self.focus
-            .entry(id)
-            .or_insert_with(|| cx.focus_handle().tab_index(0).tab_stop(true))
-            .clone()
+        self.choices.close();
     }
 }
 
@@ -190,9 +177,9 @@ pub(crate) fn render(
                 .overflow_y_scroll()
                 .min_h_0()
                 .flex_1()
-                .when(view.open_choice.is_some(), |scroll| {
+                .when(view.choices.is_open(), |scroll| {
                     scroll.on_scroll_wheel(cx.listener(|root, _, _, cx| {
-                        if root.settings.open_choice.take().is_some() {
+                        if root.settings.choices.close() {
                             cx.notify();
                         }
                     }))
@@ -1491,30 +1478,15 @@ fn profile_rows(
     };
     let selected_id = profile.model.as_deref().unwrap_or("default");
     let selected = models.and_then(|models| models.iter().find(|model| model.id == selected_id));
-    let model_label = match &profile.model {
-        Some(id) => selected.map_or(id.as_str(), |model| model.label.as_str()),
-        None => t("Provider default", "По умолчанию у провайдера"),
-    };
     rows.push(
         row(
             t("Model", "Модель"),
-            choices(
-                view,
+            model_choices(
+                &mut view.choices,
+                |root| &mut root.settings.choices,
                 format!("{id}-model"),
-                model_label.to_owned(),
                 profile.model.clone(),
-                std::iter::once(Choice::new(
-                    None,
-                    t("Provider default", "По умолчанию у провайдера"),
-                ))
-                .chain(
-                    models
-                        .into_iter()
-                        .flatten()
-                        .filter(|model| model.id != "default")
-                        .map(|model| Choice::new(Some(model.id.clone()), model.label.clone())),
-                )
-                .collect(),
+                models.unwrap_or_default(),
                 p,
                 cx,
                 move |root, model, cx| {
@@ -1840,13 +1812,24 @@ mod tests {
                 draw(cx);
             };
             import(file, cx);
-            assert_eq!(fixture.services.settings().diff_theme, ThemeChoice::Imported(0));
+            assert_eq!(
+                fixture.services.settings().diff_theme,
+                ThemeChoice::Imported(0)
+            );
             root.read_with(cx, |root, _| {
-                assert_eq!(root.settings.choice_captions["diff-syntax-theme"], "Custom Test");
+                assert_eq!(
+                    root.settings.choices.captions["diff-syntax-theme"],
+                    "Custom Test"
+                );
             });
             import(bad, cx);
-            assert_eq!(fixture.services.settings().diff_theme, ThemeChoice::Imported(0));
-            root.read_with(cx, |root, _| assert!(root.settings.theme_import_notice.is_some()));
+            assert_eq!(
+                fixture.services.settings().diff_theme,
+                ThemeChoice::Imported(0)
+            );
+            root.read_with(cx, |root, _| {
+                assert!(root.settings.theme_import_notice.is_some())
+            });
 
             click(cx, "remove-diff-theme");
             let settings = fixture.services.settings();
@@ -1941,7 +1924,9 @@ mod tests {
             assert!(first_option.top() > toggle.bottom());
             assert!(first_option.left() >= toggle.left() && first_option.right() <= toggle.right());
             let assert_closed = |cx: &mut VisualTestContext| {
-                root.read_with(cx, |root, _| assert!(root.settings.open_choice.is_none()));
+                root.read_with(cx, |root, _| {
+                    assert!(!root.settings.choices.is_open())
+                });
             };
             click(cx, "ai-response-language");
             assert_closed(cx);
@@ -1975,7 +1960,7 @@ mod tests {
             assert_eq!(after_ai.ai_response_language, AiResponseLanguage::Interface);
             root.read_with(cx, |root, _| {
                 assert_eq!(
-                    root.settings.choice_captions["ai-response-language"],
+                    root.settings.choices.captions["ai-response-language"],
                     "Same as interface"
                 );
             });
@@ -1986,14 +1971,14 @@ mod tests {
             cx.run_until_parked();
             root.read_with(cx, |root, _| {
                 assert_eq!(
-                    root.settings.choice_captions["interface-language"],
+                    root.settings.choices.captions["interface-language"],
                     "Русский"
                 );
             });
             click(cx, "AI");
             root.read_with(cx, |root, _| {
                 assert_eq!(
-                    root.settings.choice_captions["ai-response-language"],
+                    root.settings.choices.captions["ai-response-language"],
                     "Как в интерфейсе"
                 );
             });
