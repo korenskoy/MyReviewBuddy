@@ -154,10 +154,6 @@ pub(super) fn render(
     let row = layout.rows[ix];
     let f = row.file as usize;
     let data = &layout.diff.files[f];
-    let dark = matches!(
-        window.appearance(),
-        WindowAppearance::Dark | WindowAppearance::VibrantDark
-    );
     if row.kind == RowKind::Block {
         let block = &layout.blocks[row.a as usize];
         return match block.kind {
@@ -166,6 +162,7 @@ pub(super) fn render(
                     &mut root.review,
                     block,
                     store,
+                    root.description.as_ref().map(|d| &d.media),
                     window,
                     cx,
                 )
@@ -322,126 +319,36 @@ pub(super) fn render(
             body.into_any_element()
         }
         RowKind::FileHeader => {
-            let path: SharedString = data.path().to_owned().into();
-            let (dir, basename) = data.path().rsplit_once('/').unwrap_or(("", data.path()));
-            let prefix = if matches!(
-                data.status,
-                review_buddy_core::FileStatus::Renamed | review_buddy_core::FileStatus::Copied
-            ) && data.old_path != data.path()
-            {
-                format!("{} → ", data.old_path)
+            let gap = if root.files.rows.file_at(0) == Some(f) {
+                px(0.)
             } else {
-                String::new()
+                FILE_GAP
             };
-            let dir = if dir.is_empty() {
-                prefix
-            } else {
-                format!("{prefix}{dir}/")
-            };
-            let mark = store.is_viewed(f);
-            let collapsed = store.options.collapsed.contains(&f);
-            let open = store
-                .open_thread_count_by_path
-                .get(path.as_str())
-                .copied()
-                .unwrap_or(0);
-            let copy = path.clone();
-            let compact_russian = is_russian() && window.viewport_size().width < px(520.);
-            let compact_copy = window.viewport_size().width < px(760.);
-            let copy_hint = t("Copy file path", "Копировать путь к файлу");
-            let fold_hint = if collapsed {
-                t("Expand file", "Раскрыть файл")
-            } else {
-                t("Collapse file", "Свернуть файл")
-            };
-            let header = base.h(ty.row_height.max(px(30.)))
-                .debug_selector(|| format!("diff-file-header-{f}"))
-                .gap(px(if compact_russian { 3. } else { 7. }))
-                .px(px(7.))
-                .bg(p.panel)
-                .border_t_1()
-                .border_b_1()
-                .border_color(p.border)
-                .text_size(px(12.))
-                .child(
-                    file_button(
-                        "fold-file",
-                        if collapsed { "▸" } else { "▾" },
-                        &path,
-                        p,
-                        |s, f| s.toggle_collapsed(f),
+            let mut header = file_header(store, f, ty, p, window, cx).into_any_element();
+            canvas(
+                move |bounds, window, cx| {
+                    let top = bounds.top() + gap;
+                    // The pinned copy owns this row once its natural position scrolls past the top.
+                    if top < window.content_mask().bounds.top() {
+                        return None;
+                    }
+                    header.prepaint_as_root(
+                        point(bounds.left(), top),
+                        size(bounds.size.width.into(), gpui::AvailableSpace::MinContent),
+                        window,
                         cx,
-                    )
-                    .tooltip(move |_, cx| cx.new(|_| Tooltip(fold_hint.into())).into()),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .font_family(ty.font.family.clone())
-                        .child(div().min_w_0().truncate().text_color(p.muted).child(dir))
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .max_w_full()
-                                .truncate()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(basename.to_owned()),
-                        ),
-                )
-                .child(
-                    button(
-                        "copy-path",
-                        if compact_copy { "" } else { t("Copy path", "Копировать путь") },
-                        ButtonKind::Normal,
-                        p,
-                    )
-                    .h(px(22.))
-                    .when(compact_copy, |node| node.px_1().child(icon(Icon::CopyPath, p.muted)))
-                    .tooltip(move |_, cx| cx.new(|_| Tooltip(copy_hint.into())).into())
-                    .on_click(cx.listener(move |root, _, _, cx| {
-                        if visible_file(root, &copy).is_some() {
-                            cx.write_to_clipboard(ClipboardItem::new_string(copy.to_string()));
-                        }
-                    })),
-                )
-                .child(change_stats(
-                    data.additions,
-                    data.deletions,
-                    p,
-                    dark,
-                    compact_russian,
-                ))
-                .child(div().flex_1())
-                .children((open > 0).then(|| {
-                    let threads = plural(
-                        open, "open thread", "open threads", "обсуждение", "обсуждения", "обсуждений",
                     );
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .text_color(p.muted)
-                        .child(format!("{open} {threads}"))
-                }))
-                .child(
-                    on_file_click(
-                        checkbox("view-file", t("Viewed", "Просмотрено"), mark, p)
-                            .debug_selector(|| "view-file".into())
-                            .tooltip(move |_, cx| cx.new(|_| Tooltip(t(
-                                "Sync this file's viewed status with GitHub",
-                                "Синхронизировать отметку просмотра с GitHub",
-                            ).into())).into()),
-                        &path,
-                        |s, f| s.toggle_viewed(f),
-                        cx,
-                    ),
-                );
-            if root.files.rows.file_at(0) == Some(f) {
-                header.into_any_element()
-            } else {
-                div().pt(px(12.)).child(header).into_any_element()
-            }
+                    Some(header)
+                },
+                |_, header, window, cx| {
+                    if let Some(mut header) = header {
+                        header.paint(window, cx);
+                    }
+                },
+            )
+            .w_full()
+            .h(file_header_height(ty.row_height) + gap)
+            .into_any_element()
         }
         RowKind::HunkHeader => {
             let h = row.a as usize;
@@ -689,6 +596,150 @@ fn change_stats(
                 div().size(px(5.)).rounded(px(1.)).bg(color)
             }))
         }))
+}
+
+pub(super) fn file_header_height(row_height: Pixels) -> Pixels {
+    row_height.max(px(30.))
+}
+
+pub(super) const FILE_GAP: Pixels = px(12.);
+
+pub(super) fn file_header(
+    store: &crate::pr_store::PRStore,
+    f: usize,
+    ty: &CodeTypography,
+    p: Palette,
+    window: &Window,
+    cx: &Context<ReviewBuddyWindow>,
+) -> gpui::Stateful<Div> {
+    let data = &store.files()[f];
+    let dark = matches!(
+        window.appearance(),
+        WindowAppearance::Dark | WindowAppearance::VibrantDark
+    );
+    let path: SharedString = data.path().to_owned().into();
+    let (dir, basename) = data.path().rsplit_once('/').unwrap_or(("", data.path()));
+    let prefix = if matches!(
+        data.status,
+        review_buddy_core::FileStatus::Renamed | review_buddy_core::FileStatus::Copied
+    ) && data.old_path != data.path()
+    {
+        format!("{} → ", data.old_path)
+    } else {
+        String::new()
+    };
+    let dir = if dir.is_empty() {
+        prefix
+    } else {
+        format!("{prefix}{dir}/")
+    };
+    let mark = store.is_viewed(f);
+    let collapsed = store.options.collapsed.contains(&f);
+    let open = store
+        .open_thread_count_by_path
+        .get(path.as_str())
+        .copied()
+        .unwrap_or(0);
+    let copy = path.clone();
+    let compact_russian = is_russian() && window.viewport_size().width < px(520.);
+    let compact_copy = window.viewport_size().width < px(760.);
+    let copy_hint = t("Copy file path", "Копировать путь к файлу");
+    let fold_hint = if collapsed {
+        t("Expand file", "Раскрыть файл")
+    } else {
+        t("Collapse file", "Свернуть файл")
+    };
+    div()
+        .id(("diff-file-header", f))
+        .w_full()
+        .h(file_header_height(ty.row_height))
+        .flex()
+        .items_center()
+        .overflow_hidden()
+        .block_mouse_except_scroll()
+        .debug_selector(|| format!("diff-file-header-{f}"))
+        .gap(px(if compact_russian { 3. } else { 7. }))
+        .px(px(7.))
+        .bg(p.panel)
+        .border_t_1()
+        .border_b_1()
+        .border_color(p.border)
+        .text_size(px(12.))
+        .child(
+            file_button(
+                "fold-file",
+                if collapsed { "▸" } else { "▾" },
+                &path,
+                p,
+                |s, f| s.toggle_collapsed(f),
+                cx,
+            )
+            .tooltip(move |_, cx| cx.new(|_| Tooltip(fold_hint.into())).into()),
+        )
+        .child(
+            div()
+                .flex()
+                .min_w_0()
+                .overflow_hidden()
+                .font_family(ty.font.family.clone())
+                .child(div().min_w_0().truncate().text_color(p.muted).child(dir))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .max_w_full()
+                        .truncate()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(basename.to_owned()),
+                ),
+        )
+        .child(
+            button(
+                "copy-path",
+                if compact_copy { "" } else { t("Copy path", "Копировать путь") },
+                ButtonKind::Normal,
+                p,
+            )
+            .h(px(22.))
+            .debug_selector(|| "copy-path".into())
+            .when(compact_copy, |node| node.px_1().child(icon(Icon::CopyPath, p.muted)))
+            .tooltip(move |_, cx| cx.new(|_| Tooltip(copy_hint.into())).into())
+            .on_click(cx.listener(move |root, _, _, cx| {
+                if visible_file(root, &copy).is_some() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(copy.to_string()));
+                }
+            })),
+        )
+        .child(change_stats(
+            data.additions,
+            data.deletions,
+            p,
+            dark,
+            compact_russian,
+        ))
+        .child(div().flex_1())
+        .children((open > 0).then(|| {
+            let threads = plural(
+                open, "open thread", "open threads", "обсуждение", "обсуждения", "обсуждений",
+            );
+            div()
+                .min_w_0()
+                .truncate()
+                .text_color(p.muted)
+                .child(format!("{open} {threads}"))
+        }))
+        .child(
+            on_file_click(
+                checkbox("view-file", t("Viewed", "Просмотрено"), mark, p)
+                    .debug_selector(|| "view-file".into())
+                    .tooltip(move |_, cx| cx.new(|_| Tooltip(t(
+                        "Sync this file's viewed status with GitHub",
+                        "Синхронизировать отметку просмотра с GitHub",
+                    ).into())).into()),
+                &path,
+                |s, f| s.toggle_viewed(f),
+                cx,
+            ),
+        )
 }
 
 fn file_button(

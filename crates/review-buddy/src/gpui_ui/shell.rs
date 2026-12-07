@@ -148,7 +148,7 @@ pub(crate) struct ReviewBuddyWindow {
     open_invalid: bool,
     compact_inbox: bool,
     description_open: bool,
-    description: Option<super::review::markdown::Description>,
+    pub(super) description: Option<super::review::markdown::Description>,
     sidebars: Sidebars,
     close_error: Option<String>,
     stopped: bool,

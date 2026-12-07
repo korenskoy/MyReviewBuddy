@@ -107,7 +107,7 @@ pub(crate) struct Description {
     github: Arc<dyn GitHubAPI>,
     body: String,
     blocks: OnceCell<Vec<MarkdownBlock>>,
-    media: MarkdownMedia,
+    pub(in crate::gpui_ui) media: MarkdownMedia,
     issue_base: Option<String>,
     disclosures: Disclosures,
     conversation: RefCell<HashMap<String, ConversationBody>>,
@@ -257,7 +257,7 @@ impl Renderer<'_> {
             .min_w_0()
             .flex()
             .flex_col()
-            .gap_1()
+            .gap(if self.description.is_some() { px(10.) } else { px(4.) })
             .children(content.iter().enumerate().map(|(i, block)| {
                 let separator = if i == 0 { first_separator } else { "\n\n" };
                 path.push(i);
@@ -299,14 +299,6 @@ impl Renderer<'_> {
                         .flex_col()
                         .gap_1()
                         .children(list.items.iter().enumerate().map(|(i, item)| {
-                            let label = match item.checked {
-                                Some(true) => "☑".into(),
-                                Some(false) => "☐".into(),
-                                None if list.ordered => {
-                                    format!("{}.", list.start.saturating_add(i as u64))
-                                }
-                                None => "•".into(),
-                            };
                             path.push(i);
                             let body = self.blocks(
                                 &item.blocks,
@@ -315,12 +307,18 @@ impl Renderer<'_> {
                                 path,
                             );
                             path.pop();
-                            markdown_layout::list_row(
-                                ("markdown-list-item", i),
-                                label.into(),
-                                body.into_any_element(),
-                                p,
-                            )
+                            let id = ("markdown-list-item", i);
+                            if let Some(checked) = item.checked {
+                                markdown_layout::task_row(id, checked, body.into_any_element(), p)
+                                    .debug_selector(|| format!("markdown-task-{path:?}-{i}"))
+                            } else {
+                                let marker = if list.ordered {
+                                    format!("{}.", list.start.saturating_add(i as u64)).into()
+                                } else {
+                                    "•".into()
+                                };
+                                markdown_layout::list_row(id, marker, body.into_any_element(), p)
+                            }
                         }))
                         .into_any_element(),
                     MarkdownBlock::Table(table) => self.table(table, style, separator, path),
@@ -454,13 +452,14 @@ impl Renderer<'_> {
             .child(Inline::parse(summary, None).text);
         let control = markdown_layout::marked_row(
             "markdown-details-toggle",
-            if open { "▾" } else { "▸" }.into(),
+            SharedString::from(if open { "▾" } else { "▸" }),
             17.,
             label.into_any_element(),
             p,
         )
         .debug_selector(|| format!("markdown-details-{summary}"))
         .text_color(p.text)
+        .font_weight(FontWeight::SEMIBOLD)
         .when_some(disclosures, |button, state| {
             button
                 .tab_index(0)
@@ -609,7 +608,10 @@ fn alert(
     let (label, color) = match marker.trim() {
         "[!NOTE]" => (t("Note", "Примечание"), p.accent),
         "[!TIP]" => (t("Tip", "Совет"), p.accent),
-        "[!IMPORTANT]" => (t("Important", "Важно"), p.accent),
+        "[!IMPORTANT]" => (
+            t("Important", "Важно"),
+            rgb(if p.bg.r < 0.5 { 0xb69bff } else { 0x7044c2 }),
+        ),
         "[!WARNING]" => (t("Warning", "Предупреждение"), p.danger),
         "[!CAUTION]" => (t("Caution", "Осторожно"), p.danger),
         _ => return None,

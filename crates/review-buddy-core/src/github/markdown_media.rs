@@ -65,13 +65,45 @@ pub struct ImageTarget(Target);
 enum Target {
     Repository(RepositoryImage),
     Public(String),
+    Avatar(AvatarImage),
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct AvatarImage(String);
+
+impl AvatarImage {
+    pub fn url(&self) -> &str {
+        &self.0
+    }
 }
 
 impl ImageTarget {
+    /// Accept GitHub user and app avatars from API metadata, not URLs in Markdown.
+    pub fn avatar(src: &str) -> Option<Self> {
+        if src.len() > 4096 {
+            return None;
+        }
+        let (host, tail) = https_parts(src)?;
+        let path = tail.split_once('?').map_or(tail, |(path, _)| path);
+        let (kind, id) = path.split_once('/')?;
+        if host != "avatars.githubusercontent.com"
+            || !matches!(kind, "u" | "in")
+            || id.is_empty()
+            || !id.bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        // Request a Retina-sized image and ignore query parameters from metadata.
+        Some(Self(Target::Avatar(AvatarImage(format!(
+            "https://avatars.githubusercontent.com/{kind}/{id}?s=64&v=4"
+        )))))
+    }
+
     /// Blocks on a worker thread and returns bytes without caching them.
     pub fn read(&self, github: &dyn GitHubAPI) -> Option<Vec<u8>> {
         let bytes = match &self.0 {
             Target::Repository(image) => github.markdown_image(image).ok()?,
+            Target::Avatar(image) => github.avatar_image(image).ok()?,
             Target::Public(url) => {
                 static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
                 read_public(url, |url, timeout| {

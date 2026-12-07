@@ -81,6 +81,126 @@ fn diff_spacing_separates_visible_files_but_not_the_first_header(cx: &mut TestAp
 }
 
 #[gpui::test]
+fn current_file_header_stays_clickable_and_is_pushed_up_by_the_next_file(cx: &mut TestAppContext) {
+    use crate::tests::support::{Harness, Opts};
+    use gpui::ListOffset;
+    use review_buddy_core::review::keybindings::ReviewAction;
+
+    let mut fixture = Harness::with(Opts { threads_every: 0, ..Default::default() });
+    fixture.load();
+    fixture.app.ui.show_sidebar = false;
+    let second_path = fixture.path(1);
+    let spare = AppState::new(fixture.services.clone(), fixture.app.spawner.clone());
+    let state = std::mem::replace(&mut fixture.app, spare);
+    let (_wake, idle) = async_channel::bounded(1);
+    let (_, jobs) = Spawner::inline();
+    let (root, cx) = cx.add_window_view(move |window, cx| {
+        ReviewBuddyWindow::new(state, jobs, idle, false, window, cx)
+    });
+    cx.simulate_resize(size(px(1000.), px(720.)));
+    let wheel = |cx: &mut VisualTestContext, position, dy| {
+        cx.simulate_mouse_move(position, None, Modifiers::none());
+        cx.simulate_event(ScrollWheelEvent {
+            position,
+            delta: ScrollDelta::Pixels(point(px(0.), px(dy))),
+            modifiers: Modifiers::none(),
+            touch_phase: gpui::TouchPhase::Moved,
+        });
+        draw(cx);
+    };
+
+    for mode in [DiffViewMode::Unified, DiffViewMode::Split] {
+        root.update(cx, |root, cx| {
+            root.state.current_pr_mut().unwrap().set_mode(mode);
+            cx.notify();
+        });
+        draw(cx);
+        jump(&root, 0, cx);
+        let viewport = root.read_with(cx, |root, _| root.files.diff_list.viewport_bounds());
+        let mut previous = 0;
+        for _ in 0..2 {
+            root.update(cx, |root, cx| {
+                assert!(super::review_action(root, ReviewAction::NextHunk));
+                cx.notify();
+            });
+            draw(cx);
+            let header = cx.debug_bounds("diff-file-header-0").unwrap();
+            previous = root.read_with(cx, |root, _| {
+                let list = &root.files.diff_list;
+                let item = list.logical_scroll_top().item_ix;
+                let store = root.state.current_pr().unwrap();
+                let row = root.files.rows.row(item).unwrap();
+                assert_eq!(store.layout.as_ref().unwrap().rows[row].kind, RowKind::HunkHeader);
+                assert!(item > previous && header.bottom() <= list.bounds_for_item(item).unwrap().top());
+                item
+            });
+        }
+        jump(&root, 0, cx);
+        wheel(cx, viewport.center(), -220.);
+        let first = cx.debug_bounds("diff-file-header-0").unwrap();
+        assert_eq!(first.top(), viewport.top());
+
+        // The header blocks clicks to code underneath, but scrolling over it still works.
+        let before = root.read_with(cx, |root, _| root.files.diff_list.logical_scroll_top().item_ix);
+        wheel(cx, first.center(), -52.);
+        root.read_with(cx, |root, _| {
+            assert!(root.files.diff_list.logical_scroll_top().item_ix > before);
+        });
+        assert_eq!(cx.debug_bounds("diff-file-header-0").unwrap().top(), viewport.top());
+
+        root.update(cx, |root, cx| {
+            let second = root.files.rows.file_start(1).unwrap();
+            root.files.diff_list.scroll_to(ListOffset {
+                item_ix: second - 1,
+                offset_in_item: px(20.),
+            });
+            cx.notify();
+        });
+        draw(cx);
+        let first = cx.debug_bounds("diff-file-header-0").unwrap();
+        let next = cx.debug_bounds("diff-file-header-1").unwrap();
+        assert!(first.top() < viewport.top() && next.top() > viewport.top());
+        assert_eq!(first.bottom(), next.top());
+
+        for _ in 0..3 {
+            wheel(cx, viewport.center(), -72.);
+            if root.read_with(cx, |root, _| root.state.current_pr().unwrap().current_file) == 1 {
+                break;
+            }
+        }
+        root.read_with(cx, |root, _| assert_eq!(root.state.current_pr().unwrap().current_file, 1));
+        assert_eq!(cx.debug_bounds("diff-file-header-1").unwrap().top(), viewport.top());
+    }
+
+    let click = |cx: &mut VisualTestContext, selector| {
+        let at = cx.debug_bounds(selector).unwrap().center();
+        cx.simulate_mouse_move(at, None, Modifiers::none());
+        cx.simulate_click(at, Modifiers::none());
+        draw(cx);
+    };
+    click(cx, "copy-path");
+    assert_eq!(cx.read_from_clipboard().unwrap().text().as_deref(), Some(second_path.as_str()));
+    click(cx, "view-file");
+    root.read_with(cx, |root, _| {
+        let store = root.state.current_pr().unwrap();
+        assert!(store.is_viewed(1));
+        assert!(!store.is_viewed(0));
+        assert!(store.options.collapsed.contains(&1));
+        assert!(store.selection.is_none());
+    });
+    root.update(cx, |root, cx| {
+        root.state.current_pr_mut().unwrap().file_filter = "no-matching-file".into();
+        cx.notify();
+    });
+    draw(cx);
+    click(cx, "view-file");
+    root.read_with(cx, |root, _| {
+        assert_eq!(root.files.rows.len(), 0);
+        assert_eq!(root.state.current_pr().unwrap().viewed_count(), 1);
+    });
+}
+
+#[gpui::test]
 fn russian_files_controls_fit_and_search_keeps_focus(cx: &mut TestAppContext) {
     use review_buddy_core::language::InterfaceLanguage;
 

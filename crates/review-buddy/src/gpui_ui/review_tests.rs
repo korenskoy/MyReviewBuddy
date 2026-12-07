@@ -31,7 +31,7 @@ impl Render for ReviewHarness {
                     .text_color(p.text)
                     .children(
                         self.blocks.iter().map(|block| {
-                            inline_block(&mut root.review, block, store, p, window, cx)
+                            inline_block(&mut root.review, block, store, None, p, window, cx)
                         }),
                     )
                     .into_any_element()
@@ -139,8 +139,10 @@ fn adjacent_inline_threads_fit_at_both_widths_in_both_palettes(cx: &mut TestAppC
             let folded = bounds(cx, "resolved-row-T0");
             let panel = bounds(cx, "review-thread-open");
             let label = bounds(cx, "resolved-label-T0");
+            let avatar = bounds(cx, "avatar-plain");
             let author = bounds(cx, "review-author-plain");
             let body = bounds(cx, "review-body-plain");
+            let reply_avatar = bounds(cx, "avatar-answer");
             let reply_author = bounds(cx, "review-author-answer");
             let pending = bounds(cx, "review-pending-proposal");
             let removed = bounds(cx, "suggestion-removed");
@@ -152,10 +154,13 @@ fn adjacent_inline_threads_fit_at_both_widths_in_both_palettes(cx: &mut TestAppC
             assert_eq!(folded.size.height, px(30.));
             assert!(panel.top() - folded.bottom() >= px(8.));
             inside(folded, label);
-            for content in [author, body, reply_author, pending, removed, added] {
+            for content in [avatar, author, body, reply_avatar, reply_author, pending, removed, added] {
                 inside(panel, content);
             }
-            assert_eq!(author.left(), body.left());
+            assert_eq!(avatar.left(), body.left());
+            assert_eq!(reply_avatar.left(), avatar.left());
+            assert!(avatar.right() < author.left());
+            assert!(reply_avatar.right() < reply_author.left());
             assert_eq!(reply_author.left(), author.left());
             assert!(body.top() > author.bottom());
             assert!(reply_author.top() - body.bottom() >= px(8.));

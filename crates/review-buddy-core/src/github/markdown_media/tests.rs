@@ -39,6 +39,51 @@ impl HttpTransport for Transport {
 }
 
 #[test]
+fn avatars_only_use_public_github_image_requests_without_a_token() {
+    use crate::github::client::{GitHubError, TokenProvider};
+
+    struct NoToken;
+    impl TokenProvider for NoToken {
+        fn token(&self) -> Result<String, GitHubError> {
+            panic!("a public avatar must not ask for a token")
+        }
+    }
+
+    let transport = Arc::new(Transport::default());
+    let github = GitHubClient::with(
+        transport.clone(),
+        Arc::new(NoToken),
+        "https://api.github.com",
+    );
+    let user = "https://avatars.githubusercontent.com/u/583231?v=4&s=200";
+    let bot = "https://avatars.githubusercontent.com/in/12345?v=4";
+    for url in [user, bot] {
+        assert_eq!(ImageTarget::avatar(url).unwrap().read(&github).unwrap(), b"fixture");
+        assert!(MarkdownImageScope::new(&detail()).resolve(url).is_none());
+    }
+    for invalid in [
+        "http://avatars.githubusercontent.com/u/1",
+        "https://avatars.githubusercontent.com.example.test/u/1",
+        "https://avatars.githubusercontent.com@host.test/u/1",
+        "https://avatars.githubusercontent.com:443/u/1",
+        "https://avatars.githubusercontent.com/u/1/anything",
+        "https://avatars.githubusercontent.com/in/%31",
+        "file:///u/1",
+    ] {
+        assert!(ImageTarget::avatar(invalid).is_none(), "{invalid}");
+    }
+    let requests = transport.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    for (request, path) in requests.iter().zip(["u/583231", "in/12345"]) {
+        assert_eq!(request.url, format!("https://avatars.githubusercontent.com/{path}?s=64&v=4"));
+        assert_eq!(request.method, "GET");
+        assert!(request.bounded_media);
+        assert_eq!(request.timeout, MEDIA_TIMEOUT);
+        assert!(request.body.is_none() && request.header("Authorization").is_none());
+    }
+}
+
+#[test]
 fn scoped_screenshots_use_bounded_read_only_contents_requests() {
     let scope = MarkdownImageScope::new(&detail());
     let transport = Arc::new(Transport::default());

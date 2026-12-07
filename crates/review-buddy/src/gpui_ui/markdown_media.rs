@@ -7,8 +7,8 @@ use std::{
 };
 
 use gpui::{
-    div, img, prelude::*, px, AnyElement, App, Entity, RenderImage, RenderOnce, SharedString, Task,
-    Window,
+    div, img, prelude::*, px, AnyElement, App, Entity, FontWeight, ObjectFit, RenderImage,
+    RenderOnce, SharedString, StyledImage, Task, Window,
 };
 use image::{DynamicImage, Frame, ImageDecoder, ImageFormat, ImageReader, Limits};
 use review_buddy_core::{
@@ -19,9 +19,10 @@ use review_buddy_core::{
     PRDetail,
 };
 
-use super::{controls::{web_link, Palette}, i18n::t};
+use super::{controls::{button, ButtonKind, Palette}, i18n::t};
 
 const MAX_IMAGES: usize = 64;
+const MAX_AVATARS: usize = 256;
 const MAX_SOURCE_DIMENSION: u32 = 8192;
 const MAX_SOURCE_PIXELS: u64 = 12 * 1024 * 1024;
 const MAX_RENDER_DIMENSION: u32 = 512;
@@ -32,6 +33,7 @@ pub(crate) struct MarkdownMedia {
     scope: MarkdownImageScope,
     github: Arc<dyn GitHubAPI>,
     cache: Rc<OnceCell<Entity<Cache>>>,
+    avatars: Rc<OnceCell<Entity<Cache>>>,
 }
 
 impl MarkdownMedia {
@@ -40,6 +42,7 @@ impl MarkdownMedia {
             scope: MarkdownImageScope::new(detail),
             github,
             cache: Rc::default(),
+            avatars: Rc::default(),
         }
     }
 
@@ -51,13 +54,17 @@ impl MarkdownMedia {
             width: width
                 .filter(|width| *width > 0)
                 .map(|width| width.min(MAX_RENDER_DIMENSION)),
-            link,
+            link: link.filter(|url| url.starts_with("https://") || url.starts_with("http://")),
         }
         .into_any_element()
     }
 
     fn cache(&self, cx: &mut App) -> &Entity<Cache> {
-        self.cache.get_or_init(|| {
+        Self::cache_at(&self.cache, cx)
+    }
+
+    fn cache_at<'a>(slot: &'a OnceCell<Entity<Cache>>, cx: &mut App) -> &'a Entity<Cache> {
+        slot.get_or_init(|| {
             let cache = cx.new(|_| Cache::default());
             cx.observe_release(&cache, |cache, cx| {
                 for image in cache.images.drain().filter_map(|(_, item)| item?.ok()) {
@@ -67,6 +74,78 @@ impl MarkdownMedia {
             .detach();
             cache
         })
+    }
+}
+
+pub(super) fn avatar(
+    media: Option<&MarkdownMedia>,
+    id: &str,
+    author: &str,
+    src: Option<&str>,
+    palette: Palette,
+) -> AnyElement {
+    let image = if std::env::var_os("REVIEW_BUDDY_NO_AVATARS").is_some() {
+        None
+    } else {
+        media.zip(src.and_then(ImageTarget::avatar))
+            .map(|(media, target)| (media.clone(), target))
+    };
+    Avatar {
+        id: id.to_owned().into(),
+        initial: author
+            .chars()
+            .find(|c| c.is_alphanumeric())
+            .unwrap_or('?')
+            .to_uppercase()
+            .collect::<String>()
+            .into(),
+        image,
+        palette,
+    }
+    .into_any_element()
+}
+
+#[derive(gpui::IntoElement)]
+struct Avatar {
+    id: SharedString,
+    initial: SharedString,
+    image: Option<(MarkdownMedia, ImageTarget)>,
+    palette: Palette,
+}
+
+impl RenderOnce for Avatar {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let size = px(20.);
+        let image = self.image.and_then(|(media, target)| {
+            let cache = MarkdownMedia::cache_at(&media.avatars, cx).clone();
+            cache
+                .update(cx, |cache, cx| cache.load(target, &media.github, MAX_AVATARS, window, cx))
+                .and_then(Result::ok)
+        });
+        div()
+            .debug_selector(|| format!("avatar-{}", self.id))
+            .flex_none()
+            .size(size)
+            .rounded_full()
+            .bg(self.palette.panel)
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(if let Some(image) = image {
+                img(image)
+                    .debug_selector(|| format!("avatar-image-{}", self.id))
+                    .size(size)
+                    .object_fit(ObjectFit::Cover)
+                    .rounded_full()
+                    .into_any_element()
+            } else {
+                div()
+                    .text_size(px(11.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(self.palette.muted)
+                    .child(self.initial)
+                    .into_any_element()
+            })
     }
 }
 
@@ -85,7 +164,7 @@ impl RenderOnce for MarkdownImage {
             Some(target) => {
                 let cache = self.media.cache(cx).clone();
                 cache.update(cx, |cache, cx| {
-                    cache.load(target, &self.media.github, window, cx)
+                    cache.load(target, &self.media.github, MAX_IMAGES, window, cx)
                 })
             }
             None => Some(Err(())),
@@ -105,14 +184,20 @@ impl RenderOnce for MarkdownImage {
             }
             return image.into_any_element();
         }
-        if let (Some(Err(())), Some(url)) = (state.as_ref(), self.link.as_deref()) {
+        if let (Some(Err(())), Some(url)) = (state.as_ref(), self.link) {
             let label = if self.alt.is_empty() {
                 t("Open linked image ↗", "Открыть ссылку изображения ↗").into()
             } else {
                 self.alt
             };
-            return div().max_w_full().whitespace_nowrap().text_sm()
-                .child(web_link("markdown-image-link-fallback", label, url, p))
+            return button("markdown-image-link-fallback", label, ButtonKind::Normal, p)
+                .debug_selector(|| "markdown-image-link-fallback".into())
+                .max_w_full()
+                .min_w_0()
+                .overflow_hidden()
+                .text_ellipsis()
+                .text_sm()
+                .on_click(move |_, _, cx| cx.open_url(&url))
                 .into_any_element();
         }
         let label = if state.is_none() {
@@ -155,10 +240,11 @@ impl Cache {
         &mut self,
         target: ImageTarget,
         github: &Arc<dyn GitHubAPI>,
+        limit: usize,
         window: &mut Window,
         cx: &mut gpui::Context<Self>,
     ) -> LoadState {
-        let full = self.images.len() >= MAX_IMAGES;
+        let full = self.images.len() >= limit;
         match self.images.entry(target.clone()) {
             Entry::Occupied(entry) => return entry.get().clone(),
             // Keep a stable set so documents with many images cannot cause repeated refetches.

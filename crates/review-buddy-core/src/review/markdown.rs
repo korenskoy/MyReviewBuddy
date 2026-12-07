@@ -142,13 +142,26 @@ fn parse_blocks(lines: &[String], depth: usize) -> Vec<MarkdownBlock> {
             }
             continue;
         }
-        if t.starts_with("<!--") {
-            // HTML comments (PR templates) are invisible on GitHub; an unclosed one hides the rest.
+        if let Some(mut comment) = t.strip_prefix("<!--") {
             flush_para(&mut blocks, &mut para);
-            while i < n && !lines[i].contains("-->") {
+            loop {
+                if let Some((_, rest)) = comment.split_once("-->") {
+                    let rest = trim_ws(rest);
+                    if let Some(next) = rest.strip_prefix("<!--") {
+                        comment = next;
+                        continue;
+                    }
+                    // GitHub bots put hidden metadata before the visible label of a task.
+                    if !rest.is_empty() {
+                        para.push(rest.to_string());
+                    }
+                    i += 1;
+                    break;
+                }
                 i += 1;
+                let Some(next) = lines.get(i) else { break };
+                comment = next;
             }
-            i += 1;
             continue;
         }
         if let Some((details, next)) = parse_details(lines, i, depth) {

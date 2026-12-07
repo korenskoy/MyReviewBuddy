@@ -20,6 +20,7 @@ use crate::{
 use super::{
     controls::{button, icon, web_link, ButtonKind, Icon, Palette},
     i18n::{is_russian, t},
+    markdown_media::avatar,
     review::markdown,
     settings::font::CodeTypography,
     shell::ReviewBuddyWindow,
@@ -298,10 +299,18 @@ pub(crate) fn render(
                 .gap_2()
                 .items_center()
                 .child(div().font_weight(FontWeight::SEMIBOLD).child(state_text))
-                .child(muted(
-                    format!("@{}  ·  {} → {}", d.author, head, d.base_ref_name),
-                    p,
-                ))
+                .child(
+                    div().flex().min_w_0().items_center().gap_1()
+                        .child(avatar(
+                            description.map(|d| &d.media),
+                            "pr-author",
+                            &d.author,
+                            d.author_avatar_url.as_deref(),
+                            p,
+                        ))
+                        .child(muted(format!("@{}", d.author), p).min_w_0().truncate()),
+                )
+                .child(muted(format!("{head} → {}", d.base_ref_name), p))
                 .child(web_link(
                     "overview-on-github",
                     format!(
@@ -365,7 +374,7 @@ pub(crate) fn render(
         );
     }
     if view.commits {
-        page = page.child(commits(pr, d, p));
+        page = page.child(commits(pr, d, description, p));
     } else {
         // Keep merge information and checks before the potentially long conversation.
         page = page.child(
@@ -393,6 +402,7 @@ pub(crate) fn render(
     }
     div()
         .id("overview-scroll")
+        .debug_selector(|| "overview-scroll".into())
         .flex_1()
         .min_w_0()
         .min_h_0()
@@ -959,7 +969,7 @@ fn timeline(
             .map(Item::Thread),
     );
     items.sort_by(|a, b| a.order().cmp(&b.order()));
-    let mut section = column().child(heading(t("Conversation", "Обсуждение")));
+    let mut section = column().gap_3().child(heading(t("Conversation", "Обсуждение")));
     if d.conversation.is_none() {
         section = section.child(muted(
             t(
@@ -981,14 +991,11 @@ fn timeline(
         div()
             .min_w_0()
             .flex_shrink_0()
-            .border_t_1()
-            .border_color(p.border)
-            .pt_2()
-            .pb_1()
             .child(match item {
                 Item::Comment(c) => entry(
                     &c.id,
                     &c.author,
+                    c.author_avatar_url.as_deref(),
                     t("Comment", "Комментарий"),
                     c.created_at,
                     c.url.as_deref(),
@@ -1001,6 +1008,7 @@ fn timeline(
                 Item::Review(r) => entry(
                     &r.id,
                     &r.author,
+                    r.author_avatar_url.as_deref(),
                     match r.state.as_str() {
                         "APPROVED" => t("Approved", "Одобрение изменений"),
                         "CHANGES_REQUESTED" => t("Requested changes", "Запрос изменений"),
@@ -1024,6 +1032,7 @@ fn timeline(
 fn entry(
     id: &str,
     author: &str,
+    author_avatar_url: Option<&str>,
     event: &str,
     date: Date,
     url: Option<&str>,
@@ -1038,24 +1047,42 @@ fn entry(
     column()
         .id(SharedString::from(event_id.clone()))
         .debug_selector(|| event_id)
-        .gap_1p5()
+        .w_full()
+        .gap_0()
+        .border_1()
+        .border_color(p.border)
+        .rounded_md()
+        .overflow_hidden()
         .child(
             div()
-                .w_full()
+                .debug_selector(|| format!("overview-event-header-{id}"))
                 .min_w_0()
                 .flex()
                 .flex_wrap()
                 .gap_x_2()
                 .gap_y_1()
                 .items_center()
+                .px_3()
+                .py_2()
+                .bg(p.panel)
+                .when(!body.trim().is_empty(), |header| header.border_b_1().border_color(p.border))
                 .child(
                     div()
                         .flex_none()
                         .max_w_full()
-                        .truncate()
-                        .debug_selector(|| format!("overview-author-{id}"))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(format!("@{author}")),
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .child(avatar(description.map(|d| &d.media), id, author, author_avatar_url, p))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .debug_selector(|| format!("overview-author-{id}"))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(format!("@{author}")),
+                        ),
                 )
                 .child(
                     muted(event.to_owned(), p).flex_none().whitespace_nowrap().text_size(px(12.)),
@@ -1073,11 +1100,12 @@ fn entry(
                 }),
         )
         .when(!body.trim().is_empty(), |node| {
-            node.child(if let Some(description) = description {
+            let body = if let Some(description) = description {
                 description.render_conversation(id, body, p, font, window)
             } else {
                 markdown::render_selectable(body, p, font, window, format!("overview-body-{id}"))
-            })
+            };
+            node.child(div().w_full().min_w_0().p_3().child(body))
         })
         .into_any_element()
 }
@@ -1150,6 +1178,7 @@ fn thread(
         content = content.child(entry(
             &c.id,
             &c.author,
+            c.author_avatar_url.as_deref(),
             if c.is_pending {
                 t("Draft comment", "Черновик")
             } else if j == 0 {
@@ -1198,7 +1227,7 @@ fn jump_to_thread(pr: &mut PRStore, id: &str) {
     pr.wants_focus = true;
 }
 
-fn commits(pr: &PRStore, d: &PRDetail, p: Palette) -> Div {
+fn commits(pr: &PRStore, d: &PRDetail, description: Option<&markdown::Description>, p: Palette) -> Div {
     let mut section = column().child(heading(t("Commits", "Коммиты")));
     if let Some(c) = &d.conversation {
         let url = pr.pr_ref.web_url();
@@ -1216,6 +1245,7 @@ fn commits(pr: &PRStore, d: &PRDetail, p: Palette) -> Div {
                         div()
                             .flex()
                             .flex_wrap()
+                            .items_center()
                             .gap_2()
                             .child(web_link(
                                 SharedString::from(format!("overview-commit-{}", commit.oid)),
@@ -1223,10 +1253,20 @@ fn commits(pr: &PRStore, d: &PRDetail, p: Palette) -> Div {
                                 &format!("{url}/commits/{}", commit.oid),
                                 p,
                             ))
-                            .child(muted(
-                                format!("@{} · {}", commit.author, commit.date.format("%Y-%m-%d")),
-                                p,
-                            ))
+                            .child(
+                                div().flex().min_w_0().items_center().gap_1()
+                                    .child(avatar(
+                                        description.map(|d| &d.media),
+                                        &commit.oid,
+                                        &commit.author,
+                                        commit.author_avatar_url.as_deref(),
+                                        p,
+                                    ))
+                                    .child(muted(
+                                        format!("@{} · {}", commit.author, commit.date.format("%Y-%m-%d")),
+                                        p,
+                                    ).min_w_0()),
+                            )
                             .when(commit.checks != CheckState::None, |node| {
                                 node.child(muted(check_label(commit.checks), p))
                             }),

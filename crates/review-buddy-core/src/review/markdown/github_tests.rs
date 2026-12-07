@@ -1,4 +1,4 @@
-use super::{MarkdownBlock, MarkdownImage, MarkdownParser, inline_images};
+use super::{MarkdownBlock, MarkdownImage, MarkdownListItem, MarkdownParser, inline_images};
 use MarkdownBlock::*;
 
 #[test]
@@ -111,6 +111,34 @@ fn list_after_paragraph_keeps_nested_task_structure() {
         panic!("expected child")
     };
     assert_eq!(child.items[0].checked, Some(false));
+}
+
+#[test]
+fn bot_tasks_keep_labels_after_hidden_html_comments() {
+    let blocks = MarkdownParser::parse(concat!(
+        "> [!IMPORTANT]\n>\n> - [ ] <!-- hidden action --> Retry review\n\n",
+        "- [x] <!-- marker --> <!-- second marker --> **Autofix** completed.\n",
+        "- [ ] <!--\n  multiline metadata\n  --> Request a review\n\n",
+        "After the tasks.",
+    ));
+    let [Quote(quote), List(tasks), Paragraph(after)] = blocks.as_slice() else {
+        panic!("{blocks:?}");
+    };
+    let [Paragraph(_), List(quoted_tasks)] = quote.as_slice() else {
+        panic!("{quote:?}");
+    };
+    let check = |task: &MarkdownListItem, checked, text: &str| {
+        assert_eq!(task.checked, Some(checked));
+        assert_eq!(task.blocks, [Paragraph(text.into())]);
+    };
+    check(&quoted_tasks.items[0], false, "Retry review");
+    check(&tasks.items[0], true, "**Autofix** completed.");
+    check(&tasks.items[1], false, "Request a review");
+    assert_eq!(after, "After the tasks.");
+    assert_eq!(
+        MarkdownParser::parse("<!-- metadata --> Body\n\n<!-- unclosed\nHidden"),
+        [Paragraph("Body".into())],
+    );
 }
 
 #[test]

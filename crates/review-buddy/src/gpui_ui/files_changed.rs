@@ -1,7 +1,7 @@
 use gpui::{
-    canvas, div, list, px, AnyElement, ClipboardItem, Context, DispatchPhase, FocusHandle,
-    InteractiveElement, IntoElement, KeyDownEvent, ListAlignment, ListOffset, ListState,
-    MouseButton, ParentElement, Pixels, Styled, Window,
+    canvas, div, list, point, px, size, AnyElement, AvailableSpace, ClipboardItem, ContentMask,
+    Context, DispatchPhase, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent,
+    ListAlignment, ListOffset, ListState, MouseButton, ParentElement, Pixels, Styled, Window,
 };
 use review_buddy_core::{
     diff::layout::{DiffViewMode, InlineBlockKind, RowKind},
@@ -267,7 +267,15 @@ impl FilesChangedView {
             _ => None,
         };
         if let Some(ix) = target {
-            self.scroll(ix);
+            if matches!(action, ReviewAction::NextHunk | ReviewAction::PreviousHunk) {
+                // Keep the jump target below the pinned header, without changing its row index.
+                self.diff_list.scroll_to(ListOffset {
+                    item_ix: ix,
+                    offset_in_item: -diff_rows::file_header_height(self.height),
+                });
+            } else {
+                self.scroll(ix);
+            }
         }
     }
 
@@ -290,6 +298,66 @@ impl FilesChangedView {
             self.diff_list.scroll_by(dy);
         }
     }
+}
+
+fn pinned_file_header(
+    typography: CodeTypography,
+    p: Palette,
+    cx: &Context<ReviewBuddyWindow>,
+) -> AnyElement {
+    let active = cx.processor(move |root, (), window, cx| {
+        let store = root.state.current_pr()?;
+        let layout = store.layout.as_ref()?;
+        let view = &root.files;
+        let list = &view.diff_list;
+        let viewport = list.viewport_bounds();
+        let row = view.rows.row(list.logical_scroll_top().item_ix)?;
+        let file = layout.rows[row].file as usize;
+        let rank = view.rows.rank(file)?;
+        let start = view.rows.file_start(file)?;
+        let gap = if start == 0 { px(0.) } else { diff_rows::FILE_GAP };
+        if list.bounds_for_item(start).is_some_and(|b| b.top() + gap >= viewport.top()) {
+            return None;
+        }
+        let height = diff_rows::file_header_height(typography.row_height);
+        let y = view
+            .rows
+            .file_at(rank + 1)
+            .and_then(|next| list.bounds_for_item(view.rows.file_start(next)?))
+            .map_or(viewport.top(), |next| {
+                viewport.top().min(next.top() + diff_rows::FILE_GAP - height)
+            });
+        if y + height <= viewport.top() {
+            return None;
+        }
+        let header = diff_rows::file_header(store, file, &typography, p, window, cx);
+        Some((header.into_any_element(), viewport, y))
+    });
+    canvas(
+        move |_, window, cx| {
+            // Read the final scroll position after the list has laid out and clamped its rows.
+            let (mut header, viewport, y) = active((), window, cx)?;
+            window.with_content_mask(Some(ContentMask { bounds: viewport }), |window| {
+                header.prepaint_as_root(
+                    point(viewport.left(), y),
+                    size(viewport.size.width.into(), AvailableSpace::MinContent),
+                    window,
+                    cx,
+                );
+            });
+            Some((header, viewport))
+        },
+        |_, pinned, window, cx| {
+            if let Some((mut header, viewport)) = pinned {
+                window.with_content_mask(Some(ContentMask { bounds: viewport }), |window| {
+                    header.paint(window, cx);
+                });
+            }
+        },
+    )
+    .absolute()
+    .size(px(0.))
+    .into_any_element()
 }
 
 pub(super) fn visible_file(root: &ReviewBuddyWindow, path: &str) -> Option<usize> {
@@ -512,6 +580,7 @@ pub(crate) fn render(
             });
         let tip = selection.as_ref().map(|(tip, _)| tip.clone());
         let typography_size = typography.size;
+        let pinned = pinned_file_header(typography.clone(), p, cx);
         let diff = list(
             view.diff_list.clone(),
             cx.processor(move |root, ix, window, cx| {
@@ -564,6 +633,7 @@ pub(crate) fn render(
             .child(div().flex_1().min_w_0().h_full().child(diff))
             .child(band)
             .children(bar)
+            .child(pinned)
             .child(
                 canvas(
                     |_, _, _| {},

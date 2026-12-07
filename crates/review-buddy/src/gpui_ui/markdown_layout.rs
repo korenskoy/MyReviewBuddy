@@ -5,7 +5,7 @@ use gpui::{
     TextStyle,
 };
 
-use super::controls::Palette;
+use super::controls::{check_square, Palette};
 
 pub(crate) fn list_row(
     id: impl Into<ElementId>,
@@ -14,12 +14,22 @@ pub(crate) fn list_row(
     palette: Palette,
 ) -> Stateful<Div> {
     let indent = (marker.chars().count() as f32 * 8.).max(18.) + 6.;
-    marked_row(id, marker, indent, body, palette)
+    marked_row(id, marker, indent, body, palette).min_h(px(18.))
+}
+
+pub(super) fn task_row(
+    id: impl Into<ElementId>,
+    checked: bool,
+    body: AnyElement,
+    palette: Palette,
+) -> Stateful<Div> {
+    marked_row(id, check_square(checked, palette).mt(px(2.)), 24., body, palette)
+        .min_h(px(18.))
 }
 
 pub(super) fn marked_row(
     id: impl Into<ElementId>,
-    marker: SharedString,
+    marker: impl IntoElement,
     indent: f32,
     body: AnyElement,
     palette: Palette,

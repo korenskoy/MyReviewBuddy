@@ -96,7 +96,7 @@ fn bot_markdown_does_not_paint_over_other_conversation_events(cx: &mut TestAppCo
 > </details>
 >
 > Use the checkbox below to retry:
-> - [ ] Run configuration review again
+> - [ ] <!-- hidden trigger --> Run configuration review again
 
 **Summarized by Review Bot**
 
@@ -154,6 +154,9 @@ fn bot_markdown_does_not_paint_over_other_conversation_events(cx: &mut TestAppCo
             "text paints beyond its allocated height at {width} pt"
         );
         let report = cx.debug_bounds("overview-event-report").unwrap();
+        let header = cx.debug_bounds("overview-event-header-report").unwrap();
+        assert_eq!(header.left(), report.left() + px(1.));
+        assert_eq!(header.right(), report.right() - px(1.));
         let following = cx.debug_bounds("overview-author-redeploy").unwrap();
         let alert = cx.debug_bounds("markdown-alert").unwrap();
         assert!(alert.top() > report.top() && alert.bottom() < report.bottom());
@@ -485,6 +488,12 @@ fn exercise_overview_layout(cx: &mut TestAppContext, language: InterfaceLanguage
             );
         }
         let author = cx.debug_bounds("overview-author-machine").unwrap();
+        let avatar = cx.debug_bounds("avatar-machine").unwrap();
+        assert_eq!(avatar.size, size(px(20.), px(20.)));
+        assert!(avatar.right() < author.left());
+        for id in ["avatar-pr-author", "avatar-review", "avatar-human"] {
+            assert_eq!(cx.debug_bounds(id).unwrap().size, avatar.size);
+        }
         assert!(author.size.width >= px(100.) && author.size.height <= px(24.), "{author:?}");
         let mut prior = None;
         let status_x = cx.debug_bounds("overview-check-status-0").unwrap().left();
@@ -623,6 +632,17 @@ fn exercise_overview(cx: &mut TestAppContext, language: InterfaceLanguage) {
         Some("https://example.test/ci")
     );
     click(cx, "overview-checks");
+    let viewport = cx.debug_bounds("overview-scroll").unwrap();
+    let link = cx.debug_bounds("overview-thread-overview-jump").unwrap();
+    if !viewport.contains(&link.center()) {
+        root.update(cx, |root, cx| {
+            let scroll = &root.overview.scroll;
+            let mut offset = scroll.offset();
+            offset.y += viewport.center().y - link.center().y;
+            scroll.set_offset(offset);
+            cx.notify();
+        });
+    }
     click(cx, "overview-thread-overview-jump");
     root.read_with(cx, |root, _| {
         let pr = root.state.current_pr().unwrap();
@@ -637,6 +657,7 @@ fn exercise_overview(cx: &mut TestAppContext, language: InterfaceLanguage) {
     root.update(cx, |root, cx| {
         let pr = root.state.current_pr_mut().unwrap();
         pr.show_overview = true;
+        root.overview.scroll.set_offset(gpui::point(px(0.), px(0.)));
         pr.detail
             .as_mut()
             .unwrap()

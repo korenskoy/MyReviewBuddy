@@ -14,6 +14,7 @@ use crate::{
 use super::super::{
     controls::{button, ButtonKind, Palette},
     i18n::{self, t},
+    selectable_text::Document,
     shell::ReviewBuddyWindow,
 };
 
@@ -68,13 +69,32 @@ pub(in crate::gpui_ui) fn failure(failure: &Failure, p: Palette, cx: &mut Cx<'_>
     } else {
         message
     };
+    error_notice(
+        format!("ai-error-message-{}", failure.action.label()),
+        message,
+        failure.diagnostic(),
+        p,
+        cx,
+    )
+}
+
+fn error_notice(
+    id: impl Into<SharedString>,
+    message: String,
+    diagnostic: String,
+    p: Palette,
+    cx: &mut Cx<'_>,
+) -> Div {
+    let mut document = Document::default();
+    let message: SharedString = message.into();
+    let body = document.part("", message.clone(), StyledText::new(message), Vec::new(), p);
     col()
         .text_color(p.danger)
-        .child(message)
+        .child(document.finish(id, div().w_full().min_w_0().child(body)))
         .child(row().child(copy(
             "ai-copy-error",
             t("Copy error details", "Копировать сведения об ошибке"),
-            failure.diagnostic(),
+            diagnostic,
             p,
             cx,
         )))
@@ -83,14 +103,12 @@ pub(in crate::gpui_ui) fn failure(failure: &Failure, p: Palette, cx: &mut Cx<'_>
 pub(in crate::gpui_ui) fn notice(task: &TaskState, p: Palette, cx: &mut Cx<'_>) -> Option<Div> {
     match task {
         TaskState::AiFailed(err) => Some(failure(err, p, cx)),
-        TaskState::Failed(err) => Some(col().text_color(p.danger).child(err.clone()).child(
-            row().child(copy(
-                "ai-copy-error",
-                t("Copy error details", "Копировать сведения об ошибке"),
-                err.clone(),
-                p,
-                cx,
-            )),
+        TaskState::Failed(err) => Some(error_notice(
+            "ai-error-message",
+            err.clone(),
+            err.clone(),
+            p,
+            cx,
         )),
         TaskState::Cancelled => Some(div().text_color(p.muted).child(t("Cancelled", "Отменено"))),
         TaskState::Running(status) => Some(div().text_color(p.muted).child(status_caption(status))),

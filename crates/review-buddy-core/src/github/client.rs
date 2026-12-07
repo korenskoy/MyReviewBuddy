@@ -9,7 +9,7 @@ use serde::de::{DeserializeOwned, IgnoredAny};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
-use super::markdown_media::{media_agent, read_media_body, RepositoryImage, MEDIA_TIMEOUT};
+use super::markdown_media::{media_agent, read_media_body, AvatarImage, RepositoryImage, MEDIA_TIMEOUT};
 use super::queries::{self as q, GraphQLErrorDTO};
 use crate::git::process::{CommandRunning, ProcessRunner, ToolLocator};
 use crate::models::{
@@ -278,6 +278,10 @@ pub trait GitHubAPI: Send + Sync {
     fn file_contents(&self, owner: &str, repo: &str, path: &str, git_ref: &str) -> GitHubResult<Vec<u8>>;
     /// A bounded, non-redirecting Contents read for an image already scoped to a PR.
     fn markdown_image(&self, _image: &RepositoryImage) -> GitHubResult<Vec<u8>> {
+        Err(GitHubError::NotFound)
+    }
+    /// A bounded public avatar read that never uses the account token.
+    fn avatar_image(&self, _image: &AvatarImage) -> GitHubResult<Vec<u8>> {
         Err(GitHubError::NotFound)
     }
     /// Confirms Contents Read access to a specific commit, not just access to PR metadata.
@@ -714,6 +718,22 @@ impl GitHubAPI for GitHubClient {
                 self.tokens.invalidate();
                 Err(GitHubError::NotAuthenticated)
             }
+            404 => Err(GitHubError::NotFound),
+            code => Err(GitHubError::Http(code, String::new())),
+        }
+    }
+
+    fn avatar_image(&self, image: &AvatarImage) -> GitHubResult<Vec<u8>> {
+        let response = self.send(HttpRequest {
+            method: "GET".into(),
+            url: image.url().into(),
+            headers: vec![("User-Agent".into(), "ReviewBuddy".into())],
+            body: None,
+            timeout: MEDIA_TIMEOUT,
+            bounded_media: true,
+        })?;
+        match response.status {
+            200 => Ok(response.body),
             404 => Err(GitHubError::NotFound),
             code => Err(GitHubError::Http(code, String::new())),
         }

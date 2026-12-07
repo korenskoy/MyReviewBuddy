@@ -51,6 +51,51 @@ fn seed_clipboard(cx: &mut VisualTestContext) {
     cx.update(|_, app| app.write_to_clipboard(ClipboardItem::new_string("unchanged".into())));
 }
 
+#[gpui::test]
+fn open_code_summary_error_can_be_selected_without_changing_diagnostic_copy(cx: &mut TestAppContext) {
+    use crate::pr_store::TaskState;
+    use review_buddy_core::{
+        ai::{Action, Failure, Profile, Provider, ProviderError},
+        language::InterfaceLanguage,
+    };
+
+    const CAUSE: &str =
+        "OpenCode: the model request failed. Check the selected model and its OpenCode credentials.";
+    let mut fixture = Harness::new();
+    fixture.load();
+    fixture.app.ui.show_sidebar = false;
+    fixture.services.update_settings(|s| s.interface_language = InterfaceLanguage::Russian);
+    let failure = Failure::new(
+        Action::Summary,
+        Profile { provider: Provider::OpenCode, ..Profile::default() },
+        "run",
+        ProviderError::Failed(CAUSE.into()),
+    );
+    fixture.s().summary_state = TaskState::AiFailed(failure.clone());
+    let spare = AppState::new(fixture.services.clone(), fixture.app.spawner.clone());
+    let state = std::mem::replace(&mut fixture.app, spare);
+    cx.update(bind_keys);
+    let (_, cx) = cx.add_window_view(move |w, cx| {
+        let (_, jobs) = Spawner::inline();
+        let (_, idle) = async_channel::bounded(1);
+        ReviewBuddyWindow::new(state, jobs, idle, false, w, cx)
+    });
+    click(cx, "ai-summary-tab");
+    let message = format!("OpenCode · Сводка · {CAUSE}");
+    for width in [650., 1440.] {
+        cx.simulate_resize(size(px(width), px(860.)));
+        draw(cx);
+        seed_clipboard(cx);
+        copy_scope(cx, "ai-error-message-Summary", &message);
+    }
+
+    click(cx, "ai-copy-error");
+    assert_eq!(
+        cx.read_from_clipboard().unwrap().text().as_deref(),
+        Some(failure.diagnostic().as_str()),
+    );
+}
+
 fn caret(hit: &Hit, at: usize) -> Point<Pixels> {
     hit.layout.position_for_index(at).unwrap() + point(px(0.1), hit.layout.line_height() / 2.)
 }
@@ -326,6 +371,54 @@ fn discuss_summary_and_both_descriptions_copy_rendered_markdown(cx: &mut TestApp
     });
     assert!(fake.markdown_image_paths.lock().unwrap().is_empty());
     assert!(fixture.one_shot.configs().is_empty());
+}
+
+#[gpui::test]
+fn overview_copies_bot_task_labels_without_hidden_markers(cx: &mut TestAppContext) {
+    use review_buddy_core::{ConversationComment, PRConversation};
+
+    let mut fixture = Harness::new();
+    fixture.demo.set_detail(|detail| {
+        detail.body.clear();
+        detail.conversation = Some(PRConversation {
+            comments: vec![ConversationComment {
+                id: "bot-tasks".into(),
+                author: "review-bot".into(),
+                author_avatar_url: None,
+                body: concat!(
+                    "Review skipped.\n\n",
+                    "> [!IMPORTANT]\n>\n> - [ ] <!-- retry --> Retry review\n\n",
+                    "- [ ] <!-- request --> Ask for a review\n",
+                    "- [x] <!-- auto --> **Autofix** completed.\n\n",
+                    "[Open the report](https://example.test/report)",
+                ).into(),
+                created_at: chrono::DateTime::from_timestamp(1_750_000_000, 0).unwrap(),
+                url: None,
+            }],
+            ..Default::default()
+        });
+    });
+    fixture.load();
+    fixture.s().set_threads(Default::default());
+    fixture.s().show_overview = true;
+    fixture.app.ui.show_sidebar = false;
+    cx.update(bind_keys);
+    let spare = AppState::new(fixture.services.clone(), fixture.app.spawner.clone());
+    let state = std::mem::replace(&mut fixture.app, spare);
+    let (_, cx) = cx.add_window_view(move |w, cx| {
+        let (_, jobs) = Spawner::inline();
+        let (_, idle) = async_channel::bounded(1);
+        ReviewBuddyWindow::new(state, jobs, idle, false, w, cx)
+    });
+    for width in [460., 1120.] {
+        cx.simulate_resize(size(px(width), px(1200.)));
+        draw(cx);
+        copy_scope(
+            cx,
+            "conversation-markdown-bot-tasks",
+            "Review skipped.\n\nRetry review\n\nAsk for a review\nAutofix completed.\n\nOpen the report",
+        );
+    }
 }
 
 #[gpui::test]

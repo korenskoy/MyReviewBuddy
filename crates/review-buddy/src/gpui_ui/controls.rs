@@ -218,11 +218,6 @@ pub(super) fn checkbox(
     checked: bool,
     p: Palette,
 ) -> Stateful<Div> {
-    let border = if checked {
-        p.primary.into()
-    } else {
-        Hsla::from(p.muted).opacity(0.7)
-    };
     div()
         .id(id)
         .tab_index(0)
@@ -241,22 +236,27 @@ pub(super) fn checkbox(
         .hover(move |d| d.bg(p.hover))
         .focus(move |d| d.border_color(p.accent))
         .child(
-            div()
+            check_square(checked, p)
                 .debug_selector(|| {
                     if checked { "checkbox-checked" } else { "checkbox-unchecked" }.into()
-                })
-                .flex()
-                .flex_none()
-                .items_center()
-                .justify_center()
-                .size(px(14.))
-                .rounded(px(3.))
-                .border_1()
-                .border_color(border)
-                .bg(if checked { p.primary } else { p.bg })
-                .when(checked, |d| d.child(icon(Icon::Check, rgb(0xffffff)))),
+                }),
         )
         .child(label)
+}
+
+pub(super) fn check_square(checked: bool, p: Palette) -> Div {
+    let border = if checked { p.primary.into() } else { Hsla::from(p.muted).opacity(0.7) };
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(px(14.))
+        .rounded(px(3.))
+        .border_1()
+        .border_color(border)
+        .bg(if checked { p.primary } else { p.bg })
+        .when(checked, |d| d.child(icon(Icon::Check, rgb(0xffffff))))
 }
 
 actions!(rb_input, [Copy, Cut, Paste, SelectAll, Submit]);

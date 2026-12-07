@@ -21,6 +21,7 @@ use crate::{
 use super::{
     controls::{button, ButtonKind, Palette},
     i18n::{is_russian, plural, t},
+    markdown_media::{avatar, MarkdownMedia},
     settings::font::CodeTypography,
     shell::ReviewBuddyWindow,
     text_editor::{TextEditor, TextEditorEvent},
@@ -183,16 +184,18 @@ pub(crate) fn render_inline_block(
     view: &mut ViewState,
     block: &InlineBlockRef,
     store: &PRStore,
+    media: Option<&MarkdownMedia>,
     window: &mut Window,
     cx: &mut Context<ReviewBuddyWindow>,
 ) -> AnyElement {
-    inline_block(view, block, store, Palette::for_window(window), window, cx)
+    inline_block(view, block, store, media, Palette::for_window(window), window, cx)
 }
 
 fn inline_block(
     view: &mut ViewState,
     block: &InlineBlockRef,
     store: &PRStore,
+    media: Option<&MarkdownMedia>,
     p: Palette,
     window: &mut Window,
     cx: &mut Context<ReviewBuddyWindow>,
@@ -211,7 +214,7 @@ fn inline_block(
             let Some(thread) = store.threads.get(&block.id) else {
                 return div().into_any_element();
             };
-            thread_card(view, store, thread, p, window, cx)
+            thread_card(view, store, thread, media, p, window, cx)
         }
         _ => return div().into_any_element(),
     };
@@ -230,6 +233,7 @@ fn thread_card(
     view: &mut ViewState,
     store: &PRStore,
     thread: &ReviewThread,
+    media: Option<&MarkdownMedia>,
     p: Palette,
     window: &mut Window,
     cx: &mut Context<ReviewBuddyWindow>,
@@ -259,11 +263,25 @@ fn thread_card(
             .min_w_0()
             .child(
                 div()
-                    .debug_selector(|| format!("review-author-{}", comment.id))
+                    .flex()
                     .min_w_0()
-                    .truncate()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(format!("@{}", comment.author)),
+                    .items_center()
+                    .gap_1()
+                    .child(avatar(
+                        media,
+                        &comment.id,
+                        &comment.author,
+                        comment.author_avatar_url.as_deref(),
+                        p,
+                    ))
+                    .child(
+                        div()
+                            .debug_selector(|| format!("review-author-{}", comment.id))
+                            .min_w_0()
+                            .truncate()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(format!("@{}", comment.author)),
+                    ),
             )
             .when(comment.is_pending, |identity| {
                 identity.child(
