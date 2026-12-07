@@ -18,7 +18,7 @@ fontdb = { version = "0.23.0", optional = true }
 gpui = { version = "=0.2.2", default-features = false, features = ["font-kit", "runtime_shaders"], optional = true }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"], optional = true }
 png = { version = "0.18.1", optional = true }
-review_buddy_core = { version = "0.7.1", path = "../review-buddy-core" }
+review_buddy_core = { version = "0.7.2", path = "../review-buddy-core" }
 serde_json = "1.0.154"
 skrifa = { version = "0.42.1", optional = true }
 tempfile = { version = "3", optional = true }
