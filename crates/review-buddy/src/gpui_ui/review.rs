@@ -743,6 +743,17 @@ fn review_event_title(event: ReviewEvent) -> &'static str {
     )
 }
 
+pub(super) fn published_review_banner(message: &str) -> Option<&'static str> {
+    match message {
+        "Approved ✓" => Some(t(
+            "Review published · Approved ✓",
+            "Ревью опубликовано · Одобрено ✓",
+        )),
+        "Review submitted" => Some(t("Review published", "Ревью опубликовано")),
+        _ => None,
+    }
+}
+
 fn review_message(message: &str) -> Cow<'_, str> {
     if !is_russian() {
         return message.into();
@@ -750,8 +761,6 @@ fn review_message(message: &str) -> Cow<'_, str> {
     match message {
         "Submitting…" => "Публикация ревью…",
         "Discarding…" => "Удаление ревью…",
-        "Approved ✓" => "Одобрено ✓",
-        "Review submitted" => "Ревью опубликовано",
         "Refresh the pull request before submitting a review." =>
             "Обновите PR перед публикацией ревью.",
         "The pending review belongs to an older or unknown revision. Copy its text before discarding it." =>
@@ -965,11 +974,22 @@ pub(crate) fn render(
         _ => panel,
     };
     if let Some(banner) = &store.banner {
-        panel = panel.child(
-            div()
-                .text_color(p.muted)
-                .child(review_message(banner).into_owned()),
-        );
+        if let Some(message) = published_review_banner(banner) {
+            if matches!(store.submit_state, TaskState::Idle) {
+                panel = panel.child(
+                    div()
+                        .debug_selector(|| "review-published-status".into())
+                        .text_color(p.success())
+                        .child(message),
+                );
+            }
+        } else {
+            panel = panel.child(
+                div()
+                    .text_color(p.muted)
+                    .child(review_message(banner).into_owned()),
+            );
+        }
     }
     div()
         .id("finish-review")

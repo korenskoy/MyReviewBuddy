@@ -268,7 +268,7 @@ fn model_caption_fits_in_the_inline_summary(cx: &mut TestAppContext) {
                         provider: Provider::OpenCode,
                         model: Some(model.into()),
                         effort: None,
-                    },
+                    }.into(),
                 );
             });
             draw(cx);
@@ -296,6 +296,126 @@ fn model_caption_fits_in_the_inline_summary(cx: &mut TestAppContext) {
                 "{model}: {trigger:?}"
             );
         }
+    }
+}
+
+#[gpui::test]
+fn settings_manage_named_profiles_and_assign_defaults(cx: &mut TestAppContext) {
+    cx.update(controls::bind_keys);
+    let mut fixture = Harness::new();
+    fixture.load();
+    let (root, cx) = mount_shell(&mut fixture, cx);
+    cx.simulate_resize(size(px(1080.), px(1180.)));
+    root.update(cx, |root, cx| {
+        root.state.ui.show_settings = true;
+        cx.notify();
+    });
+    click(cx, "AI");
+    let rename = |cx: &mut VisualTestContext, name: &str| {
+        click(cx, "ai-profile-name");
+        cx.simulate_keystrokes("cmd-a");
+        cx.simulate_input(name);
+        click(cx, "ai-save-profile-name");
+    };
+    click(cx, "ai-add-profile");
+    rename(cx, "Daily");
+    click(cx, "ai-add-profile");
+    rename(cx, "OpenCode Go");
+    click(cx, "saved-profile-editor-provider");
+    click(cx, "saved-profile-editor-provider-option-2");
+    click(cx, "default-profile");
+    click(cx, "default-profile-option-0");
+    click(cx, "action-profile-Summary");
+    click(cx, "action-profile-Summary-option-2");
+
+    fixture.services.flush_settings().unwrap();
+    let settings = fixture.services.store.load_settings();
+    assert_eq!(
+        settings
+            .ai_profiles
+            .iter()
+            .map(|p| p.name.as_str())
+            .collect::<Vec<_>>(),
+        ["Daily", "OpenCode Go"]
+    );
+    assert_eq!(settings.global_ai_profile().provider, Provider::Claude);
+    assert_eq!(
+        settings.profile(Action::Summary, None).provider,
+        Provider::OpenCode
+    );
+    click(cx, "ai-remove-profile");
+    let settings = fixture.services.settings();
+    assert_eq!(settings.ai_profiles.len(), 1);
+    assert_eq!(
+        settings.profile(Action::Summary, None).provider,
+        Provider::OpenCode
+    );
+}
+
+#[gpui::test]
+fn named_profile_selectors_apply_to_all_actions_and_snapshot_a_run(cx: &mut TestAppContext) {
+    let adapter = Arc::new(CatalogAdapter::default());
+    let mut settings = AppSettings::default();
+    let go = Profile {
+        provider: Provider::OpenCode,
+        model: Some(GO_MODEL.into()),
+        effort: Some("high".into()),
+    };
+    settings.add_ai_profile("OpenCode Go".into(), go.clone());
+    settings.add_ai_profile("Daily".into(), Profile::default());
+    let mut fixture = Harness::with_adapters(
+        Opts {
+            settings,
+            ..Default::default()
+        },
+        |services| {
+            services
+                .adapters
+                .insert(Provider::OpenCode, adapter.clone());
+        },
+    );
+    fixture.load();
+    fixture.ensure_worktree().unwrap();
+    let (root, cx) = mount(&mut fixture, cx);
+    let choose_go = |cx: &mut VisualTestContext| {
+        click(cx, "ai-saved-profile");
+        click(cx, "ai-saved-profile-option-1");
+    };
+    click(cx, "fixture-summary");
+    click(cx, "ai-profile");
+    choose_go(cx);
+    click(cx, "ai-run");
+    drain(&root, &fixture, cx);
+    assert_eq!(adapter.runs.lock().unwrap()[0].0, go);
+
+    click(cx, "fixture-pre-review");
+    click(cx, "ai-profile");
+    choose_go(cx);
+    inspect_pr(&root, cx, |store| {
+        assert_eq!(store.ai_profile(Action::PreReview), go)
+    });
+
+    root.update(cx, |root, cx| {
+        root.ai.close();
+        cx.notify();
+    });
+    edit_pr(&root, cx, |store| {
+        let line = first_addition(store, 0);
+        store.select(0, DiffSide::Right, line, false, None);
+    });
+    click(cx, "fixture-discuss-selection");
+    click(cx, "discuss-profile-discuss");
+    for (selector, action) in [
+        ("discuss-profile-select-discuss", Action::Discuss),
+        ("discuss-profile-draft", Action::DraftComment),
+        ("discuss-profile-fix", Action::Fix),
+    ] {
+        click(cx, selector);
+        choose_go(cx);
+        inspect_pr(&root, cx, |store| {
+            let id = store.active_discuss_id.as_ref().unwrap();
+            assert_eq!(store.controllers[id].profile(store, action), go);
+        });
     }
 }
 
@@ -714,7 +834,7 @@ fn discuss_widgets_restore_stop_transfer_draft_and_commit_locally(cx: &mut TestA
             Profile {
                 provider: Provider::Codex,
                 ..Profile::default()
-            },
+            }.into(),
         )]
         .into(),
         ..Default::default()

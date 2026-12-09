@@ -2,7 +2,7 @@
 //! on macOS). File names, JSON keys and date format match the Swift app so existing files
 //! keep loading. PR state writes are atomic, debounced and coalesced on a background thread.
 
-use crate::ai::{Action, Profile};
+use crate::ai::{Action, Profile, ProfileChoice, SavedProfile};
 use crate::diff::layout::DiffViewMode;
 use crate::highlight::theme::{ImportedTheme, ThemeChoice, MAX_IMPORTED_THEMES};
 use crate::language::{AiResponseLanguage, InterfaceLanguage, Language};
@@ -46,9 +46,11 @@ pub struct AppSettings {
     pub auto_pre_review_max_lines: i64,
     pub claude_model: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub ai_profile: Option<Profile>,
+    pub ai_profile: Option<ProfileChoice>,
     #[serde(skip_serializing_if = "HashMap::is_empty")]
-    pub ai_actions: HashMap<Action, Profile>,
+    pub ai_actions: HashMap<Action, ProfileChoice>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub ai_profiles: Vec<SavedProfile>,
     pub notify_on_review_requests: bool,
     pub large_file_threshold: i64,
     pub font_size: f64,
@@ -76,6 +78,7 @@ impl Default for AppSettings {
             claude_model: String::new(),
             ai_profile: None,
             ai_actions: HashMap::new(),
+            ai_profiles: Vec::new(),
             notify_on_review_requests: true,
             large_file_threshold: 2000,
             font_size: 12.0,
@@ -103,14 +106,47 @@ impl AppSettings {
     }
 
     pub fn global_ai_profile(&self) -> Profile {
-        self.ai_profile.clone().unwrap_or_else(|| {
+        self.ai_profile.as_ref().and_then(|choice| self.resolve_ai_profile(choice)).cloned().unwrap_or_else(|| {
             let legacy_model = self.claude_model.trim();
             Profile { model: (!legacy_model.is_empty()).then(|| legacy_model.to_string()), ..Profile::default() }
         })
     }
 
-    pub fn profile(&self, action: Action, invocation: Option<&Profile>) -> Profile {
-        invocation.or_else(|| self.ai_actions.get(&action)).cloned().unwrap_or_else(|| self.global_ai_profile())
+    pub fn profile(&self, action: Action, invocation: Option<&ProfileChoice>) -> Profile {
+        invocation.and_then(|choice| self.resolve_ai_profile(choice))
+            .or_else(|| self.ai_actions.get(&action).and_then(|choice| self.resolve_ai_profile(choice)))
+            .cloned()
+            .unwrap_or_else(|| self.global_ai_profile())
+    }
+
+    pub fn resolve_ai_profile<'a>(&'a self, choice: &'a ProfileChoice) -> Option<&'a Profile> {
+        match choice {
+            ProfileChoice::Saved(id) => self.saved_ai_profile(id).map(|p| &p.profile),
+            ProfileChoice::Custom(profile) => Some(profile),
+        }
+    }
+
+    pub fn saved_ai_profile(&self, id: &str) -> Option<&SavedProfile> {
+        self.ai_profiles.iter().find(|p| p.id == id)
+    }
+
+    pub fn add_ai_profile(&mut self, name: String, profile: Profile) -> String {
+        let id = uuid::Uuid::new_v4().to_string();
+        self.ai_profiles.push(SavedProfile { id: id.clone(), name, profile });
+        id
+    }
+
+    pub fn remove_ai_profile(&mut self, id: &str) {
+        let references = |choice: &ProfileChoice| matches!(choice, ProfileChoice::Saved(other) if other == id);
+        let Some(profile) = self.saved_ai_profile(id).map(|entry| entry.profile.clone()) else { return };
+        // Keep the configured defaults working when the preset they refer to is removed.
+        if self.ai_profile.as_ref().is_some_and(references) {
+            self.ai_profile = Some(profile.clone().into());
+        }
+        for choice in self.ai_actions.values_mut().filter(|choice| references(choice)) {
+            *choice = profile.clone().into();
+        }
+        self.ai_profiles.retain(|entry| entry.id != id);
     }
 
     pub fn local_clone(&self, name_with_owner: &str) -> Option<PathBuf> {
@@ -137,6 +173,7 @@ impl AppSettings {
             claude_model: field(obj, "claudeModel", d.claude_model),
             ai_profile: field(obj, "aiProfile", d.ai_profile),
             ai_actions: field(obj, "aiActions", d.ai_actions),
+            ai_profiles: field(obj, "aiProfiles", d.ai_profiles),
             notify_on_review_requests: field(obj, "notifyOnReviewRequests", d.notify_on_review_requests),
             large_file_threshold: field(obj, "largeFileThreshold", d.large_file_threshold),
             font_size: bounded_number(field(obj, "fontSize", d.font_size), CODE_SIZE_RANGE, d.font_size),

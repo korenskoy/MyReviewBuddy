@@ -2,7 +2,8 @@ use std::path::PathBuf;
 
 use gpui::{prelude::*, *};
 use review_buddy_core::{
-    ai::{Action, Effort, Failure, Profile, Provider, RunStamp},
+    ai::{Action, Effort, Failure, Profile, ProfileChoice, Provider, RunStamp},
+    persistence::AppSettings,
     PRRef,
 };
 
@@ -184,6 +185,60 @@ pub(in crate::gpui_ui) fn row() -> Div {
     div().flex().flex_wrap().items_center().gap_2()
 }
 
+#[derive(Clone, PartialEq, Eq)]
+pub(in crate::gpui_ui) enum PresetSelection {
+    Inherit,
+    Saved(String),
+    Custom,
+}
+
+impl PresetSelection {
+    pub fn from_choice(settings: &AppSettings, choice: Option<&ProfileChoice>) -> Self {
+        match choice {
+            Some(ProfileChoice::Saved(id)) if settings.saved_ai_profile(id).is_some() => {
+                Self::Saved(id.clone())
+            }
+            Some(ProfileChoice::Custom(_)) => Self::Custom,
+            _ => Self::Inherit,
+        }
+    }
+
+    pub fn apply(self, settings: &AppSettings, current: Profile) -> Option<ProfileChoice> {
+        match self {
+            Self::Saved(id) if settings.saved_ai_profile(&id).is_some() => {
+                Some(ProfileChoice::Saved(id))
+            }
+            Self::Custom => Some(current.into()),
+            _ => None,
+        }
+    }
+}
+
+pub(in crate::gpui_ui) fn preset_options(
+    settings: &AppSettings,
+    selected: &PresetSelection,
+    inherit: Option<&str>,
+    custom: &str,
+) -> (String, Vec<Choice<PresetSelection>>) {
+    let caption = match selected {
+        PresetSelection::Saved(id) => settings.saved_ai_profile(id).map(|p| p.name.as_str()),
+        PresetSelection::Inherit => inherit,
+        PresetSelection::Custom => Some(custom),
+    }
+    .unwrap_or(custom)
+    .to_owned();
+    let options =
+        inherit
+            .map(|label| Choice::new(PresetSelection::Inherit, label.to_owned()))
+            .into_iter()
+            .chain(settings.ai_profiles.iter().map(|entry| {
+                Choice::new(PresetSelection::Saved(entry.id.clone()), entry.name.clone())
+            }))
+            .chain([Choice::new(PresetSelection::Custom, custom.to_owned())])
+            .collect();
+    (caption, options)
+}
+
 #[derive(Clone)]
 pub(in crate::gpui_ui) struct Target {
     pub pr: PRRef,
@@ -192,7 +247,7 @@ pub(in crate::gpui_ui) struct Target {
 }
 
 impl Target {
-    fn over<'a>(&self, store: &'a PRStore) -> Option<&'a Profile> {
+    fn over<'a>(&self, store: &'a PRStore) -> Option<&'a ProfileChoice> {
         match &self.thread {
             Some(id) => store.controllers.get(id)?.profiles.get(&self.action),
             None => store.ai_overrides.get(&self.action),
@@ -204,6 +259,14 @@ impl Target {
         root: &mut ReviewBuddyWindow,
         update: impl FnOnce(Profile) -> Option<Profile>,
     ) {
+        self.update_choice(root, |_, profile| update(profile).map(ProfileChoice::from));
+    }
+
+    fn update_choice(
+        &self,
+        root: &mut ReviewBuddyWindow,
+        update: impl FnOnce(&AppSettings, Profile) -> Option<ProfileChoice>,
+    ) {
         let Some(store) = root
             .state
             .current_pr_mut()
@@ -211,10 +274,8 @@ impl Target {
         else {
             return;
         };
-        let profile = store
-            .services
-            .settings()
-            .profile(self.action, self.over(store));
+        let settings = store.services.settings();
+        let profile = settings.profile(self.action, self.over(store));
         let overrides = match &self.thread {
             Some(id) if store.active_discuss_id.as_ref() == Some(id) => {
                 &mut store.controller(id).profiles
@@ -223,7 +284,7 @@ impl Target {
             None if root.ai.selected() == Some(self.action) => &mut store.ai_overrides,
             None => return,
         };
-        if let Some(profile) = update(profile) {
+        if let Some(profile) = update(&settings, profile) {
             overrides.insert(self.action, profile);
         } else {
             overrides.remove(&self.action);
@@ -248,21 +309,17 @@ pub(in crate::gpui_ui) fn render(
         |root| &mut root.ai.profile_choices
     };
     let action = target.action;
-    let custom = target.over(store).is_some();
-    let profile = store
-        .services
-        .settings()
-        .profile(action, target.over(store));
+    let settings = store.services.settings();
+    let selected = PresetSelection::from_choice(&settings, target.over(store));
+    let custom = selected == PresetSelection::Custom;
+    let profile = settings.profile(action, target.over(store));
     let provider = profile.provider;
     let cwd = Target::cwd(store);
     let services = &store.services;
     let wake = store.spawner.wake();
-    let mut panel = col()
-        .p_2()
-        .rounded_md()
-        .border_1()
-        .border_color(p.border)
-        .child(row().child(command(
+    let mut panel = col().p_2().rounded_md().border_1().border_color(p.border);
+    if settings.ai_profiles.is_empty() {
+        panel = panel.child(row().child(command(
             "ai-profile-override",
             if custom {
                 t("Use Settings", "Использовать настройки")
@@ -277,6 +334,32 @@ pub(in crate::gpui_ui) fn render(
                 move |root, _, _| target.update(root, |profile| (!custom).then_some(profile))
             },
         )));
+    } else {
+        let (caption, options) = preset_options(
+            &settings,
+            &selected,
+            Some(t("Use Settings", "Использовать настройки")),
+            t("Custom for this run", "Настроить этот запуск"),
+        );
+        panel = panel.child(col().child(t("AI profile", "Профиль AI")).child(select(
+            view,
+            access,
+            "ai-saved-profile",
+            caption,
+            selected,
+            options,
+            ChoiceStyle::Plain,
+            p,
+            cx,
+            {
+                let target = target.clone();
+                move |root, selected, _| {
+                    target
+                        .update_choice(root, |settings, profile| selected.apply(settings, profile));
+                }
+            },
+        )));
+    }
     if !custom {
         panel = panel.child(div().text_color(p.muted).child(profile_caption(&profile)));
     } else {

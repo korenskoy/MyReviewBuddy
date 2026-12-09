@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 
 const TICK: Duration = Duration::from_millis(125);
 const READY: Duration = Duration::from_secs(8);
+const PLUGIN_READY: Duration = Duration::from_secs(5);
 const TURN_LIMIT: Duration = Duration::from_secs(600);
 const DENY: &str = r#"[{"action":"*","resource":"*","effect":"deny"}]"#;
 
@@ -53,7 +54,7 @@ impl Adapter {
             SchemaError::Invalid => failed("invalid output schema"),
             SchemaError::Unsupported => ProviderError::Unsupported("OpenCode does not support a keyword in this output schema.".into()),
         })?;
-        let mut server = self.server(cancel)?;
+        let server = self.server(cancel)?;
         let model = server.selection(&request.profile, cancel)?;
         let id = server.session(session_id.as_deref(), *fork)?;
         *session_id = Some(id.clone());
@@ -90,8 +91,8 @@ impl Adapter {
 impl ProviderAdapter for Adapter {
     fn catalog(&self, _cwd: &Path) -> Result<Vec<Model>, ProviderError> {
         let cancel = Cancellation::default();
-        let mut server = self.server(&cancel)?;
-        let (models, _) = server.catalog(&cancel, |_, _| true)?;
+        let server = self.server(&cancel)?;
+        let models = discover_catalog(&cancel, |route| server.call(route, None))?;
         Ok(models.into_iter().map(CatalogModel::into_model).collect())
     }
 
@@ -240,6 +241,45 @@ impl ApiError {
     }
 }
 
+fn discover_catalog(
+    cancel: &Cancellation,
+    mut call: impl FnMut(&str) -> Result<Value, ApiError>,
+) -> Result<Vec<CatalogModel>, ProviderError> {
+    let start = Instant::now();
+    // Like `opencode models`, wait for plugin activation before reading the catalog.
+    while start.elapsed() < PLUGIN_READY {
+        check_cancel(cancel)?;
+        match call("/api/plugin") {
+            Ok(reply) if reply["data"].as_array().is_some_and(Vec::is_empty) => thread::sleep(TICK),
+            // Older installations can lack this readiness signal.
+            _ => break,
+        }
+    }
+    read_catalog(cancel, start, call, |_, _| true).map(|(models, _)| models)
+}
+
+fn read_catalog(
+    cancel: &Cancellation,
+    start: Instant,
+    mut call: impl FnMut(&str) -> Result<Value, ApiError>,
+    ready: impl Fn(&[CatalogModel], Option<&CatalogModel>) -> bool,
+) -> Result<(Vec<CatalogModel>, Option<CatalogModel>), ProviderError> {
+    loop {
+        check_cancel(cancel)?;
+        let models = call("/api/model").map_err(|e| e.provider("model catalog"))?;
+        let default = call("/api/model/default").map_err(|e| e.provider("default model"))?;
+        let mut models: Vec<CatalogModel> = decode_data(models)?;
+        let default: Option<CatalogModel> = decode_data(default)?;
+        models.retain(CatalogModel::available);
+        let default = default.filter(CatalogModel::available);
+        // The first snapshot may be empty while the location loads provider plugins.
+        if start.elapsed() >= READY || !models.is_empty() && ready(&models, default.as_ref()) {
+            return Ok((models, default));
+        }
+        thread::sleep(TICK);
+    }
+}
+
 impl Server {
     fn start(adapter: &Adapter, cancel: &Cancellation) -> Result<Self, ProviderError> {
         check_cancel(cancel)?;
@@ -337,36 +377,19 @@ impl Server {
         response.into_json().map_err(|_| ApiError::Invalid)
     }
 
-    fn catalog(
-        &mut self,
-        cancel: &Cancellation,
-        ready: impl Fn(&[CatalogModel], Option<&CatalogModel>) -> bool,
-    ) -> Result<(Vec<CatalogModel>, Option<CatalogModel>), ProviderError> {
-        let start = Instant::now();
-        loop {
-            check_cancel(cancel)?;
-            let models = self.call("/api/model", None).map_err(|e| e.provider("model catalog"))?;
-            let default = self.call("/api/model/default", None).map_err(|e| e.provider("default model"))?;
-            let mut models: Vec<CatalogModel> = decode_data(models)?;
-            let default: Option<CatalogModel> = decode_data(default)?;
-            models.retain(CatalogModel::available);
-            let default = default.filter(CatalogModel::available);
-            // The first snapshot may be empty while the location loads provider plugins.
-            if start.elapsed() >= READY || !models.is_empty() && ready(&models, default.as_ref()) {
-                return Ok((models, default));
-            }
-            thread::sleep(TICK);
-        }
-    }
-
-    fn selection(&mut self, profile: &Profile, cancel: &Cancellation) -> Result<Value, ProviderError> {
+    fn selection(&self, profile: &Profile, cancel: &Cancellation) -> Result<Value, ProviderError> {
         let eligible = |model: &CatalogModel| {
             profile.effort.as_ref().is_none_or(|effort| model.has_variant(effort))
         };
-        let (models, default) = self.catalog(cancel, |models, default| match &profile.model {
-            Some(id) => models.iter().any(|m| m.key() == *id),
-            None => default.is_some(),
-        })?;
+        let (models, default) = read_catalog(
+            cancel,
+            Instant::now(),
+            |route| self.call(route, None),
+            |models, default| match &profile.model {
+                Some(id) => models.iter().any(|m| m.key() == *id),
+                None => default.is_some(),
+            },
+        )?;
         let model = match &profile.model {
             Some(id) => models.iter().find(|m| m.key() == *id)
                 .ok_or_else(|| failed(format!("model {id} is no longer available")))?,

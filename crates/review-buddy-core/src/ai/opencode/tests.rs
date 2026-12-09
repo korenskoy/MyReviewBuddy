@@ -70,6 +70,61 @@ fn v2_catalog_and_message_are_not_structured_payloads() {
 }
 
 #[test]
+fn catalog_includes_go_models_that_appear_after_plugin_activation() {
+    let mut plugin_reads = 0;
+    let models = discover_catalog(&Cancellation::default(), |route| {
+        Ok(match route {
+            "/api/plugin" => {
+                plugin_reads += 1;
+                if plugin_reads == 1 {
+                    json!({"data":[]})
+                } else {
+                    json!({"data":[{"id":"console"}]})
+                }
+            }
+            "/api/model" => {
+                let mut models = vec![json!({"id":"free","providerID":"opencode","name":"Free"})];
+                if plugin_reads >= 2 {
+                    models.push(json!({"id":"paid","providerID":"opencode-go","name":"Go","variants":[{"id":"high"}]}));
+                    models.push(json!({"id":"disabled","providerID":"opencode-go","name":"Disabled","enabled":false}));
+                }
+                json!({"data":models})
+            }
+            "/api/model/default" => json!({"data":null}),
+            _ => panic!("unexpected route: {route}"),
+        })
+    }).unwrap();
+    assert_eq!(
+        models.iter().map(CatalogModel::key).collect::<Vec<_>>(),
+        ["opencode/free", "opencode-go/paid"]
+    );
+    assert_eq!(
+        models.into_iter().last().unwrap().into_model().effort,
+        Effort::Levels(vec!["high".into()])
+    );
+}
+
+#[test]
+fn catalog_falls_back_when_the_plugin_route_is_missing() {
+    let list = |route: &str| match route {
+        "/api/plugin" => Err(ApiError::Status(404)),
+        "/api/model" => Ok(json!({"data":[{"id":"free","providerID":"opencode","name":"Free"}]})),
+        "/api/model/default" => Ok(json!({"data":null})),
+        _ => panic!("unexpected route: {route}"),
+    };
+    let cancel = Cancellation::default();
+    assert_eq!(discover_catalog(&cancel, list).unwrap()[0].key(), "opencode/free");
+    let error = discover_catalog(&cancel, |route| {
+        if route == "/api/model" {
+            Err(ApiError::Status(500))
+        } else {
+            list(route)
+        }
+    }).err().unwrap();
+    assert_eq!(error, failed("model catalog returned HTTP 500"));
+}
+
+#[test]
 fn only_streams_new_text_from_this_prompt() {
     let mut shown = PendingText::default();
     let snapshot = |message_id: &str, text: &str| json!({"data":[

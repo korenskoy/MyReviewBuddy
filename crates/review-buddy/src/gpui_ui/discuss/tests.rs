@@ -178,7 +178,7 @@ fn narrow_pane_reveals_original_anchor_and_keeps_composer_below_disclosures(
     root.read_with(cx, |root, _| {
         let store = root.state.current_pr().unwrap();
         assert_eq!(
-            store.controllers[&id].profiles[&Action::Fix].provider,
+            store.controllers[&id].profile(store, Action::Fix).provider,
             review_buddy_core::ai::Provider::Codex
         );
         assert!(!root.discuss.profile_choices.is_open());

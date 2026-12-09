@@ -293,8 +293,8 @@ fn five_native_actions_use_the_selected_profile_for_every_provider() {
         let mut h = app(&mut fixture);
         let profile = selected(provider);
         let s = store(&mut h);
-        s.ai_overrides.insert(ai::Action::Summary, profile.clone());
-        s.ai_overrides.insert(ai::Action::PreReview, profile.clone());
+        s.ai_overrides.insert(ai::Action::Summary, profile.clone().into());
+        s.ai_overrides.insert(ai::Action::PreReview, profile.clone().into());
         palette(&mut h, "Summarize pull request");
         // The Summary row in the file tree paints its own text.
         let overview = center(&h.frame(vec![]).texts["Summary"][0]);
@@ -311,7 +311,7 @@ fn five_native_actions_use_the_selected_profile_for_every_provider() {
         key(&mut h, egui::Key::D, Modifiers::NONE);
         let id = store(&mut h).active_discuss_id.clone().unwrap();
         for action in [ai::Action::Discuss, ai::Action::Fix, ai::Action::DraftComment] {
-            store(&mut h).controller(&id).profiles.insert(action, profile.clone());
+            store(&mut h).controller(&id).profiles.insert(action, profile.clone().into());
         }
         h.frame(vec![Event::Text("Synthetic question".into())]);
         key(&mut h, egui::Key::Enter, Modifiers::NONE);
@@ -382,11 +382,11 @@ fn automatic_actions_snapshot_settings_and_ignore_manual_overrides() {
     fixture.services.update_settings(|s| {
         s.auto_summarize = true;
         s.auto_pre_review_max_lines = 100;
-        s.ai_actions.insert(ai::Action::Summary, summary_profile.clone());
-        s.ai_actions.insert(ai::Action::PreReview, review_profile.clone());
+        s.ai_actions.insert(ai::Action::Summary, summary_profile.clone().into());
+        s.ai_actions.insert(ai::Action::PreReview, review_profile.clone().into());
     });
     for action in [ai::Action::Summary, ai::Action::PreReview] {
-        fixture.s().ai_overrides.insert(action, selected(Provider::Codex));
+        fixture.s().ai_overrides.insert(action, selected(Provider::Codex).into());
     }
     fixture.s().auto_run_ai();
     fixture.services.update_settings(|s| s.ai_actions.clear());
@@ -447,7 +447,7 @@ fn invalid_effort_and_provider_failure_use_copyable_diagnostics_without_losing_s
     fixture.load();
     let mut h = app(&mut fixture);
     let mut profile = Profile { provider, ..Default::default() };
-    store(&mut h).ai_overrides.insert(ai::Action::Summary, profile.clone());
+    store(&mut h).ai_overrides.insert(ai::Action::Summary, profile.clone().into());
     palette(&mut h, "Summarize pull request");
     let requests = probe.requests.lock().unwrap();
     assert_eq!(requests[0].profile, profile);
@@ -458,7 +458,7 @@ fn invalid_effort_and_provider_failure_use_copyable_diagnostics_without_losing_s
     wait_for_catalog(&services, &h.ctx, provider, &cwd);
     profile.model = Some("fixture/fixed".into());
     profile.effort = Some("high".into());
-    store(&mut h).ai_overrides.insert(ai::Action::Summary, profile.clone());
+    store(&mut h).ai_overrides.insert(ai::Action::Summary, profile.clone().into());
     palette(&mut h, "Summarize pull request");
     assert!(matches!(&store(&mut h).summary_state, TaskState::AiFailed(err) if
         err.stage == "selection" && matches!(err.error, ProviderError::Unsupported(_))));
@@ -466,7 +466,7 @@ fn invalid_effort_and_provider_failure_use_copyable_diagnostics_without_losing_s
     assert_eq!(store(&mut h).summary.as_ref().unwrap().run, old);
 
     profile.effort = None;
-    store(&mut h).ai_overrides.insert(ai::Action::Summary, profile.clone());
+    store(&mut h).ai_overrides.insert(ai::Action::Summary, profile.clone().into());
     *probe.error.lock().unwrap() =
         Some(ProviderError::Failed("Rate limit. Private token WHOLLY_SYNTHETIC_SECRET. Exit code 9.".into()));
     palette(&mut h, "Summarize pull request");

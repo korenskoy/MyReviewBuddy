@@ -57,6 +57,31 @@ fn click(cx: &mut VisualTestContext, button: &'static str) {
 }
 
 #[gpui::test]
+fn published_review_has_one_notice_inside_the_form(cx: &mut TestAppContext) {
+    let mut fixture = Harness::new();
+    fixture.load();
+    fixture.s().banner = Some("Approved ✓".into());
+    fixture.app.ui.show_submit_review = true;
+    let spare = AppState::new(fixture.services.clone(), fixture.app.spawner.clone());
+    let app = std::mem::replace(&mut fixture.app, spare);
+    let (_, wake) = async_channel::bounded(1);
+    let (_, jobs) = crate::rt::Spawner::inline();
+    let (root, cx) = cx.add_window_view(move |window, cx| {
+        ReviewBuddyWindow::new(app, jobs, wake, false, window, cx)
+    });
+    cx.simulate_resize(size(gpui::px(1000.), gpui::px(720.)));
+    draw(cx);
+    assert!(cx.debug_bounds("review-published-status").is_some());
+    assert!(cx.debug_bounds("pr-banner").is_none());
+    root.update(cx, |root, cx| {
+        root.state.current_pr_mut().unwrap().banner = Some("Couldn't update viewed state.".into());
+        cx.notify();
+    });
+    draw(cx);
+    assert!(cx.debug_bounds("pr-banner").is_some());
+}
+
+#[gpui::test]
 fn adjacent_inline_threads_fit_at_both_widths_in_both_palettes(cx: &mut TestAppContext) {
     let clipboard = cx.clone();
     let mut fixture = Harness::new();
@@ -477,6 +502,8 @@ fn exercise_review_widgets(
         assert_eq!(store.banner.as_deref(), Some("Approved ✓"));
     });
     assert!(demo.calls().iter().any(|call| call == "submitReview:APPROVE"));
+    draw(cx);
+    assert!(cx.debug_bounds("review-published-status").is_some());
 
     let open_draft = |cx: &mut VisualTestContext, text: &str| {
         let id = root.update(cx, |root, cx| {

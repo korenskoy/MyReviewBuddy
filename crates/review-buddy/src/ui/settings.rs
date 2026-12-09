@@ -280,7 +280,7 @@ fn accounts_tab(ui: &mut Ui, s: &mut SettingsState) {
 }
 
 fn ai_tab(ui: &mut Ui, state: &AppState, edited: &mut AppSettings) {
-    use review_buddy_core::ai::Action;
+    use review_buddy_core::ai::{Action, ProfileChoice};
     let cwd = std::env::temp_dir();
     let mut global = edited.global_ai_profile();
     let original = global.clone();
@@ -289,7 +289,7 @@ fn ai_tab(ui: &mut Ui, state: &AppState, edited: &mut AppSettings) {
         caption(ui, "The default applies to new actions. Changing a profile does not start a request.");
     });
     if global != original {
-        edited.ai_profile = Some(global.clone());
+        edited.ai_profile = Some(global.clone().into());
     }
     section(ui, "Profiles by action", None, |ui| {
         for action in Action::ALL {
@@ -297,15 +297,19 @@ fn ai_tab(ui: &mut Ui, state: &AppState, edited: &mut AppSettings) {
                 let mut enabled = edited.ai_actions.contains_key(&action);
                 if ui.checkbox(&mut enabled, action.label()).changed() {
                     if enabled {
-                        edited.ai_actions.insert(action, global.clone());
+                        edited.ai_actions.insert(action, global.clone().into());
                     } else {
                         edited.ai_actions.remove(&action);
                     }
                 }
-                if let Some(profile) = edited.ai_actions.get_mut(&action) {
+                if let Some(ProfileChoice::Custom(profile)) = edited.ai_actions.get_mut(&action) {
                     super::ai_profiles::editor(ui, &state.services, &cwd, profile);
                     if let Some(reason) = super::ai_profiles::unavailable(ui.ctx(), &state.services, &cwd, action, profile) {
                         ui.label(reason);
+                    }
+                } else if let Some(ProfileChoice::Saved(id)) = edited.ai_actions.get(&action) {
+                    if let Some(entry) = edited.saved_ai_profile(id) {
+                        caption(ui, &entry.name);
                     }
                 }
             });

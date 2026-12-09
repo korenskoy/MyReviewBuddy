@@ -346,7 +346,7 @@ fn language_harness(provider: Provider) -> Harness {
     let settings = AppSettings {
         interface_language: InterfaceLanguage::Russian,
         ai_response_language: AiResponseLanguage::Interface,
-        ai_profile: Some(Profile { provider, ..Default::default() }),
+        ai_profile: Some(Profile { provider, ..Default::default() }.into()),
         ..Default::default()
     };
     Harness::with_adapters(Opts { settings, ..Default::default() }, |s| {
@@ -825,7 +825,7 @@ fn queued_fix_pins_profile_and_context_even_when_settings_change() {
         h.ctl(&id1, |c, s| c.fix_it(s));
         assert!(h.sessions.get(2).sent()[0].contains("use Russian for the explanation of the fix only"));
         h.ctl(&id2, |c, s| {
-            c.profiles.insert(Action::Fix, Profile { provider, model: Some("opus".into()), effort: Some("high".into()) });
+            c.profiles.insert(Action::Fix, Profile { provider, model: Some("opus".into()), effort: Some("high".into()) }.into());
             c.fix_it(s);
             c.profiles.remove(&Action::Fix);
         });
@@ -833,7 +833,7 @@ fn queued_fix_pins_profile_and_context_even_when_settings_change() {
         assert_eq!(request.status, FixStatus::Queued);
         assert_eq!(request.run.as_ref().unwrap().key.response_language, Some(Language::Russian));
         h.services.update_settings(|s| {
-            s.ai_profile = Some(Profile { provider, model: Some("haiku".into()), effort: None });
+            s.ai_profile = Some(Profile { provider, model: Some("haiku".into()), effort: None }.into());
             s.ai_response_language = AiResponseLanguage::English;
         });
         h.worktrees.set_head("fix1");
@@ -859,7 +859,7 @@ fn cross_provider_transcript_stays_local_until_confirmed() {
     h.sessions.get(0).reply("private answer", "claude-thread");
     h.drain();
     h.ctl(&id, |c, s| {
-        c.profiles.insert(Action::Discuss, Profile { provider: Provider::Codex, ..Default::default() });
+        c.profiles.insert(Action::Discuss, Profile { provider: Provider::Codex, ..Default::default() }.into());
         c.send(s, "continue");
     });
     assert_eq!(h.sessions.count(), 1);
@@ -883,7 +883,7 @@ fn changed_model_restarts_native_session_without_discarding_history() {
     h.sessions.get(0).reply("old answer", "existing-claude");
     h.drain();
     h.ctl(&id, |c, s| {
-        c.profiles.insert(Action::Discuss, Profile { model: Some("opus".into()), effort: Some("high".into()), ..Default::default() });
+        c.profiles.insert(Action::Discuss, Profile { model: Some("opus".into()), effort: Some("high".into()), ..Default::default() }.into());
         c.send(s, "follow-up");
     });
     let reader = h.sessions.get(1);
@@ -902,7 +902,7 @@ fn zero_findings_are_cached_and_profile_change_does_not_trigger_paid_work() {
     assert!(h.s().findings_run.is_some());
     assert_eq!(h.one_shot.configs().len(), 1);
     let state = h.services.store.load(&pr_ref());
-    h.services.update_settings(|settings| settings.ai_profile = Some(Profile { provider: Provider::Codex, ..Default::default() }));
+    h.services.update_settings(|settings| settings.ai_profile = Some(Profile { provider: Provider::Codex, ..Default::default() }.into()));
     h.act(|s| {
         s.apply_local(state);
         s.auto_run_ai();

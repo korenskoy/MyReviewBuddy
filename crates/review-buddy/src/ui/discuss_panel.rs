@@ -345,10 +345,9 @@ fn bottom_area(ui: &mut Ui, store: &mut PRStore, state: &mut DiscussPanelState, 
             });
         }
         let mut menu = |ui: &mut Ui, action| {
-            let inherited = settings.profile(action, None);
             let mut profile = c.profiles.get(&action).cloned();
-            super::ai_profiles::menu(ui, &services, &cwd, action, &inherited, &mut profile);
-            let why = super::ai_profiles::unavailable(ui.ctx(), &services, &cwd, action, profile.as_ref().unwrap_or(&inherited));
+            super::ai_profiles::menu(ui, &services, &cwd, action, &settings, &mut profile);
+            let why = super::ai_profiles::unavailable(ui.ctx(), &services, &cwd, action, &settings.profile(action, profile.as_ref()));
             match profile {
                 Some(profile) => { c.profiles.insert(action, profile); }
                 None => { c.profiles.remove(&action); }

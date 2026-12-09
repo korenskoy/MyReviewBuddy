@@ -20,6 +20,10 @@ pub(crate) struct Palette {
 }
 
 impl Palette {
+    pub(super) fn success(self) -> Rgba {
+        rgb(if self.bg.r < 0.5 { 0x80d89e } else { 0x187843 })
+    }
+
     pub(crate) fn for_window(window: &Window) -> Self {
         static OVERRIDE: OnceLock<Option<bool>> = OnceLock::new();
         let dark =

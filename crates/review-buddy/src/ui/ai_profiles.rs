@@ -1,15 +1,16 @@
 use std::path::Path;
 
-use review_buddy_core::ai::{Action, Effort, Failure, Profile, Provider};
+use review_buddy_core::ai::{Action, Effort, Failure, Profile, ProfileChoice, Provider};
+use review_buddy_core::persistence::AppSettings;
 
 use crate::pr_store::{PRStore, TaskState};
 use crate::services::{Catalog, Services};
 
 pub fn invocation(ui: &mut egui::Ui, store: &mut PRStore, action: Action) {
     let cwd = store.worktree().map_or_else(std::env::temp_dir, |w| w.path);
-    let inherited = store.services.settings().profile(action, None);
+    let settings = store.services.settings();
     let mut profile = store.ai_overrides.get(&action).cloned();
-    menu(ui, &store.services, &cwd, action, &inherited, &mut profile);
+    menu(ui, &store.services, &cwd, action, &settings, &mut profile);
     match profile {
         Some(profile) => {
             store.ai_overrides.insert(action, profile);
@@ -20,30 +21,47 @@ pub fn invocation(ui: &mut egui::Ui, store: &mut PRStore, action: Action) {
     }
 }
 
-pub fn menu(ui: &mut egui::Ui, services: &Services, cwd: &Path, action: Action, inherited: &Profile, override_: &mut Option<Profile>) {
-    let provider = override_.as_ref().unwrap_or(inherited).provider;
-    let label = override_.as_ref().unwrap_or(inherited).label();
+pub fn menu(ui: &mut egui::Ui, services: &Services, cwd: &Path, action: Action, settings: &AppSettings, override_: &mut Option<ProfileChoice>) {
+    let current = settings.profile(action, override_.as_ref());
     ui.push_id(action, |ui| {
-        ui.menu_button(format!("{} ▾", provider.label()), |ui| {
+        ui.menu_button(format!("{} ▾", current.provider.label()), |ui| {
             ui.label(action.label());
-            let mut custom = override_.is_some();
-            if ui.checkbox(&mut custom, "Override settings for this action here").changed() {
-                *override_ = custom.then(|| inherited.clone());
+            if settings.ai_profiles.is_empty() {
+                let mut custom = matches!(override_, Some(ProfileChoice::Custom(_)));
+                if ui.checkbox(&mut custom, "Override settings for this action here").changed() {
+                    *override_ = custom.then(|| current.clone().into());
+                }
+            } else {
+                let name = match override_ {
+                    Some(ProfileChoice::Saved(id)) => settings.saved_ai_profile(id).map(|p| p.name.as_str()),
+                    Some(ProfileChoice::Custom(_)) => Some("Custom for this run"),
+                    None => None,
+                }.unwrap_or("Use Settings");
+                egui::ComboBox::from_id_salt("saved-profile").selected_text(name).show_ui(ui, |ui| {
+                    ui.selectable_value(override_, None, "Use Settings");
+                    for entry in &settings.ai_profiles {
+                        ui.selectable_value(override_, Some(ProfileChoice::Saved(entry.id.clone())), &entry.name);
+                    }
+                    if ui.selectable_label(matches!(override_, Some(ProfileChoice::Custom(_))), "Custom for this run").clicked() {
+                        *override_ = Some(current.clone().into());
+                    }
+                });
             }
-            if let Some(profile) = override_ {
+            if let Some(ProfileChoice::Custom(profile)) = override_ {
                 editor(ui, services, cwd, profile);
             } else {
-                ui.label(inherited.label());
+                ui.label(settings.profile(action, override_.as_ref()).label());
             }
-            if let Some(why) = unavailable(ui.ctx(), services, cwd, action, override_.as_ref().unwrap_or(inherited)) {
+            let profile = settings.profile(action, override_.as_ref());
+            if let Some(why) = unavailable(ui.ctx(), services, cwd, action, &profile) {
                 ui.label(why);
                 if ui.button("Recheck access").clicked() {
-                    services.action_error(&crate::rt::Wake::from_egui(ui.ctx()), override_.as_ref().unwrap_or(inherited).provider, action, true);
+                    services.action_error(&crate::rt::Wake::from_egui(ui.ctx()), profile.provider, action, true);
                 }
             }
         })
         .response
-        .on_hover_text(label);
+        .on_hover_text(current.label());
     });
 }
 

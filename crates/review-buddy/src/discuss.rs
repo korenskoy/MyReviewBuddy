@@ -1,7 +1,7 @@
 //! One persisted local transcript and a replaceable provider session.
 
 use review_buddy_core::ai::{
-    Action, Cancellation, Event, Failure, OutputSink, Profile, Provider, ProviderError, RunKey, RunRequest, RunStamp, Session,
+    Action, Cancellation, Event, Failure, OutputSink, Profile, ProfileChoice, Provider, ProviderError, RunKey, RunRequest, RunStamp, Session,
     SessionOutput,
 };
 use review_buddy_core::claude::prompts;
@@ -34,7 +34,7 @@ pub struct DiscussController {
     pub fix_preview: Option<String>,
     pub input: String,
     pub wants_focus: bool,
-    pub profiles: std::collections::HashMap<Action, Profile>,
+    pub profiles: std::collections::HashMap<Action, ProfileChoice>,
     pub transfer: Option<PendingTransfer>,
     session: Option<(String, RunKey, Box<dyn Session>)>,
     turn: Option<Turn>,

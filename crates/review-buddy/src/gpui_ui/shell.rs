@@ -69,8 +69,6 @@ fn banner_caption(message: String) -> String {
     let text = match message.as_str() {
         "Wait for the review action to finish before refreshing." =>
             "Дождитесь завершения действия ревью, затем обновите PR.",
-        "Approved ✓" => "Одобрено ✓",
-        "Review submitted" => "Ревью отправлено",
         "Added to the merge queue" => "PR добавлен в очередь на слияние",
         "Wait for the current checkout operation before rebasing." =>
             "Дождитесь завершения текущей операции Git, затем выполните rebase.",
@@ -867,16 +865,22 @@ impl ReviewBuddyWindow {
                     )
                 },
             )
-            .when_some(pr.banner.clone(), |node, message| {
-                node.child(
-                    div()
-                        .px_3()
-                        .py_1()
-                        .line_clamp(2)
-                        .text_color(palette.danger)
-                        .child(banner_caption(message)),
-                )
-            })
+            .when_some(
+                pr.banner.as_ref().filter(|message| {
+                    super::review::published_review_banner(message).is_none()
+                }),
+                |node, message| {
+                    node.child(
+                        div()
+                            .debug_selector(|| "pr-banner".into())
+                            .px_3()
+                            .py_1()
+                            .line_clamp(2)
+                            .text_color(palette.danger)
+                            .child(banner_caption(message.clone())),
+                    )
+                },
+            )
             .children(status)
             .when(loaded, |node| {
                 if reviewing {

@@ -64,7 +64,10 @@ Set the interface to **English**, **Russian**, or **System** in **Settings → R
 
 Install and sign in to a local client for Claude Code (`claude`), Codex (`codex`),
 OpenCode (`opencode`), or Google Antigravity (`agy`). In **Settings → AI**, choose a
-provider, model, and reasoning effort. You can override the default profile for each action.
+provider, model, and reasoning effort. Save named profiles to reuse those settings.
+Assign a saved profile as the default or to a specific action. You can also pick a
+profile from **Run profile** in Summary and AI pre-review, or from the profile menu
+in Discuss for replies, comment drafts, and fixes.
 
 | Action | What it does |
 |---|---|

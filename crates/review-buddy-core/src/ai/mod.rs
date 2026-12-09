@@ -97,6 +97,26 @@ impl Profile {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ProfileChoice {
+    Saved(String),
+    Custom(Profile),
+}
+
+impl From<Profile> for ProfileChoice {
+    fn from(profile: Profile) -> Self {
+        Self::Custom(profile)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedProfile {
+    pub id: String,
+    pub name: String,
+    pub profile: Profile,
+}
+
 pub const PROMPT_FORMAT: u32 = 1;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -376,11 +396,78 @@ mod tests {
         assert!(settings.auto_summarize);
         let action = Profile { provider: Provider::Codex, model: Some("gpt-test".into()), effort: Some("xhigh".into()) };
         let invocation = Profile { provider: Provider::OpenCode, ..Default::default() };
-        settings.ai_actions.insert(Action::Summary, action.clone());
-        assert_eq!(settings.profile(Action::Summary, Some(&invocation)), invocation);
+        settings.ai_actions.insert(Action::Summary, action.clone().into());
+        assert_eq!(settings.profile(Action::Summary, Some(&invocation.clone().into())), invocation);
         let round_trip: AppSettings = serde_json::from_value(serde_json::to_value(settings).unwrap()).unwrap();
         assert_eq!(round_trip.profile(Action::Summary, None), action);
         assert_eq!(round_trip.profile(Action::PreReview, None).model.as_deref(), Some("opus"));
+    }
+
+    #[test]
+    fn saved_profiles_round_trip_and_resolve_without_changing_captured_runs() {
+        let legacy = r#"{"aiProfile":{"provider":"codex","model":"old"},"aiActions":{"fix":{"provider":"claude","model":"legacy"}}}"#;
+        let mut settings: AppSettings = serde_json::from_str(legacy).unwrap();
+        assert_eq!(settings.global_ai_profile().model.as_deref(), Some("old"));
+        assert_eq!(
+            settings.profile(Action::Fix, None).model.as_deref(),
+            Some("legacy")
+        );
+
+        let go = Profile {
+            provider: Provider::OpenCode,
+            model: Some("opencode-go/kimi".into()),
+            effort: Some("high".into()),
+        };
+        let daily = settings.add_ai_profile("Daily".into(), settings.global_ai_profile());
+        let go_id = settings.add_ai_profile("Go".into(), go.clone());
+        settings.ai_profile = Some(ProfileChoice::Saved(daily.clone()));
+        settings
+            .ai_actions
+            .insert(Action::Summary, ProfileChoice::Saved(go_id.clone()));
+        let serialized = serde_json::to_value(&settings).unwrap();
+        let mut settings: AppSettings = serde_json::from_value(serialized).unwrap();
+        assert_eq!(settings.ai_profiles.len(), 2);
+        assert_eq!(settings.profile(Action::Summary, None), go);
+        assert_eq!(
+            settings
+                .profile(Action::Summary, Some(&ProfileChoice::Saved(daily)))
+                .model
+                .as_deref(),
+            Some("old")
+        );
+
+        let invocation = ProfileChoice::Saved(go_id.clone());
+        let captured = settings.profile(Action::Summary, Some(&invocation));
+        settings.ai_profiles[1].name = "Paid".into();
+        settings.ai_profiles[1].profile.effort = Some("max".into());
+        assert_eq!(captured.effort.as_deref(), Some("high"));
+        assert_eq!(
+            settings
+                .profile(Action::Summary, Some(&invocation))
+                .effort
+                .as_deref(),
+            Some("max")
+        );
+        settings.remove_ai_profile(&go_id);
+        assert_eq!(settings.ai_profiles.len(), 1);
+        assert!(matches!(
+            settings.ai_actions[&Action::Summary],
+            ProfileChoice::Custom(_)
+        ));
+        assert_eq!(
+            settings
+                .profile(Action::Summary, Some(&invocation))
+                .effort
+                .as_deref(),
+            Some("max")
+        );
+        assert_eq!(
+            settings
+                .profile(Action::Fix, Some(&invocation))
+                .model
+                .as_deref(),
+            Some("legacy")
+        );
     }
 
     #[test]

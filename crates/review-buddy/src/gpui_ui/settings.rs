@@ -11,7 +11,7 @@ use gpui::{
     Subscription, Window,
 };
 use review_buddy_core::{
-    ai::{Action, Effort, Profile, Provider},
+    ai::{Action, Effort, Profile, ProfileChoice, Provider},
     diff::layout::DiffViewMode,
     language::{AiResponseLanguage, InterfaceLanguage},
     persistence::{AppSettings, CODE_LINE_HEIGHT_RANGE, CODE_SIZE_RANGE},
@@ -20,6 +20,7 @@ use review_buddy_core::{
 use crate::{app::AppState, services::Catalog as ModelCatalog};
 
 use super::{
+    ai::profiles::{preset_options, PresetSelection},
     controls::{button, ButtonKind, Palette, TextInput, TextInputEvent},
     i18n::{self, plural, t},
     shell::ReviewBuddyWindow as Root,
@@ -30,6 +31,8 @@ pub(crate) mod font;
 pub(super) mod input;
 #[path = "settings_theme.rs"]
 mod theme;
+#[path = "settings_ai_profiles.rs"]
+mod ai_profiles;
 use font::{Catalog, CodeTypography, SYSTEM};
 use input::{choices, command, model_choices, note, row, section, Choice, ChoiceView, Cx};
 
@@ -71,6 +74,8 @@ pub(crate) struct SettingsView {
     repo_error: Option<RepoError>,
     clone_edit: Option<CloneEdit>,
     theme_import_notice: Option<theme::Notice>,
+    editing_ai_profile: Option<String>,
+    ai_profile_name: Option<Field>,
 }
 
 impl Default for SettingsView {
@@ -100,6 +105,8 @@ impl SettingsView {
             repo_error: None,
             clone_edit: None,
             theme_import_notice: None,
+            editing_ai_profile: None,
+            ai_profile_name: None,
         }
     }
 
@@ -112,6 +119,13 @@ impl SettingsView {
         self.scroll = ScrollHandle::new();
         self.choices.close();
     }
+}
+
+#[derive(Clone)]
+enum ProfileEditor {
+    Default,
+    Action(Action),
+    Saved(String),
 }
 
 pub(crate) fn render(
@@ -1319,51 +1333,78 @@ fn ai_tab(
         ),
     );
     let cwd = std::env::temp_dir();
-    let mut defaults = profile_rows(view, state, &cwd, None, &s.global_ai_profile(), p, cx);
-    defaults.push(
-        note(
-            t(
-                "The default applies to new actions.",
-                "Этот профиль применяется к новым действиям.",
-            ),
+    let mut selected = PresetSelection::from_choice(s, s.ai_profile.as_ref());
+    if selected == PresetSelection::Inherit {
+        selected = PresetSelection::Custom;
+    }
+    let custom = t("Custom profile", "Свой профиль");
+    let (caption, options) = preset_options(s, &selected, None, custom);
+    let mut defaults = vec![row(
+        t("Profile", "Профиль"),
+        choices(
+            view,
+            "default-profile",
+            caption,
+            selected.clone(),
+            options,
             p,
-        )
-        .into_any_element(),
-    );
+            cx,
+            |root, selected, _| {
+                root.state.update_settings(|s| {
+                    s.ai_profile = selected.apply(s, s.global_ai_profile());
+                });
+            },
+        ),
+    )
+    .into_any_element()];
+    if selected == PresetSelection::Custom {
+        defaults.extend(profile_rows(
+            view,
+            state,
+            &cwd,
+            ProfileEditor::Default,
+            &s.global_ai_profile(),
+            p,
+            cx,
+        ));
+    }
     let mut overrides = Vec::new();
     for action in Action::ALL {
-        let custom = s.ai_actions.get(&action);
+        let selected = PresetSelection::from_choice(s, s.ai_actions.get(&action));
+        let (caption, options) = preset_options(
+            s,
+            &selected,
+            Some(t("Use default", "Профиль по умолчанию")),
+            custom,
+        );
         overrides.push(
             row(
                 i18n::action(action),
-                command(
+                choices(
                     view,
-                    format!("override-{}", action.label()),
-                    if custom.is_some() {
-                        t("Override", "Особый профиль")
-                    } else {
-                        t("Use default", "Профиль по умолчанию")
-                    },
-                    if custom.is_some() {
-                        ButtonKind::Selected
-                    } else {
-                        ButtonKind::Normal
-                    },
+                    format!("action-profile-{}", action.label()),
+                    caption,
+                    selected,
+                    options,
                     p,
                     cx,
-                    move |root, _, cx| {
+                    move |root, selected, _| {
                         root.state.update_settings(|s| {
-                            if s.ai_actions.remove(&action).is_none() {
-                                s.ai_actions.insert(action, s.global_ai_profile());
+                            match selected.apply(s, s.profile(action, None)) {
+                                Some(choice) => {
+                                    s.ai_actions.insert(action, choice);
+                                }
+                                None => {
+                                    s.ai_actions.remove(&action);
+                                }
                             }
                         });
-                        cx.notify();
                     },
                 ),
             )
             .into_any_element(),
         );
-        if let Some(profile) = custom {
+        if let Some(ProfileChoice::Custom(profile)) = s.ai_actions.get(&action) {
             overrides.push(
                 div()
                     .pl_3()
@@ -1376,7 +1417,7 @@ fn ai_tab(
                         view,
                         state,
                         &cwd,
-                        Some(action),
+                        ProfileEditor::Action(action),
                         profile,
                         p,
                         cx,
@@ -1399,6 +1440,7 @@ fn ai_tab(
                 .into_any_element(),
             ],
         ))
+        .child(ai_profiles::render(view, state, s, &cwd, p, cx))
         .child(section(t("Default profile", "Профиль по умолчанию"), p, defaults))
         .child(section(t("Profiles by action", "Профили действий"), p, overrides))
 }
@@ -1407,7 +1449,7 @@ fn profile_rows(
     view: &mut SettingsView,
     state: &AppState,
     cwd: &Path,
-    action: Option<Action>,
+    target: ProfileEditor,
     profile: &Profile,
     p: Palette,
     cx: &mut Cx<'_>,
@@ -1415,7 +1457,11 @@ fn profile_rows(
     let provider = profile.provider;
     let services = &state.services;
     let wake = state.spawner.wake();
-    let id = action.map_or("default", Action::label);
+    let id = match &target {
+        ProfileEditor::Default => "default",
+        ProfileEditor::Action(action) => action.label(),
+        ProfileEditor::Saved(_) => "saved-profile-editor",
+    };
     let installed = services.adapters.contains_key(&provider);
     let mut rows = vec![row(
         t("Provider", "Провайдер"),
@@ -1441,15 +1487,18 @@ fn profile_rows(
                 .collect(),
             p,
             cx,
-            move |root, provider, cx| {
-                edit_profile(root, action, cx, |profile| {
-                    if profile.provider != provider {
-                        *profile = Profile {
-                            provider,
-                            ..Profile::default()
-                        };
-                    }
-                });
+            {
+                let target = target.clone();
+                move |root, provider, cx| {
+                    edit_profile(root, &target, cx, |profile| {
+                        if profile.provider != provider {
+                            *profile = Profile {
+                                provider,
+                                ..Profile::default()
+                            };
+                        }
+                    })
+                }
             },
         ),
     )
@@ -1489,13 +1538,16 @@ fn profile_rows(
                 models.unwrap_or_default(),
                 p,
                 cx,
-                move |root, model, cx| {
-                    edit_profile(root, action, cx, |profile| {
-                        if profile.model != model {
-                            profile.model = model;
-                            profile.effort = None;
-                        }
-                    });
+                {
+                    let target = target.clone();
+                    move |root, model, cx| {
+                        edit_profile(root, &target, cx, |profile| {
+                            if profile.model != model {
+                                profile.model = model;
+                                profile.effort = None;
+                            }
+                        })
+                    }
                 },
             ),
         )
@@ -1542,8 +1594,11 @@ fn profile_rows(
                     .collect(),
                     p,
                     cx,
-                    move |root, effort, cx| {
-                        edit_profile(root, action, cx, |profile| profile.effort = effort)
+                    {
+                        let target = target.clone();
+                        move |root, effort, cx| {
+                            edit_profile(root, &target, cx, |profile| profile.effort = effort)
+                        }
                     },
                 ),
             )
@@ -1599,7 +1654,7 @@ fn profile_rows(
                 .into_any_element(),
         );
     }
-    if let Some(action) = action {
+    if let ProfileEditor::Action(action) = target {
         if let Some(error) = services.action_error(wake, provider, action, false) {
             rows.push(
                 note(error.to_string(), p)
@@ -1635,22 +1690,29 @@ fn profile_rows(
 
 fn edit_profile(
     root: &mut Root,
-    action: Option<Action>,
+    target: &ProfileEditor,
     cx: &mut Cx<'_>,
     edit: impl FnOnce(&mut Profile),
 ) {
-    root.state.update_settings(|s| match action {
-        Some(action) => {
-            if let Some(profile) = s.ai_actions.get_mut(&action) {
+    root.state.update_settings(|s| match target {
+        ProfileEditor::Action(action) => {
+            if let Some(ProfileChoice::Custom(profile)) = s.ai_actions.get_mut(action) {
                 edit(profile);
             }
         }
-        None => {
-            let mut profile = s.global_ai_profile();
-            let before = profile.clone();
-            edit(&mut profile);
-            if profile != before {
-                s.ai_profile = Some(profile);
+        ProfileEditor::Default => {
+            if !matches!(&s.ai_profile, Some(ProfileChoice::Saved(id)) if s.saved_ai_profile(id).is_some()) {
+                let mut profile = s.global_ai_profile();
+                let before = profile.clone();
+                edit(&mut profile);
+                if profile != before {
+                    s.ai_profile = Some(profile.into());
+                }
+            }
+        }
+        ProfileEditor::Saved(id) => {
+            if let Some(entry) = s.ai_profiles.iter_mut().find(|entry| &entry.id == id) {
+                edit(&mut entry.profile);
             }
         }
     });
@@ -1904,17 +1966,21 @@ mod tests {
             draw(cx);
             let toggle = cx.debug_bounds("ai-response-language").unwrap();
             let card = cx.debug_bounds("settings-card-Language").unwrap();
+            let saved_title = cx.debug_bounds("settings-title-Saved profiles").unwrap();
+            let saved_card = cx.debug_bounds("settings-card-Saved profiles").unwrap();
             let title = cx.debug_bounds("settings-title-Default profile").unwrap();
             let provider = cx.debug_bounds("default-provider").unwrap();
             let profile = cx.debug_bounds("settings-card-Default profile").unwrap();
             let actions = cx.debug_bounds("settings-title-Profiles by action").unwrap();
-            assert_eq!(title.top() - card.bottom(), actions.top() - profile.bottom());
+            assert_eq!(saved_title.top() - card.bottom(), px(12.));
+            assert_eq!(title.top() - saved_card.bottom(), px(12.));
             assert_eq!(actions.top() - profile.bottom(), px(12.));
 
             click(cx, "ai-response-language");
             draw(cx);
             assert_eq!(cx.debug_bounds("ai-response-language"), Some(toggle));
             assert_eq!(cx.debug_bounds("settings-card-Language"), Some(card));
+            assert_eq!(cx.debug_bounds("settings-card-Saved profiles"), Some(saved_card));
             assert_eq!(
                 cx.debug_bounds("settings-title-Default profile"),
                 Some(title)

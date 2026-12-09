@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use review_buddy_core::ai::{self, Cancellation, Failure, Profile, RunStamp, SessionOutput};
+use review_buddy_core::ai::{self, Cancellation, Failure, ProfileChoice, RunStamp, SessionOutput};
 use review_buddy_core::diff::layout::{
     DiffLayout, DiffLayoutOptions, DiffViewMode, InlineBlockKind, InlineBlockRef, RowKind,
 };
@@ -347,7 +347,7 @@ pub struct PRStore {
     pub findings_run: Option<RunStamp>,
     pub findings_created_at: Option<Date>,
     pub ai_cache: Vec<CachedAiResult>,
-    pub ai_overrides: HashMap<ai::Action, Profile>,
+    pub ai_overrides: HashMap<ai::Action, ProfileChoice>,
     pub auto_ai_attempted: HashSet<(ai::Action, String, String)>,
     pub ai_cancellations: HashMap<ai::Action, Cancellation>,
     /// The review thread last reached with ]/[ — target of `r` (reply).
