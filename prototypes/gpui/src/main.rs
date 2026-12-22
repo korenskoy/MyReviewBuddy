@@ -76,7 +76,7 @@ impl FilesChanged {
             * 7.24
             + 12.);
         let file_focus = cx.focus_handle().tab_index(3).tab_stop(true);
-        window.focus(&file_focus);
+        window.focus(&file_focus, cx);
 
         let bench = output.map(|path| {
             let run = bench::Run::new(path, clocks, cpu_only);
@@ -168,7 +168,7 @@ impl FilesChanged {
 
     fn scroll_pixels(&self, dy: Pixels) {
         let base = &self.diff.0.borrow().base_handle;
-        let y = (base.offset().y + dy).clamp(-base.max_offset().height, px(0.));
+        let y = (base.offset().y + dy).clamp(-base.max_offset().y, px(0.));
         base.set_offset(point(px(0.), y));
     }
 
@@ -218,7 +218,7 @@ impl FilesChanged {
                 "right" => 1,
                 _ => return,
             };
-            window.focus(&self.mode_focus[mode]);
+            window.focus(&self.mode_focus[mode], cx);
             self.set_mode(mode);
         } else {
             return;
@@ -240,7 +240,7 @@ impl FilesChanged {
             .py(px(2.))
             .cursor_pointer()
             .on_click(cx.listener(move |this, _, win, cx| {
-                win.focus(&this.file_focus);
+                win.focus(&this.file_focus, cx);
                 this.jump(ix);
                 cx.notify();
             }))
@@ -417,7 +417,7 @@ impl FilesChanged {
             .cursor_pointer()
             .child(["Unified", "Split"][index])
             .on_click(cx.listener(move |this, _, window, cx| {
-                window.focus(&this.mode_focus[index]);
+                window.focus(&this.mode_focus[index], cx);
                 this.set_mode(index);
                 cx.notify();
             }))
@@ -458,7 +458,7 @@ impl Render for FilesChanged {
                     .collect()
             }),
         )
-        .track_scroll(self.files.clone())
+        .track_scroll(&self.files)
         .size_full();
         let diff_list = uniform_list(
             "diff",
@@ -470,7 +470,7 @@ impl Render for FilesChanged {
                 range.map(|ix| this.diff_row(ix, p)).collect()
             }),
         )
-        .track_scroll(self.diff.clone())
+        .track_scroll(&self.diff)
         .size_full();
 
         div()
@@ -482,8 +482,8 @@ impl Render for FilesChanged {
             .bg(rgb(p.paper))
             .text_color(rgb(p.text))
             .text_size(px(13.))
-            .on_action(|_: &Tab, w, _| w.focus_next())
-            .on_action(|_: &BackTab, w, _| w.focus_prev())
+            .on_action(|_: &Tab, w, cx| w.focus_next(cx))
+            .on_action(|_: &BackTab, w, cx| w.focus_prev(cx))
             .on_key_down(cx.listener(Self::key))
             .child(
                 div()
@@ -542,15 +542,13 @@ impl Render for FilesChanged {
                             .border_1()
                             .border_color(rgb(p.paper))
                             .focus(move |d| d.border_color(rgb(p.accent)))
-                            .on_scroll_wheel(cx.listener(
-                                |this, event: &ScrollWheelEvent, window, cx| {
-                                    let delta = event.delta.pixel_delta(px(ROW));
-                                    if delta.x.abs() > delta.y.abs() {
-                                        this.pan_code(-delta.x, window);
-                                        cx.notify();
-                                    }
-                                },
-                            ))
+                            .on_scroll(cx.listener(|this, event: &ScrollEvent, window, cx| {
+                                let delta = event.delta.pixel_delta(px(ROW));
+                                if delta.x.abs() > delta.y.abs() {
+                                    this.pan_code(-delta.x, window);
+                                    cx.notify();
+                                }
+                            }))
                             .child(
                                 div()
                                     .h(px(33.))
@@ -605,7 +603,7 @@ fn scrollbar(
     let paint = scroll.clone();
     let position = move |base: &ScrollHandle, y: Pixels, window: &mut Window| {
         let bounds = base.bounds();
-        let limit = base.max_offset().height;
+        let limit = base.max_offset().y;
         let thumb = thumb_height(bounds.size.height, limit);
         let fraction = (y - bounds.top() - thumb / 2.) / (bounds.size.height - thumb).max(px(1.));
         base.set_offset(point(px(0.), -limit * fraction.clamp(0., 1.)));
@@ -624,11 +622,11 @@ fn scrollbar(
                 position(&drag, event.position.y, window);
             }
         })
-        .on_scroll_wheel({
+        .on_scroll({
             let scroll = handle.0.borrow().base_handle.clone();
             move |event, window, _| {
                 let delta = event.delta.pixel_delta(px(item_height));
-                let y = (scroll.offset().y + delta.y).clamp(-scroll.max_offset().height, px(0.));
+                let y = (scroll.offset().y + delta.y).clamp(-scroll.max_offset().y, px(0.));
                 scroll.set_offset(point(px(0.), y));
                 window.refresh();
             }
@@ -637,7 +635,7 @@ fn scrollbar(
             canvas(
                 |_, _, _| {},
                 move |bounds, _, window, _| {
-                    let limit = paint.max_offset().height;
+                    let limit = paint.max_offset().y;
                     if limit > px(0.) {
                         let height = thumb_height(bounds.size.height, limit);
                         let top = bounds.top()
@@ -778,74 +776,79 @@ fn main() {
             std::process::exit(2);
         });
     }
-    Application::new().run(move |cx: &mut App| {
+    gpui_platform::application().run(move |cx: &mut App| {
         cx.bind_keys([
             KeyBinding::new("tab", Tab, None),
             KeyBinding::new("shift-tab", BackTab, None),
             KeyBinding::new("cmd-q", Quit, None),
         ]);
         cx.on_action(|_: &Quit, cx| cx.quit());
-        cx.on_window_closed(|cx| {
+        cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 cx.quit();
             }
         })
         .detach();
         let bounds = Bounds::centered(None, size(px(WIDTH), px(HEIGHT)), cx);
-        let handle = cx
-            .open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    window_min_size: Some(size(px(820.), px(480.))),
-                    titlebar: Some(TitlebarOptions {
-                        title: Some("Files changed".into()),
-                        ..Default::default()
-                    }),
+        let opening = cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_min_size: Some(size(px(820.), px(480.))),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("Files changed".into()),
                     ..Default::default()
-                },
-                |window, cx| {
-                    cx.new(|cx| {
-                        let mut view = FilesChanged::new(window, cx, output, cpu_only);
-                        if last_split {
-                            view.set_mode(1);
-                            view.jump(view.layout().diff.files.len() - 1);
-                        }
-                        view
-                    })
-                },
-            )
-            .expect("Open Files changed window");
-        cx.activate(true);
-        if verify_window || cpu_only {
-            cx.defer(move |cx| {
-                let handle: AnyWindowHandle = handle.into();
-                handle
-                    .update(cx, |root, window, cx| {
-                        let root = root.downcast::<FilesChanged>().expect("Files changed root");
-                        if cpu_only {
-                            while root.update(cx, |view, _| view.advance_bench(window)) {
-                                window.refresh();
-                                window.draw(cx).clear();
-                            }
-                        } else {
-                            verify_native_window(root, window, cx);
-                        }
-                        cx.quit();
-                    })
-                    .expect("Use native window");
+                }),
+                ..Default::default()
+            },
+            move |window, cx| {
+                cx.new(|cx| {
+                    let mut view = FilesChanged::new(window, cx, output, cpu_only);
+                    if last_split {
+                        view.set_mode(1);
+                        view.jump(view.layout().diff.files.len() - 1);
+                    }
+                    view
+                })
+            },
+        );
+        cx.spawn(async move |cx| {
+            let handle = opening.await.expect("Open Files changed window");
+            cx.update(|cx| {
+                cx.activate(true);
+                if verify_window || cpu_only {
+                    cx.defer(move |cx| {
+                        let handle: AnyWindowHandle = handle.into();
+                        handle
+                            .update(cx, |root, window, cx| {
+                                let root =
+                                    root.downcast::<FilesChanged>().expect("Files changed root");
+                                if cpu_only {
+                                    while root.update(cx, |view, _| view.advance_bench(window)) {
+                                        window.refresh();
+                                        window.draw(cx).clear(cx);
+                                    }
+                                } else {
+                                    verify_native_window(root, window, cx);
+                                }
+                                cx.quit();
+                            })
+                            .expect("Use native window");
+                    });
+                }
             });
-        }
+        })
+        .detach();
     });
 }
 
 // Draws scenes on the real GPUI window without using display-link cadence.
 fn verify_native_window(root: Entity<FilesChanged>, window: &mut Window, cx: &mut App) {
-    let press = |key: &str, window: &mut Window, cx: &mut App| {
+    let press = |key: &'static str, window: &mut Window, cx: &mut App| {
         assert!(
             window.dispatch_keystroke(Keystroke::parse(key).unwrap(), cx),
             "Unhandled {key}"
         );
-        window.draw(cx).clear();
+        window.draw(cx).clear(cx);
     };
     let assert_file = |file, cx: &App| {
         let view = root.read(cx);
@@ -867,7 +870,7 @@ fn verify_native_window(root: Entity<FilesChanged>, window: &mut Window, cx: &mu
         assert_eq!(view.file, 1999);
         assert_eq!(
             scroll.base_handle.offset().y,
-            -scroll.base_handle.max_offset().height
+            -scroll.base_handle.max_offset().y
         );
         assert!(view
             .layout()
@@ -896,11 +899,11 @@ fn verify_native_window(root: Entity<FilesChanged>, window: &mut Window, cx: &mu
                 view.jump(file);
                 cx.notify();
             });
-            window.draw(cx).clear();
+            window.draw(cx).clear(cx);
             assert_file(file, cx);
         }
-        window.focus(&root.read(cx).diff_focus);
-        window.draw(cx).clear();
+        window.focus(&root.read(cx).diff_focus.clone(), cx);
+        window.draw(cx).clear(cx);
         press("end", window, cx);
         assert_end(cx);
     }

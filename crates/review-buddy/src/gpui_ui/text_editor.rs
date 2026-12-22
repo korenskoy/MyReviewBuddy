@@ -157,8 +157,8 @@ impl TextEditor {
         self.submit_enabled = enabled;
     }
 
-    pub(crate) fn focus(&self, window: &mut Window, _: &App) {
-        self.focus.focus(window);
+    pub(crate) fn focus(&self, window: &mut Window, cx: &mut App) {
+        self.focus.focus(window, cx);
     }
 
     pub(crate) fn set_read_only(&mut self, read_only: bool, cx: &mut Context<Self>) {
@@ -309,7 +309,7 @@ impl Render for TextEditor {
             .on_mouse_move(cx.listener(Self::mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, _| this.dragging = false))
             .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _, _, _| this.dragging = false))
-            .on_scroll_wheel(cx.listener(|this, e: &gpui::ScrollWheelEvent, _, cx| {
+            .on_scroll(cx.listener(|this, e: &gpui::ScrollEvent, _, cx| {
                 if let Some(layout) = &this.layout {
                     let next = (this.scroll - e.delta.pixel_delta(layout.row).y)
                         .clamp(px(0.), layout.max_scroll());
@@ -575,13 +575,6 @@ impl EditorLayout {
     }
 }
 
-impl IntoElement for EditorSurface {
-    type Element = Self;
-    fn into_element(self) -> Self {
-        self
-    }
-}
-
 impl Element for EditorSurface {
     type RequestLayoutState = ();
     type PrepaintState = Option<EditorLayout>;
@@ -767,8 +760,8 @@ mod tests {
             .add_window_view(|_, cx| EditorFixture(cx.new(|cx| TextEditor::new("e\u{301}👨‍👩‍👦", cx))));
         let editor = view.read_with(cx, |view, _| view.0.clone());
         cx.update(|window, app| {
-            editor.read(app).focus(window, app);
-            window.draw(app).clear();
+            window.focus(&editor.focus_handle(app), app);
+            window.draw(app).clear(app);
         });
         cx.simulate_keystrokes("backspace");
         editor.read_with(cx, |editor, _| assert_eq!(editor.value(), "e\u{301}"));
@@ -792,7 +785,7 @@ mod tests {
         cx.update(|_, app| app.write_to_clipboard(ClipboardItem::new_string(pasted.clone())));
         let command = if cfg!(target_os = "macos") { "cmd" } else { "ctrl" };
         cx.simulate_keystrokes(&format!("{command}-v"));
-        cx.update(|window, app| window.draw(app).clear());
+        cx.update(|window, app| window.draw(app).clear(app));
         editor.read_with(cx, |editor, _| {
             assert_eq!(editor.value(), pasted);
             assert!(editor.layout.as_ref().unwrap().lines[0].shaped.wrap_boundaries().len() > 1);

@@ -662,7 +662,7 @@ fn anchor(
         ),
         p,
     )
-    .flex_shrink()
+    .flex_shrink(1.)
     .min_w_0()
     .gap_1()
     .text_color(p.accent)
@@ -761,7 +761,7 @@ fn code_excerpt(mut lines: Vec<String>, more: bool, font: Font, p: Palette) -> D
                 move |bounds, lines, window, cx| {
                     for (i, line) in lines.into_iter().enumerate() {
                         let origin = bounds.origin + point(px(0.), height * i as f32);
-                        let _ = line.paint(origin, height, window, cx);
+                        let _ = line.paint(origin, height, TextAlign::Left, None, window, cx);
                     }
                 },
             )
@@ -780,7 +780,7 @@ fn shape_excerpt_line(
 ) -> ShapedLine {
     let text: SharedString = DisplayLine::new(source).text.into();
     let size = px(11.);
-    let mut runs = vec![TextRun {
+    let runs = [TextRun {
         len: text.len(),
         font: font.clone(),
         color: color.into(),
@@ -794,10 +794,10 @@ fn shape_excerpt_line(
     if shaped.width <= width {
         return shaped;
     }
-    let text = cx
+    let (text, runs) = cx
         .text_system()
         .line_wrapper(font.clone(), size)
-        .truncate_line(text, width, "…", &mut runs);
+        .truncate_line(text, width, "…", &runs, TruncateFrom::End);
     window.text_system().shape_line(text, size, &runs, None)
 }
 
@@ -874,11 +874,11 @@ fn prepare_editor(
             }
             if let Some(store) = current_store(root, &pr).filter(|s| is_active(s, &id)) {
                 store.controller(&id).wants_focus = false;
-                input.read(cx).focus(window, cx);
+                window.focus(&input.focus_handle(cx), cx);
             }
         });
     }
-    if view.scroll.max_offset().height + view.scroll.offset().y <= px(24.) {
+    if view.scroll.max_offset().y + view.scroll.offset().y <= px(24.) {
         view.scroll.scroll_to_bottom();
     }
     input

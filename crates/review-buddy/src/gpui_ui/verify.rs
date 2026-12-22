@@ -63,7 +63,7 @@ pub(crate) fn verify_window(
                     scene(handle, cx, |_, window, cx| {
                         window.dispatch_keystroke(Keystroke::parse("cmd-w").unwrap(), cx);
                     })?;
-                    if !cx.update(|cx| cx.windows().is_empty()).map_err(|error| error.to_string())? {
+                    if !cx.update(|cx| cx.windows().is_empty()) {
                         return Err("Cmd+W left the synthetic window open".into());
                     }
                 }
@@ -92,16 +92,15 @@ fn scene<T>(
             step(root.downcast().expect("Review Buddy root"), window, cx)
         })
     })
-    .map_err(|error| error.to_string())?
     .map_err(|error| error.to_string())
 }
 
 fn draw(window: &mut Window, cx: &mut App) {
     window.refresh();
-    window.draw(cx).clear();
+    window.draw(cx).clear(cx);
 }
 
-fn press(key: &str, window: &mut Window, cx: &mut App) {
+fn press(key: &'static str, window: &mut Window, cx: &mut App) {
     assert!(
         window.dispatch_keystroke(Keystroke::parse(key).unwrap(), cx),
         "Unhandled {key}"

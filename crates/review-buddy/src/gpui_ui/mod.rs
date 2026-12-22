@@ -7,10 +7,10 @@ pub(crate) mod discuss;
 pub(crate) mod files_changed;
 mod files_tree;
 mod i18n;
-mod markdown_layout;
-mod markdown_media;
 #[cfg(target_os = "macos")]
 mod mac_icon;
+mod markdown_layout;
+mod markdown_media;
 pub(crate) mod overview;
 pub(crate) mod push;
 pub(crate) mod review;
@@ -110,10 +110,13 @@ pub(super) fn run(args: Vec<String>) -> ExitCode {
     } {
         state.open(pr);
     }
+    if !synthetic {
+        crate::storage::start_on_launch(&mut state);
+    }
 
     let status = Rc::new(RefCell::new(ExitCode::SUCCESS));
     let result = status.clone();
-    let application = Application::new();
+    let application = gpui_platform::application();
     application.on_open_urls(move |urls| {
         if let Some(pr) = urls.iter().find_map(|url| PRRef::parse(url)) {
             deep_link.post(Box::new(move |state| {
@@ -156,7 +159,7 @@ pub(super) fn run(args: Vec<String>) -> ExitCode {
         commands::bind_keys(cx);
         set_language(state.services.settings().interface_language.resolve());
         set_menus(cx);
-        cx.on_window_closed(|cx| {
+        cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 cx.quit();
             }
@@ -180,7 +183,7 @@ pub(super) fn run(args: Vec<String>) -> ExitCode {
             }),
             ..Default::default()
         };
-        match cx.open_window(options, move |window, cx| {
+        let opening = cx.open_window(options, move |window, cx| {
             cx.new(|cx| {
                 let mut root =
                     ReviewBuddyWindow::new(state, jobs, wake_rx, invalid_open, window, cx);
@@ -189,30 +192,36 @@ pub(super) fn run(args: Vec<String>) -> ExitCode {
                 }
                 root
             })
-        }) {
-            Ok(window) => {
-                cx.activate(true);
-                #[cfg(target_os = "macos")]
-                if !mac_icon::install(verify) {
-                    eprintln!("AppKit did not accept the Review Buddy icon");
+        });
+
+        cx.spawn(async move |cx| {
+            let opened = opening.await;
+            cx.update(|cx| match opened {
+                Ok(window) => {
+                    cx.activate(true);
+                    #[cfg(target_os = "macos")]
+                    if !mac_icon::install(verify) {
+                        eprintln!("AppKit did not accept the Review Buddy icon");
+                        if verify {
+                            *result.borrow_mut() = ExitCode::FAILURE;
+                            cx.quit();
+                            return;
+                        }
+                    }
                     if verify {
-                        *result.borrow_mut() = ExitCode::FAILURE;
-                        cx.quit();
-                        return;
+                        #[cfg(target_os = "macos")]
+                        println!("PASS: installed Review Buddy's icon into AppKit");
+                        shell::verify_window(window, shape.files, benchmark, result, cx);
                     }
                 }
-                if verify {
-                    #[cfg(target_os = "macos")]
-                    println!("PASS: installed Review Buddy's icon into AppKit");
-                    shell::verify_window(window, shape.files, benchmark, result, cx);
+                Err(error) => {
+                    eprintln!("Could not open Review Buddy: {error}");
+                    *result.borrow_mut() = ExitCode::FAILURE;
+                    cx.quit();
                 }
-            }
-            Err(error) => {
-                eprintln!("Could not open Review Buddy: {error}");
-                *result.borrow_mut() = ExitCode::FAILURE;
-                cx.quit();
-            }
-        }
+            });
+        })
+        .detach();
     });
     let exit = *status.borrow();
     exit
@@ -222,6 +231,7 @@ fn set_menus(cx: &App) {
     cx.set_menus(vec![
         Menu {
             name: "Review Buddy".into(),
+            disabled: false,
             items: vec![
                 MenuItem::action(t("Settings…", "Настройки…"), ShowSettings),
                 MenuItem::separator(),
@@ -230,6 +240,7 @@ fn set_menus(cx: &App) {
         },
         Menu {
             name: t("File", "Файл").into(),
+            disabled: false,
             items: vec![
                 MenuItem::action(t("Open Pull Request…", "Открыть PR…"), OpenPullRequest),
                 MenuItem::action(t("Close Window", "Закрыть окно"), CloseWindow),

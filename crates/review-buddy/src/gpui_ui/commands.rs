@@ -114,7 +114,7 @@ pub(crate) fn toggle(
             }
         }
     });
-    window.focus(&search.focus_handle(cx));
+    window.focus(&search.focus_handle(cx), cx);
     root.commands.open = Some(OpenPalette {
         search,
         previous_focus,
@@ -132,9 +132,9 @@ pub(crate) fn dismiss(root: &mut Root, window: &mut Window, cx: &mut Context<Roo
         return false;
     };
     if let Some(previous) = open.previous_focus {
-        window.focus(&previous);
+        window.focus(&previous, cx);
     } else {
-        window.blur();
+        window.blur(cx);
     }
     cx.notify();
     true

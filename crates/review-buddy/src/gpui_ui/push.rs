@@ -124,7 +124,12 @@ fn reset(view: &mut ViewState, state: &mut AppState) {
 }
 
 /// Returns true if Escape belonged to Push. A submitted push cannot be cancelled here.
-pub(crate) fn dismiss(view: &mut ViewState, state: &mut AppState, window: &mut Window) -> bool {
+pub(crate) fn dismiss(
+    view: &mut ViewState,
+    state: &mut AppState,
+    window: &mut Window,
+    cx: &mut App,
+) -> bool {
     if !state.ui.show_push_sheet {
         return false;
     }
@@ -138,7 +143,7 @@ pub(crate) fn dismiss(view: &mut ViewState, state: &mut AppState, window: &mut W
     state.ui.show_push_sheet = false;
     reset(view, state);
     if let Some(previous) = view.previous_focus.take() {
-        window.focus(&previous);
+        window.focus(&previous, cx);
     }
     true
 }
@@ -235,18 +240,18 @@ pub(crate) fn render(
         return div().absolute().into_any_element();
     }
     if view.opened_for.is_some() && view.opened_for != state.current {
-        dismiss(view, state, window);
+        dismiss(view, state, window, cx);
         return div().absolute().into_any_element();
     }
     let Some(pr) = state.current_pr_mut() else {
-        dismiss(view, state, window);
+        dismiss(view, state, window, cx);
         return div().absolute().into_any_element();
     };
     if view.opened_for.is_none() {
         let focus = view.focus.get_or_insert_with(|| cx.focus_handle());
         if window.focused(cx).as_ref() != Some(focus) && view.previous_focus.is_none() {
             view.previous_focus = window.focused(cx).filter(|previous| previous != focus);
-            window.focus(focus);
+            window.focus(focus, cx);
         }
         if !pr.push_state.is_running() {
             view.opened_for = Some(pr.pr_ref.clone());
@@ -312,7 +317,7 @@ pub(crate) fn render(
         actions = actions.child(
             control("push-close", t("Close", "Закрыть"), ButtonKind::Normal, p).on_click(
                 cx.listener(|root, _, window, cx| {
-                    dismiss(&mut root.push, &mut root.state, window);
+                    dismiss(&mut root.push, &mut root.state, window, cx);
                     cx.notify();
                 }),
             ),

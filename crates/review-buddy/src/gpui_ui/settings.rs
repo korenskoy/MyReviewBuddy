@@ -33,6 +33,8 @@ pub(super) mod input;
 mod theme;
 #[path = "settings_ai_profiles.rs"]
 mod ai_profiles;
+#[path = "settings_storage.rs"]
+mod storage;
 use font::{Catalog, CodeTypography, SYSTEM};
 use input::{choices, command, model_choices, note, row, section, Choice, ChoiceView, Cx};
 
@@ -43,6 +45,7 @@ enum Tab {
     Accounts,
     Ai,
     Repositories,
+    Storage,
 }
 
 impl Tab {
@@ -52,6 +55,7 @@ impl Tab {
             Self::Accounts => "Accounts",
             Self::Ai => "AI",
             Self::Repositories => "Repositories",
+            Self::Storage => "Storage",
         }
     }
 
@@ -61,6 +65,7 @@ impl Tab {
             Self::Accounts => t("Accounts", "Аккаунты"),
             Self::Ai => "AI",
             Self::Repositories => t("Repositories", "Репозитории"),
+            Self::Storage => t("Storage", "Хранилище"),
         }
     }
 }
@@ -76,6 +81,7 @@ pub(crate) struct SettingsView {
     theme_import_notice: Option<theme::Notice>,
     editing_ai_profile: Option<String>,
     ai_profile_name: Option<Field>,
+    storage_confirm: bool,
 }
 
 impl Default for SettingsView {
@@ -107,6 +113,7 @@ impl SettingsView {
             theme_import_notice: None,
             editing_ai_profile: None,
             ai_profile_name: None,
+            storage_confirm: false,
         }
     }
 
@@ -118,6 +125,9 @@ impl SettingsView {
         self.tab = tab;
         self.scroll = ScrollHandle::new();
         self.choices.close();
+        if tab != Tab::Storage {
+            self.storage_confirm = false;
+        }
     }
 }
 
@@ -144,7 +154,7 @@ pub(crate) fn render(
         .border_b_1()
         .border_color(p.border)
         .children(
-            [Tab::Review, Tab::Accounts, Tab::Ai, Tab::Repositories].map(|tab| {
+            [Tab::Review, Tab::Accounts, Tab::Ai, Tab::Repositories, Tab::Storage].map(|tab| {
                 let kind = if tab == view.tab {
                     ButtonKind::Selected
                 } else {
@@ -159,6 +169,9 @@ pub(crate) fn render(
                     cx,
                     move |root, _, cx| {
                         root.settings.select_tab(tab);
+                        if tab == Tab::Storage && !root.state.storage.usage_loading {
+                            root.state.storage.usage = None;
+                        }
                         cx.notify();
                     },
                 )
@@ -170,6 +183,7 @@ pub(crate) fn render(
         Tab::Accounts => accounts_tab(view, p, cx),
         Tab::Ai => ai_tab(view, state, &settings, p, cx),
         Tab::Repositories => repos_tab(view, &settings, p, cx),
+        Tab::Storage => storage::render(view, state, &settings, p, cx),
     }
     // Measure wrapped text at the same width the form will use for painting.
     .w(window.viewport_size().width.min(px(580.)));
@@ -192,7 +206,7 @@ pub(crate) fn render(
                 .min_h_0()
                 .flex_1()
                 .when(view.choices.is_open(), |scroll| {
-                    scroll.on_scroll_wheel(cx.listener(|root, _, _, cx| {
+                    scroll.on_scroll(cx.listener(|root, _, _, cx| {
                         if root.settings.choices.close() {
                             cx.notify();
                         }
@@ -362,7 +376,7 @@ fn review_tab(
     }) {
         font_rows.push(
             note(
-                t("GPUI 0.2.2 cannot apply the axis values of a named variable style.", "GPUI 0.2.2 не поддерживает параметры именованных начертаний вариативных шрифтов."),
+                t("GPUI cannot apply the axis values of a named variable style.", "GPUI не поддерживает параметры именованных начертаний вариативных шрифтов."),
                 p,
             )
             .into_any_element(),
@@ -1185,7 +1199,7 @@ fn repos_tab(view: &mut SettingsView, s: &AppSettings, p: Palette, cx: &mut Cx<'
                                     TextInputEvent::Submit => save_clone(root, cx),
                                 },
                             );
-                            window.focus(&field.input.focus_handle(cx));
+                            window.focus(&field.input.focus_handle(cx), cx);
                             root.settings.clone_edit = Some(CloneEdit {
                                 repo: repo.clone(),
                                 field,
@@ -1769,7 +1783,7 @@ mod tests {
             tests::support::{Harness, Opts},
         };
         use gpui::{
-            point, size, Modifiers, Render, ScrollDelta, ScrollWheelEvent, TestAppContext, TouchPhase,
+            point, size, Modifiers, Render, ScrollDelta, ScrollEvent, TestAppContext, TouchPhase,
             VisualTestContext,
         };
 
@@ -1790,7 +1804,7 @@ mod tests {
         fn draw(cx: &mut VisualTestContext) {
             cx.update(|window, app| {
                 window.refresh();
-                window.draw(app).clear();
+                window.draw(app).clear(app);
             });
         }
 
@@ -1937,6 +1951,52 @@ mod tests {
         }
 
         #[gpui::test]
+        fn storage_controls_save_and_confirm_before_cleanup(cx: &mut TestAppContext) {
+            let tmp = tempfile::tempdir().unwrap();
+            let fixture = Harness::with(Opts {
+                root: Some(tmp.path().to_owned()),
+                settings: AppSettings {
+                    interface_language: InterfaceLanguage::English,
+                    ..AppSettings::default()
+                },
+                ..Opts::default()
+            });
+            let services = fixture.services.clone();
+            let (scene, cx) = attach(cx, &fixture);
+            cx.simulate_resize(size(px(720.), px(760.)));
+            let root = scene.read_with(cx, |s, _| s.root.clone());
+            click(cx, "Storage");
+            draw(cx);
+            assert!(cx.debug_bounds("settings-title-Automatic cleanup").is_some());
+            assert!(cx.debug_bounds("settings-title-Manual cleanup").is_some());
+
+            click(cx, "storage-auto-cleanup");
+            assert!(!services.settings().storage_auto_cleanup);
+            click(cx, "storage-auto-cleanup");
+            assert!(services.settings().storage_auto_cleanup);
+
+            click(cx, "storage-retention-days-increase");
+            assert_eq!(services.settings().storage_retention_days, 8);
+            click(cx, "storage-retention-days-decrease");
+            assert_eq!(services.settings().storage_retention_days, 7);
+
+            click(cx, "storage-repo-limit-increase");
+            assert_eq!(services.settings().storage_repo_limit_bytes, 5 * 1024 * 1024 * 1024 + 512 * 1024 * 1024);
+            click(cx, "storage-repo-limit-decrease");
+            assert_eq!(services.settings().storage_repo_limit_bytes, 5 * 1024 * 1024 * 1024);
+
+            assert!(cx.debug_bounds("storage-cleanup").is_some());
+            click(cx, "storage-cleanup");
+            draw(cx);
+            assert!(cx.debug_bounds("storage-cleanup-confirm").is_some());
+            assert!(cx.debug_bounds("storage-cleanup-cancel").is_some());
+            click(cx, "storage-cleanup-cancel");
+            draw(cx);
+            assert!(cx.debug_bounds("storage-cleanup").is_some());
+            assert!(root.read_with(cx, |root, _| !root.settings.storage_confirm));
+        }
+
+        #[gpui::test]
         fn language_controls_save_independently_and_refresh_captions(cx: &mut TestAppContext) {
             let root_dir = tempfile::tempdir().unwrap();
             let fixture = Harness::with_adapters(
@@ -2004,7 +2064,8 @@ mod tests {
 
             click(cx, "ai-response-language");
             cx.simulate_mouse_move(outside, None, Modifiers::none());
-            cx.simulate_event(ScrollWheelEvent {
+            cx.simulate_event(ScrollEvent {
+                source: gpui::ScrollSource::Pointer,
                 position: outside,
                 delta: ScrollDelta::Pixels(point(px(0.), px(-20.))),
                 modifiers: Modifiers::none(),

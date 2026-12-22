@@ -993,22 +993,37 @@ mod tests {
     fn search_maps_summaries() {
         let (c, t) = make_client(|_, _, _| {
             ok(r#"{"data":{"search":{"nodes":[
-              {"number":7,"title":"Fix","isDraft":true,"updatedAt":"2026-05-01T00:00:00Z","additions":3,"deletions":4,"reviewDecision":"APPROVED",
+              {"number":7,"title":"Fix","headRefName":"feature/fix","isDraft":true,"updatedAt":"2026-05-01T00:00:00Z","additions":3,"deletions":4,"reviewDecision":"APPROVED",
                "repository":{"name":"r","owner":{"login":"o"}},"author":{"login":"al","avatarUrl":"https://x/y.png"},"comments":{"totalCount":9},
                "commits":{"nodes":[{"commit":{"statusCheckRollup":{"state":"FAILURE"}}}]}},
               {}
             ]}}}"#)
         });
         let res = c.search(InboxSection::ReviewRequested.query()).unwrap();
+        assert_eq!(t.sent().len(), 1);
         assert_eq!(t.sent()[0].var_str("q"), Some(InboxSection::ReviewRequested.query()));
+        assert!(t.sent()[0].query.contains("headRefName"));
         assert_eq!(res.len(), 1);
         let s = &res[0];
         assert_eq!(s.pr_ref, pr7());
         assert!(s.title == "Fix" && s.author == "al" && s.is_draft);
+        assert_eq!(s.head_ref_name.as_deref(), Some("feature/fix"));
         assert_eq!(s.author_avatar_url.as_deref(), Some("https://x/y.png"));
         assert!(s.checks == CheckState::Failure && s.review_decision == ReviewDecision::Approved && s.comment_count == 9);
         assert!(s.additions == 3 && s.deletions == 4);
         assert_eq!(s.updated_at.to_rfc3339(), "2026-05-01T00:00:00+00:00");
+    }
+
+    #[test]
+    fn search_tolerates_missing_head_ref_name() {
+        let (c, _) = make_client(|_, _, _| {
+            ok(r#"{"data":{"search":{"nodes":[
+              {"number":1,"title":"Old response","repository":{"name":"r","owner":{"login":"o"}}}
+            ]}}}"#)
+        });
+        let res = c.search("x").unwrap();
+        assert_eq!(res.len(), 1);
+        assert_eq!(res[0].head_ref_name, None);
     }
 
     #[test]

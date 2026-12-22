@@ -6,7 +6,7 @@ use std::{
 
 use gpui::{
     div, point, prelude::*, px, size, AppContext, Context, Entity, KeyBinding, Modifiers, Render,
-    ScrollDelta, ScrollWheelEvent, Subscription, TestAppContext, TouchPhase, VisualTestContext,
+    ScrollDelta, ScrollEvent, Subscription, TestAppContext, TouchPhase, VisualTestContext,
     Window,
 };
 use review_buddy_core::{
@@ -138,7 +138,7 @@ fn mount_shell<'a>(
 fn draw(cx: &mut VisualTestContext) {
     cx.update(|w, app| {
         w.refresh();
-        w.draw(app).clear();
+        w.draw(app).clear(app);
     });
     cx.run_until_parked();
 }
@@ -475,7 +475,8 @@ fn ai_widgets_run_cancel_switch_profiles_and_handle_findings(cx: &mut TestAppCon
     let first_option = cx.debug_bounds("ai-model-option-0").unwrap();
     let position = results.center();
     cx.simulate_mouse_move(position, None, Modifiers::none());
-    cx.simulate_event(ScrollWheelEvent {
+    cx.simulate_event(ScrollEvent {
+        source: gpui::ScrollSource::Pointer,
         position,
         delta: ScrollDelta::Pixels(point(px(0.), px(-160.))),
         modifiers: Modifiers::none(),

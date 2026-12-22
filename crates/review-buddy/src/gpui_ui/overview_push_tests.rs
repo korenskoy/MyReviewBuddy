@@ -38,7 +38,7 @@ fn show<'cx, 'fixture>(
 }
 
 fn draw(cx: &mut VisualTestContext) {
-    cx.update(|window, app| window.draw(app).clear());
+    cx.update(|window, app| window.draw(app).clear(app));
 }
 
 fn click(cx: &mut VisualTestContext, id: &'static str) {

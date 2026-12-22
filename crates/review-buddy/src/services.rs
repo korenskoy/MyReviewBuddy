@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use review_buddy_core::ai::{self, Action, Effort, Model, Profile, Provider, ProviderAdapter, ProviderError};
 use review_buddy_core::git::process::ToolLocator;
+use review_buddy_core::git::storage::{StorageCleanupOptions, StorageCleanupReport};
 use review_buddy_core::git::worktree::{CommitInfo, Worktree, WorktreeManager};
 use review_buddy_core::github::client::{GHTokenProvider, GitHubAPI, GitHubClient};
 use review_buddy_core::persistence::{AppSettings, LocalStore};
@@ -38,6 +39,13 @@ pub trait WorktreeProviding: Send + Sync {
     /// The PR's worktree if it already exists on disk (never clones or fetches).
     fn ensure_existing_worktree(&self, pr: &PRDetail, local_clone: Option<&Path>) -> GitResult<Option<Worktree>>;
     fn remove_if_clean(&self, wt: &Worktree, pr_head: &str) -> GitResult<()>;
+    fn clean_up_storage(
+        &self,
+        _options: &StorageCleanupOptions,
+        _is_active: &(dyn Fn(&Path) -> bool + Sync),
+    ) -> GitResult<StorageCleanupReport> {
+        Err("Storage cleanup is unavailable without Git.".into())
+    }
 }
 
 fn s<T, E: std::fmt::Display>(r: Result<T, E>) -> GitResult<T> {
@@ -98,6 +106,13 @@ impl WorktreeProviding for WorktreeManager {
     }
     fn remove_if_clean(&self, wt: &Worktree, pr_head: &str) -> GitResult<()> {
         s(WorktreeManager::remove_if_clean(self, wt, pr_head))
+    }
+    fn clean_up_storage(
+        &self,
+        options: &StorageCleanupOptions,
+        is_active: &(dyn Fn(&Path) -> bool + Sync),
+    ) -> GitResult<StorageCleanupReport> {
+        Ok(WorktreeManager::clean_up_storage(self, options, is_active))
     }
 }
 

@@ -1,4 +1,4 @@
-use gpui::{point, px, size, Modifiers, ScrollDelta, ScrollWheelEvent, TestAppContext, TouchPhase};
+use gpui::{point, px, size, Modifiers, ScrollDelta, ScrollEvent, TestAppContext, TouchPhase};
 use review_buddy_core::{ai::Action, AISummary, ReadingItem, Risk};
 
 use super::ReviewBuddyWindow;
@@ -39,7 +39,7 @@ fn summary_file_labels_fit_and_reasons_wrap_at_narrow_widths(cx: &mut TestAppCon
         cx.simulate_resize(size(px(width), px(750.)));
         cx.update(|window, app| {
             window.refresh();
-            window.draw(app).clear();
+            window.draw(app).clear(app);
         });
         let panel = cx.debug_bounds("ai-panel").unwrap();
         for id in ["ai-order-0", "ai-order-1", "ai-order-2", "ai-risk-0"] {
@@ -64,7 +64,8 @@ fn summary_file_labels_fit_and_reasons_wrap_at_narrow_widths(cx: &mut TestAppCon
         }
         let mut risk = cx.debug_bounds("ai-risk-reason-0").unwrap();
         if !wide && risk.bottom() >= panel.bottom() {
-            cx.simulate_event(ScrollWheelEvent {
+            cx.simulate_event(ScrollEvent {
+                source: gpui::ScrollSource::Pointer,
                 position: panel.center(),
                 delta: ScrollDelta::Pixels(point(px(0.), px(-100.))),
                 modifiers: Modifiers::none(),
@@ -72,7 +73,7 @@ fn summary_file_labels_fit_and_reasons_wrap_at_narrow_widths(cx: &mut TestAppCon
             });
             cx.update(|window, app| {
                 window.refresh();
-                window.draw(app).clear();
+                window.draw(app).clear(app);
             });
             risk = cx.debug_bounds("ai-risk-reason-0").unwrap();
         }

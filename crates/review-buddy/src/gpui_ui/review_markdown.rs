@@ -1250,7 +1250,7 @@ fn github_conversation_renders_linked_badge_and_table_disclosures_at_narrow_widt
     let platform = cx.clone();
     let (_, cx) = cx.add_window_view(|_, _| Fixture(description.unwrap()));
     cx.simulate_resize(gpui::size(px(400.), px(700.)));
-    cx.update(|window, app| window.draw(app).clear());
+    cx.update(|window, app| window.draw(app).clear(app));
     let badge = cx.debug_bounds("markdown-image-link-fallback").unwrap();
     assert!(badge.size.width > px(40.) && badge.size.height < px(35.), "{badge:?}");
     cx.simulate_mouse_move(badge.center(), None, gpui::Modifiers::none());
@@ -1261,7 +1261,7 @@ fn github_conversation_renders_linked_badge_and_table_disclosures_at_narrow_widt
     let before = cx.debug_bounds("following-entry").unwrap().top();
     cx.simulate_mouse_move(label.center(), None, gpui::Modifiers::none());
     cx.simulate_click(label.center(), gpui::Modifiers::none());
-    cx.update(|window, app| window.draw(app).clear());
+    cx.update(|window, app| window.draw(app).clear(app));
     assert!(cx.debug_bounds("following-entry").unwrap().top() >= before + px(12.));
 }
 
@@ -1325,7 +1325,7 @@ fn markdown_links_only_open_valid_destinations(cx: &mut gpui::TestAppContext) {
 
     let platform = cx.clone();
     let (_, cx) = cx.add_window_view(|_, _| Fixture);
-    cx.update(|window, app| window.draw(app).clear());
+    cx.update(|window, app| window.draw(app).clear(app));
     for (id, expected) in [
         ("unsafe-markdown-link", None),
         ("literal-markdown-link", None),

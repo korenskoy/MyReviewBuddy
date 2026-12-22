@@ -1,15 +1,17 @@
 //! Root application state (no egui types here, so stores are testable headless).
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
+use review_buddy_core::git::storage::StorageActive;
 use review_buddy_core::github::client::InboxSection;
 use review_buddy_core::*;
 
 use crate::pr_store::PRStore;
 use crate::rt::Spawner;
 use crate::services::Services;
+use crate::storage::{CleanupTrigger, StorageState};
 
 const PR_CACHE_LIMIT: usize = 6;
 
@@ -31,7 +33,11 @@ pub struct InboxStore {
 
 impl InboxStore {
     pub fn new(services: &Services) -> Self {
-        let mut s = InboxStore { sections: vec![], last_refresh: None, known_review_requests: None };
+        let mut s = InboxStore {
+            sections: vec![],
+            last_refresh: None,
+            known_review_requests: None,
+        };
         s.rebuild_sections(services);
         s
     }
@@ -72,6 +78,64 @@ impl InboxStore {
     }
 }
 
+/// Inbox filter normalized once per render from the search field.
+#[derive(Clone, Debug, Default)]
+#[cfg_attr(not(any(test, feature = "gpui-ui")), allow(dead_code))]
+pub struct InboxFilter {
+    display: String,
+    needle: String,
+    number: String,
+}
+
+#[cfg_attr(not(any(test, feature = "gpui-ui")), allow(dead_code))]
+impl InboxFilter {
+    pub fn new(query: &str) -> Self {
+        let display = query.trim();
+        let needle = display.to_lowercase();
+        let number = needle.strip_prefix('#').unwrap_or(&needle).to_string();
+        Self {
+            display: display.to_string(),
+            needle,
+            number,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.needle.is_empty()
+    }
+
+    pub fn display(&self) -> &str {
+        &self.display
+    }
+
+    /// Case-insensitive substring of the number (with or without `#`), title,
+    /// or source branch.
+    pub fn matches(&self, pr: &PRSummary) -> bool {
+        if self.is_empty() {
+            return true;
+        }
+        if !self.number.is_empty() && pr.pr_ref.number.to_string().contains(&self.number) {
+            return true;
+        }
+        if pr.title.to_lowercase().contains(&self.needle) {
+            return true;
+        }
+        pr.head_ref_name
+            .as_deref()
+            .is_some_and(|branch| branch.to_lowercase().contains(&self.needle))
+    }
+
+    /// Matching rows in their existing order, preserving each original item index.
+    pub fn section_matches<'a>(&self, section: &'a Section) -> Vec<(usize, &'a PRSummary)> {
+        section
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| self.matches(item))
+            .collect()
+    }
+}
+
 #[derive(Default)]
 pub struct UiFlags {
     pub show_open_url: bool,
@@ -92,6 +156,8 @@ pub struct AppState {
     pub cache_error: Option<String>,
     pub current: Option<PRRef>,
     pub ui: UiFlags,
+    pub storage: StorageState,
+    pub(crate) storage_active: Arc<RwLock<StorageActive>>,
     last_inbox_timer: Instant,
     last_update_timer: Instant,
 }
@@ -108,6 +174,8 @@ impl AppState {
             cache_error: None,
             current: None,
             ui: UiFlags { show_sidebar: true, ..Default::default() },
+            storage: StorageState::default(),
+            storage_active: Arc::new(RwLock::new(StorageActive::default())),
             last_inbox_timer: Instant::now(),
             last_update_timer: Instant::now(),
         }
@@ -134,9 +202,12 @@ impl AppState {
         if let Some(s) = self.prs.get_mut(&r) {
             s.check_for_updates(false);
         } else {
-            let mut store = PRStore::new(r.clone(), self.services.clone(), self.spawner.clone());
-            store.load();
-            self.prs.insert(r, store);
+            let store = PRStore::new(r.clone(), self.services.clone(), self.spawner.clone());
+            self.prs.insert(r.clone(), store);
+            self.sync_storage_active();
+            if let Some(s) = self.prs.get_mut(&r) {
+                s.load();
+            }
         }
         self.trim_pr_cache();
     }
@@ -148,6 +219,7 @@ impl AppState {
             return;
         }
         self.cache_error = None;
+        let mut closed = false;
         while self.prs.len() > PR_CACHE_LIMIT && i < self.cache_order.len() {
             let pr = &self.cache_order[i];
             let s = &self.prs[pr];
@@ -166,6 +238,11 @@ impl AppState {
             }
             self.prs.remove(pr);
             self.cache_order.remove(i);
+            closed = true;
+        }
+        if closed {
+            self.sync_storage_active();
+            self.start_storage_cleanup(CleanupTrigger::PrClosed);
         }
     }
 

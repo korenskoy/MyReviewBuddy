@@ -1,7 +1,7 @@
 use std::{cell::Cell, rc::Rc};
 
 use gpui::{
-    point, size, App, Context, Modifiers, Render, ScrollDelta, ScrollHandle, ScrollWheelEvent,
+    point, size, App, Context, Modifiers, Render, ScrollDelta, ScrollHandle, ScrollEvent,
     TestAppContext, TouchPhase, VisualTestContext, Window,
 };
 
@@ -111,7 +111,7 @@ impl Render for Document {
 
 fn draw(window: &mut Window, app: &mut App) {
     window.refresh();
-    window.draw(app).clear();
+    window.draw(app).clear(app);
 }
 
 fn bounds(cx: &mut VisualTestContext, id: &'static str) -> gpui::Bounds<gpui::Pixels> {
@@ -201,10 +201,11 @@ fn wide_table_scrolls_without_widening_document_and_keeps_cell_clicks(cx: &mut T
     let viewport = bounds(cx, "wide-table");
     let link = bounds(cx, "cell-link");
     assert!(viewport.right() <= px(400.));
-    assert!(scroll.max_offset().width > px(300.));
+    assert!(scroll.max_offset().x > px(300.));
     assert!(link.left() > viewport.right());
 
-    cx.simulate_event(ScrollWheelEvent {
+    cx.simulate_event(ScrollEvent {
+        source: gpui::ScrollSource::Pointer,
         position: viewport.center(),
         delta: ScrollDelta::Pixels(point(px(-400.), px(0.))),
         modifiers: Modifiers::none(),

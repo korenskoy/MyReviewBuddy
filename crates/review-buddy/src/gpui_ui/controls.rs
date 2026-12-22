@@ -279,6 +279,7 @@ pub(crate) fn bind_keys(cx: &mut App) {
 pub(crate) fn edit_menu() -> Menu {
     Menu {
         name: t("Edit", "Правка").into(),
+        disabled: false,
         items: vec![
             MenuItem::os_action(t("Cut", "Вырезать"), Cut, OsAction::Cut),
             MenuItem::os_action(t("Copy", "Копировать"), Copy, OsAction::Copy),
@@ -686,7 +687,7 @@ impl Render for TextInput {
                         palette.selected,
                     ));
                 }
-                let _ = line.paint(origin, bounds.size.height, window, cx);
+                let _ = line.paint(origin, bounds.size.height, TextAlign::Left, None, window, cx);
                 if let Some((a, b)) = marked {
                     window.paint_quad(fill(
                         Bounds::new(
@@ -755,7 +756,7 @@ impl Render for TextInput {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|input, event: &MouseDownEvent, window, cx| {
-                    input.focus.focus(window);
+                    input.focus.focus(window, cx);
                     input.dragging = true;
                     input.move_to(input.hit(event.position), event.modifiers.shift);
                     cx.notify();

@@ -1,8 +1,8 @@
 use std::rc::Rc;
 
 use gpui::{
-    div, point, prelude::*, px, size, Bounds, ClipboardItem, Context, Entity, Modifiers,
-    MouseButton, Pixels, Point, Render, ScrollDelta, ScrollWheelEvent, SharedString, StyledText,
+    div, point, prelude::*, px, size, Bounds, ClipboardItem, Context, Entity, Focusable, Modifiers,
+    MouseButton, Pixels, Point, Render, ScrollDelta, ScrollEvent, SharedString, StyledText,
     TestAppContext, TouchPhase, VisualTestContext, Window,
 };
 use review_buddy_core::{
@@ -22,7 +22,7 @@ use crate::{
 };
 
 fn draw(cx: &mut VisualTestContext) {
-    cx.update(|window, app| window.draw(app).clear());
+    cx.update(|window, app| window.draw(app).clear(app));
     cx.run_until_parked();
 }
 
@@ -188,7 +188,7 @@ fn copy_does_not_cross_regions_prs_or_editor_focus(cx: &mut TestAppContext) {
     draw(cx);
     expect_copy(cx, "unchanged");
     let editor = view.read_with(cx, |view, _| view.editor.clone());
-    cx.update(|w, app| editor.read(app).focus(w, app));
+    cx.update(|w, app| w.focus(&editor.focus_handle(app), app));
     let command = if cfg!(target_os = "macos") {
         "cmd"
     } else {
@@ -270,7 +270,8 @@ fn drag_keeps_its_anchor_when_the_scroll_view_moves(cx: &mut TestAppContext) {
     cx.simulate_mouse_move(start, None, modifiers);
     cx.simulate_mouse_down(start, MouseButton::Left, modifiers);
     cx.simulate_mouse_move(end, MouseButton::Left, modifiers);
-    cx.simulate_event(ScrollWheelEvent {
+    cx.simulate_event(ScrollEvent {
+        source: gpui::ScrollSource::Pointer,
         position: end,
         delta: ScrollDelta::Pixels(point(px(0.), px(-200.))),
         modifiers,
@@ -633,7 +634,8 @@ fn pr_markdown_layout_selection_and_media_are_shared_between_surfaces(cx: &mut T
 fn scroll_pixels(cx: &mut VisualTestContext, position: Point<Pixels>, x: f32, y: f32) {
     let modifiers = Modifiers::none();
     cx.simulate_mouse_move(position, None, modifiers);
-    cx.simulate_event(ScrollWheelEvent {
+    cx.simulate_event(ScrollEvent {
+        source: gpui::ScrollSource::Pointer,
         position,
         delta: ScrollDelta::Pixels(point(px(x), px(y))),
         modifiers,

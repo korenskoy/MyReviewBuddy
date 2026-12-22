@@ -42,7 +42,7 @@ impl Render for ReviewHarness {
 
 fn draw(cx: &mut VisualTestContext) {
     cx.update(|window, app| {
-        window.draw(app).clear();
+        window.draw(app).clear(app);
     });
 }
 
@@ -210,18 +210,20 @@ fn adjacent_inline_threads_fit_at_both_widths_in_both_palettes(cx: &mut TestAppC
             .as_deref(),
         Some("https://example.test/review-comment")
     );
-    cx.update(|window, _| {
-        window.blur();
-        window.focus_next();
+    cx.update(|window, cx| {
+        window.blur(cx);
+        window.focus_next(cx);
     });
     draw(cx);
     let calls = demo.calls();
+    cx.simulate_keystrokes("enter");
     cx.simulate_event(KeyUpEvent {
         keystroke: Keystroke::parse("enter").unwrap(),
     });
     draw(cx);
     assert!(cx.debug_bounds("resolved-Hide-T0").is_some());
     assert_eq!(demo.calls(), calls);
+    cx.simulate_keystrokes("space");
     cx.simulate_event(KeyUpEvent {
         keystroke: Keystroke::parse("space").unwrap(),
     });

@@ -56,7 +56,7 @@ impl OpenChoice {
                     }
                 }
             });
-            window.focus(&input.focus_handle(cx));
+            window.focus(&input.focus_handle(cx), cx);
             (input, events)
         });
         Self {
@@ -293,7 +293,7 @@ pub(in crate::gpui_ui) fn select<T: Clone + PartialEq + 'static>(
             }
             view.close();
             if model_menu || compact {
-                window.focus(&focus);
+                window.focus(&focus, cx);
             }
             if let Some(option) = option {
                 change(root, option.value.clone(), cx);
@@ -380,7 +380,7 @@ pub(in crate::gpui_ui) fn select<T: Clone + PartialEq + 'static>(
                 }
                 view.open_choice = Some(open);
                 if let Some(on_open) = on_open {
-                    window.focus(&focus);
+                    window.focus(&focus, cx);
                     on_open(root);
                 }
             }
@@ -437,7 +437,7 @@ pub(in crate::gpui_ui) fn select<T: Clone + PartialEq + 'static>(
                         move |root, _, window, cx| {
                             access(root).close();
                             if model_menu || compact {
-                                window.focus(&focus);
+                                window.focus(&focus, cx);
                             }
                             change(root, value.clone(), cx);
                             cx.notify();
@@ -500,7 +500,7 @@ pub(in crate::gpui_ui) fn select<T: Clone + PartialEq + 'static>(
                 }))
                 .capture_action(cx.listener(move |root, _: &Dismiss, window, cx| {
                     access(root).close();
-                    window.focus(&dismiss_focus);
+                    window.focus(&dismiss_focus, cx);
                     cx.stop_propagation();
                     cx.notify();
                 }))
@@ -560,7 +560,7 @@ pub(in crate::gpui_ui) fn select<T: Clone + PartialEq + 'static>(
             if key == "escape" && same {
                 view.close();
                 if model_menu {
-                    window.focus(&focus);
+                    window.focus(&focus, cx);
                 }
             } else if key == "space" && same && model_menu {
                 return; // Space belongs to the filter field.
@@ -604,7 +604,7 @@ pub(in crate::gpui_ui) fn select<T: Clone + PartialEq + 'static>(
             } else if matches!(key, "tab") && same {
                 view.close();
                 if model_menu {
-                    window.focus(&focus);
+                    window.focus(&focus, cx);
                 }
                 cx.notify();
                 return;

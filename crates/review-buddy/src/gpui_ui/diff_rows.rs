@@ -111,7 +111,7 @@ fn pointer_down(
     };
     if select(root, target, side, shift, byte, false) {
         if let Some(focus) = &root.files.diff_focus {
-            window.focus(focus);
+            window.focus(focus, cx);
         }
         cx.notify();
     }
@@ -909,8 +909,8 @@ fn code_lane(
         },
         move |b, _, window, cx| {
             let origin = point(b.left() - pan, b.top());
-            let _ = paint.paint_background(origin, height, window, cx);
-            let _ = paint.paint(origin, height, window, cx);
+            let _ = paint.paint_background(origin, height, gpui::TextAlign::Left, None, window, cx);
+            let _ = paint.paint(origin, height, gpui::TextAlign::Left, None, window, cx);
         },
     )
     .size_full();

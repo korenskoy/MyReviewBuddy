@@ -77,7 +77,7 @@ fn avatars_keep_their_size_on_failure_and_reuse_successful_downloads(app: &mut g
     let draw = |cx: &mut VisualTestContext| {
         cx.update(|window, app| {
             window.refresh();
-            window.draw(app).clear();
+            window.draw(app).clear(app);
         });
         cx.run_until_parked();
     };
@@ -160,7 +160,7 @@ fn renders_a_batch_of_24_images_and_reads_each_only_once(app: &mut gpui::TestApp
     let draw = |cx: &mut gpui::VisualTestContext| {
         cx.update(|window, app| {
             window.refresh();
-            window.draw(app).clear();
+            window.draw(app).clear(app);
         });
         cx.run_until_parked();
     };

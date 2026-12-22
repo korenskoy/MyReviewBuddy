@@ -554,7 +554,7 @@ pub(crate) fn render(
         .get_or_insert_with(|| cx.focus_handle().tab_stop(true))
         .clone();
     if store.wants_focus {
-        window.focus(&focus);
+        window.focus(&focus, cx);
         store.wants_focus = false;
     }
     let tree = super::files_tree::render(
@@ -608,7 +608,7 @@ pub(crate) fn render(
             }
         });
         let list_state = view.diff_list.clone();
-        let scroll = cx.listener(|root, event: &gpui::ScrollWheelEvent, window, cx| {
+        let scroll = cx.listener(|root, event: &gpui::ScrollEvent, window, cx| {
             let v = &mut root.files;
             let delta = event.delta.pixel_delta(v.height);
             let horizontal = delta.x.abs() > delta.y.abs() || event.modifiers.shift;
@@ -642,7 +642,7 @@ pub(crate) fn render(
                         track((), window, cx);
                         let viewport = list_state.viewport_bounds();
                         window.on_mouse_event(
-                            move |event: &gpui::ScrollWheelEvent, phase, window, cx| {
+                            move |event: &gpui::ScrollEvent, phase, window, cx| {
                                 if phase == DispatchPhase::Capture
                                     && viewport.contains(&event.position)
                                 {

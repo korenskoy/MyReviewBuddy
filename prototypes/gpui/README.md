@@ -16,7 +16,7 @@ cargo run --locked --release --manifest-path prototypes/gpui/Cargo.toml -- --las
 - Tab and Shift-Tab move focus. In the file list, use ↑/↓, Page Up/Down, or Home/End. In the diff, Home/End reach the first/last row.
 - Activate Unified or Split with Return/Space. In the diff, use ←/→ or horizontal trackpad scrolling to pan code while keeping the line numbers fixed.
 
-The source uses the official [Zed GPUI 0.2.2 crate](https://docs.rs/crate/gpui/0.2.2). The crate's `runtime_shaders` feature compiles its Metal shaders at runtime. The default build-time shader compiler was unavailable to the build subprocess on this Mac, even though `xcrun metal --version` worked outside the sandbox. No Xcode or system settings were changed.
+The source uses the official [Zed GPUI 0.3.0 crate](https://docs.rs/crate/gpui/0.3.0). The `gpui_platform` crate’s `runtime_shaders` feature compiles its Metal shaders at runtime. The default build-time shader compiler was unavailable to the build subprocess on this Mac, even though `xcrun metal --version` worked outside the sandbox. No Xcode or system settings were changed.
 
 ## Reproduce the checks
 

@@ -291,7 +291,7 @@ mod tests {
     fn draw(cx: &mut VisualTestContext) {
         cx.update(|window, app| {
             window.refresh();
-            window.draw(app).clear();
+            window.draw(app).clear(app);
         });
     }
 

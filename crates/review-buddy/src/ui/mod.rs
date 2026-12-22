@@ -105,6 +105,7 @@ impl ReviewBuddyApp {
             if let Some(r) = arg("--open").and_then(|u| PRRef::parse(&u)) {
                 state.open(r);
             }
+            crate::storage::start_on_launch(&mut state);
         }
         // `--snapshot <path>`: save a PNG of the window after it settles, then quit (for checks).
         let snapshot = arg("--snapshot").map(snapshot::Snapshot::new);

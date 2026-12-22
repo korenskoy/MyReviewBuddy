@@ -30,8 +30,8 @@ impl FontLimit {
         match self {
             Self::Family => t("The saved face is unavailable. Showing the system monospace face.", "Сохранённая гарнитура недоступна. Используется системная моноширинная гарнитура."),
             Self::Style => t("The saved style is unavailable. Showing the default style.", "Сохранённое начертание недоступно. Используется начертание по умолчанию."),
-            Self::Variation => t("GPUI 0.2.2 cannot select a named variable instance. Showing the default style.", "GPUI 0.2.2 не может выбрать именованное начертание вариативного шрифта. Используется начертание по умолчанию."),
-            Self::Traits => t("GPUI 0.2.2 cannot identify this style by weight and slant alone. Showing the default style.", "GPUI 0.2.2 не может определить начертание по толщине и наклону. Используется начертание по умолчанию."),
+            Self::Variation => t("GPUI cannot select a named variable instance. Showing the default style.", "GPUI не может выбрать именованное начертание вариативного шрифта. Используется начертание по умолчанию."),
+            Self::Traits => t("GPUI cannot identify this style by weight and slant alone. Showing the default style.", "GPUI не может определить начертание по толщине и наклону. Используется начертание по умолчанию."),
         }
     }
 }

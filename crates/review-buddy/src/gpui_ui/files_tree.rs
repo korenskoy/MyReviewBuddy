@@ -54,9 +54,9 @@ impl FileTreeView {
         self.focus.as_ref().is_some_and(|f| f.is_focused(window))
     }
 
-    pub fn focus_search(&self, window: &mut Window, cx: &Context<ReviewBuddyWindow>) {
+    pub fn focus_search(&self, window: &mut Window, cx: &mut Context<ReviewBuddyWindow>) {
         if let Some(search) = &self.search {
-            window.focus(&search.read(cx).focus_handle(cx));
+            window.focus(&search.read(cx).focus_handle(cx), cx);
         }
     }
 
@@ -206,7 +206,7 @@ pub(super) fn render(
                     }
                     TextInputEvent::Submit => {
                         if let Some(focus) = &root.files.tree.focus {
-                            window.focus(focus);
+                            window.focus(focus, cx);
                         }
                         key(root, "home");
                     }
@@ -234,7 +234,7 @@ pub(super) fn render(
             range.map(|ix| row(root, ix, p, cx)).collect()
         }),
     )
-    .track_scroll(view.scroll.clone())
+    .track_scroll(&view.scroll)
     .size_full();
     let owner_select = owner_select(&mut view.owner_select, store, width, p, cx);
     let file = store
@@ -401,7 +401,7 @@ fn row(
                 }
                 tree.dirty = true;
                 if let Some(focus) = &tree.focus {
-                    window.focus(focus);
+                    window.focus(focus, cx);
                 }
                 cx.notify();
             }));
@@ -490,7 +490,7 @@ fn row(
                 return;
             };
             if let Some(focus) = &root.files.tree.focus {
-                window.focus(focus);
+                window.focus(focus, cx);
             }
             if let Some(store) = root.state.current_pr_mut() {
                 root.files.jump(store, file);
@@ -616,7 +616,7 @@ fn scrollbar(handle: &UniformListScrollHandle, p: Palette) -> impl IntoElement {
     let jump = |scroll: &gpui::ScrollHandle, y: Pixels, w: &mut Window| {
         let bounds = scroll.bounds();
         let f = ((y - bounds.top()) / bounds.size.height.max(px(1.))).clamp(0., 1.);
-        scroll.set_offset(point(px(0.), -scroll.max_offset().height * f));
+        scroll.set_offset(point(px(0.), -scroll.max_offset().y * f));
         w.refresh();
     };
     let paint = scroll.clone();
@@ -637,7 +637,7 @@ fn scrollbar(handle: &UniformListScrollHandle, p: Palette) -> impl IntoElement {
             canvas(
                 |_, _, _| {},
                 move |bounds, _, w, _| {
-                    let limit = paint.max_offset().height;
+                    let limit = paint.max_offset().y;
                     if limit <= px(0.) {
                         return;
                     }

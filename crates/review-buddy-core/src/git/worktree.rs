@@ -11,7 +11,7 @@ use crate::git::process::{CommandRunning, ProcessResult, ProcessRunner, ToolLoca
 use crate::github::client::GHTokenProvider;
 use crate::models::{Date, PRDetail};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Worktree {
@@ -74,6 +74,19 @@ impl From<std::io::Error> for WorktreeError {
 
 pub type Result<T> = std::result::Result<T, WorktreeError>;
 
+/// Result of [`WorktreeManager::remove_if_clean_checked`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RemoveOutcome {
+    Removed,
+    Dirty,
+    /// A Git safety check could not confirm the checkout is disposable.
+    Unsafe,
+    /// Commits in the checkout are not in the fetched PR head.
+    LocalCommits,
+    /// The checkout became active while it was being checked.
+    Active,
+}
+
 /// Builds the remote URL for `owner/repo`.
 pub type RemoteUrlFn = Box<dyn Fn(&str) -> String + Send + Sync>;
 
@@ -85,6 +98,9 @@ pub struct WorktreeManager {
     remote_url: RemoteUrlFn,
     credential_args: Vec<String>,
     auth: Option<Arc<GHTokenProvider>>,
+    /// Serializes worktree/repository preparation with destructive cleanup.
+    /// UI code never takes this lock.
+    mutation: Mutex<()>,
 }
 
 fn path_str(p: &Path) -> String {
@@ -126,7 +142,27 @@ impl WorktreeManager {
             Some(gh) => args!["-c", "credential.helper=", "-c", format!("credential.helper=!{gh} auth git-credential")],
             None => Vec::new(),
         };
-        Ok(WorktreeManager { root: root.into(), runner, git, remote_url, credential_args, auth: None })
+        Ok(WorktreeManager {
+            root: root.into(),
+            runner,
+            git,
+            remote_url,
+            credential_args,
+            auth: None,
+            mutation: Mutex::new(()),
+        })
+    }
+
+    fn mutation_guard(&self) -> MutexGuard<'_, ()> {
+        self.mutation.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
+    /// Runs `work` while holding the preparation/cleanup mutex. Used by cleanup
+    /// so its final activity check and deletion are atomic with respect to
+    /// `ensure_worktree`, `fetch_pr` and other destructive operations.
+    pub(crate) fn with_mutation<T>(&self, work: impl FnOnce() -> T) -> T {
+        let _guard = self.mutation_guard();
+        work()
     }
 
     pub fn with_github_auth(mut self, auth: Arc<GHTokenProvider>) -> Self {
@@ -176,6 +212,16 @@ impl WorktreeManager {
         &self.root
     }
 
+    /// Path of an app-managed worktree for `name_with_owner` / PR number.
+    /// Invalid repository slugs yield `None`, never a parent directory.
+    pub fn managed_worktree_dir(&self, name_with_owner: &str, number: u64) -> Option<PathBuf> {
+        super::storage::managed_worktree_path(&self.root, name_with_owner, number)
+    }
+
+    pub(crate) fn run_git_unchecked(&self, args: Vec<String>) -> Result<ProcessResult> {
+        self.run(args)
+    }
+
     fn run(&self, args: Vec<String>) -> Result<ProcessResult> {
         self.runner.run(&self.git, &args, None, None, None).map_err(WorktreeError::Command)
     }
@@ -192,6 +238,10 @@ impl WorktreeManager {
 
     /// Returns the git dir to use, cloning a managed bare repo if needed.
     pub fn ensure_repo(&self, name_with_owner: &str, local_clone: Option<&Path>) -> Result<PathBuf> {
+        self.with_mutation(|| self.ensure_repo_unlocked(name_with_owner, local_clone))
+    }
+
+    fn ensure_repo_unlocked(&self, name_with_owner: &str, local_clone: Option<&Path>) -> Result<PathBuf> {
         if let Some(clone) = local_clone {
             let r = self.run(args!["-C", path_str(clone), "rev-parse", "--absolute-git-dir"])?;
             if r.status != 0 {
@@ -216,27 +266,37 @@ impl WorktreeManager {
         }
         args.extend(args!["--", (self.remote_url)(name_with_owner), path_str(&dir)]);
         self.remote_command(name_with_owner, "clone", args, pat.as_deref())?;
+        self.record_repo_provenance(&dir, name_with_owner)
+            .map_err(WorktreeError::Command)?;
         Ok(dir)
     }
 
-    fn worktree_path(&self, repo_dir: &Path, pr: &PRDetail, is_managed: bool) -> PathBuf {
+    fn worktree_path(&self, repo_dir: &Path, pr: &PRDetail, is_managed: bool) -> Result<PathBuf> {
         let r = &pr.pr_ref;
         if is_managed {
-            return self.root.join("worktrees").join(&r.owner).join(&r.repo).join(format!("pr-{}", r.number));
+            return self
+                .managed_worktree_dir(&r.name_with_owner(), r.number)
+                .ok_or_else(|| WorktreeError::Command(
+                    "Expected a GitHub repository name in owner/repo form.".into(),
+                ));
         }
-        repo_dir.join("review-buddy-worktrees").join(format!("pr-{}", r.number))
+        Ok(repo_dir.join("review-buddy-worktrees").join(format!("pr-{}", r.number)))
     }
 
     // MARK: Worktrees
 
     /// Fetches the PR head and base and creates (or updates) its worktree.
     pub fn ensure_worktree(&self, pr: &PRDetail, local_clone: Option<&Path>) -> Result<Worktree> {
-        let repo_dir = self.ensure_repo(&pr.pr_ref.name_with_owner(), local_clone)?;
+        self.with_mutation(|| self.ensure_worktree_unlocked(pr, local_clone))
+    }
+
+    fn ensure_worktree_unlocked(&self, pr: &PRDetail, local_clone: Option<&Path>) -> Result<Worktree> {
+        let repo_dir = self.ensure_repo_unlocked(&pr.pr_ref.name_with_owner(), local_clone)?;
         let n = pr.pr_ref.number;
         // Not `refs/review-buddy/pr-N`: that would make the branch name `review-buddy/pr-N` ambiguous.
         let head_ref = format!("refs/review-buddy/head-{n}");
-        self.fetch_pr(&repo_dir, pr)?;
-        let path = self.worktree_path(&repo_dir, pr, local_clone.is_none());
+        self.fetch_pr_unlocked(&repo_dir, pr)?;
+        let path = self.worktree_path(&repo_dir, pr, local_clone.is_none())?;
         let branch = format!("review-buddy/pr-{n}");
         let wt = Worktree {
             path: path.clone(),
@@ -275,8 +335,12 @@ impl WorktreeManager {
 
     /// The PR's worktree if one already exists; never clones or fetches.
     pub fn ensure_existing_worktree(&self, pr: &PRDetail, local_clone: Option<&Path>) -> Result<Option<Worktree>> {
+        self.with_mutation(|| self.ensure_existing_worktree_unlocked(pr, local_clone))
+    }
+
+    fn ensure_existing_worktree_unlocked(&self, pr: &PRDetail, local_clone: Option<&Path>) -> Result<Option<Worktree>> {
         let repo_dir = match local_clone {
-            Some(_) => self.ensure_repo(&pr.pr_ref.name_with_owner(), local_clone)?,
+            Some(_) => self.ensure_repo_unlocked(&pr.pr_ref.name_with_owner(), local_clone)?,
             None => {
                 let dir = self.managed_repo_dir(&pr.pr_ref.name_with_owner());
                 if !dir.join("HEAD").exists() {
@@ -285,7 +349,7 @@ impl WorktreeManager {
                 dir
             }
         };
-        let path = self.worktree_path(&repo_dir, pr, local_clone.is_none());
+        let path = self.worktree_path(&repo_dir, pr, local_clone.is_none())?;
         if !path.join(".git").exists() {
             return Ok(None);
         }
@@ -302,6 +366,10 @@ impl WorktreeManager {
     /// GitHub updates `refs/pull/N/head` asynchronously, so right after a push it can still
     /// point at the old commit. Falls back to the pull ref when the branch is gone.
     pub fn fetch_pr(&self, repo_dir: &Path, pr: &PRDetail) -> Result<()> {
+        self.with_mutation(|| self.fetch_pr_unlocked(repo_dir, pr))
+    }
+
+    fn fetch_pr_unlocked(&self, repo_dir: &Path, pr: &PRDetail) -> Result<()> {
         let n = pr.pr_ref.number;
         let nwo = pr.pr_ref.name_with_owner();
         let pat = self.pat();
@@ -479,32 +547,68 @@ impl WorktreeManager {
 
     /// Delete only a disposable checkout. A failed check is never permission to remove it.
     pub fn remove_if_clean(&self, wt: &Worktree, pr_head: &str) -> Result<()> {
+        self.with_mutation(|| self.remove_if_clean_checked_unlocked(wt, pr_head))
+            .map(|_| ())
+    }
+
+    /// Like [`remove_if_clean`](Self::remove_if_clean), but reports why a checkout was kept.
+    pub fn remove_if_clean_checked(&self, wt: &Worktree, pr_head: &str) -> Result<RemoveOutcome> {
+        self.with_mutation(|| self.remove_if_clean_checked_unlocked(wt, pr_head))
+    }
+
+    fn remove_if_clean_checked_unlocked(&self, wt: &Worktree, pr_head: &str) -> Result<RemoveOutcome> {
+        self.remove_if_clean_checked_guarded_unlocked(wt, pr_head, &|| true)
+    }
+
+    /// Runs the same checks, then asks `still_allowed` once more immediately before
+    /// `git worktree remove`. Returning `false` keeps the checkout (`RemoveOutcome::Active`).
+    pub fn remove_if_clean_checked_guarded(
+        &self,
+        wt: &Worktree,
+        pr_head: &str,
+        still_allowed: &dyn Fn() -> bool,
+    ) -> Result<RemoveOutcome> {
+        self.with_mutation(|| self.remove_if_clean_checked_guarded_unlocked(wt, pr_head, still_allowed))
+    }
+
+    pub(crate) fn remove_if_clean_checked_guarded_unlocked(
+        &self,
+        wt: &Worktree,
+        pr_head: &str,
+        still_allowed: &dyn Fn() -> bool,
+    ) -> Result<RemoveOutcome> {
         let path = path_str(&wt.path);
         let status = self.check(args![
             "-C", &path, "-c", "core.fsmonitor=false", "status", "--porcelain=v1",
             "--untracked-files=all", "--ignored=matching", "--ignore-submodules=none"
         ])?;
-        if !status.stdout.is_empty() || !status.stderr.is_empty() {
-            return Ok(());
+        if !status.stdout.is_empty() {
+            return Ok(RemoveOutcome::Dirty);
+        }
+        if !status.stderr.is_empty() {
+            return Ok(RemoveOutcome::Unsafe);
         }
         let index = self.check(args!["-C", &path, "ls-files", "-v", "-z"])?;
         // Git status can hide edits to paths marked skip-worktree or assume-unchanged.
         if !index.stderr.is_empty() || index.stdout.split(|&b| b == 0).filter_map(|e| e.first())
             .any(|b| *b == b'S' || b.is_ascii_lowercase())
         {
-            return Ok(());
+            return Ok(RemoveOutcome::Unsafe);
         }
         let head = self.head_sha(wt)?;
         let ancestor = self.run(args!["--no-replace-objects", "-C", &path, "merge-base", "--is-ancestor", &head, pr_head])?;
         if ancestor.status == 1 {
-            return Ok(());
+            return Ok(RemoveOutcome::LocalCommits);
         }
         if ancestor.status != 0 {
             return Err(WorktreeError::Command(ancestor.stderr_string()));
         }
+        if !still_allowed() {
+            return Ok(RemoveOutcome::Active);
+        }
         self.check(args!["-c", "core.fsmonitor=false", "-c", "status.showUntrackedFiles=all",
             "--git-dir", path_str(&wt.repo_dir), "worktree", "remove", &path])?;
-        Ok(())
+        Ok(RemoveOutcome::Removed)
     }
 
     // MARK: Content

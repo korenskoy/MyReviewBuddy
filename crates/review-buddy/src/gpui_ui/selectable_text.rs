@@ -119,13 +119,6 @@ struct Scope {
     frame: Rc<Frame>,
 }
 
-impl IntoElement for Scope {
-    type Element = Self;
-    fn into_element(self) -> Self {
-        self
-    }
-}
-
 impl Element for Scope {
     type RequestLayoutState = ();
     type PrepaintState = Rc<RefCell<State>>;
@@ -259,7 +252,7 @@ fn mouse_events(window: &mut Window, state: &Rc<RefCell<State>>, frame: &Rc<Fram
                 .map(|i| (hit.start, i, hit.links[i].1.clone())),
             moved: false,
         });
-        window.focus(&state.focus);
+        window.focus(&state.focus, cx);
         window.prevent_default();
         cx.stop_propagation();
         window.refresh();
@@ -420,13 +413,6 @@ struct Part {
     links: Rc<[Link]>,
     frame: Rc<Frame>,
     color: Hsla,
-}
-
-impl IntoElement for Part {
-    type Element = Self;
-    fn into_element(self) -> Self {
-        self
-    }
 }
 
 impl Element for Part {

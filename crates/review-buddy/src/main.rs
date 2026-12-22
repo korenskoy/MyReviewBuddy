@@ -12,6 +12,7 @@ mod pr_store;
 mod pr_store_ai;
 mod rt;
 mod services;
+mod storage;
 #[cfg(feature = "egui-ui")]
 mod theme;
 #[cfg(feature = "egui-ui")]

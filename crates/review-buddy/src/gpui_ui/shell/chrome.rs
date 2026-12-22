@@ -217,7 +217,7 @@ impl ReviewBuddyWindow {
                         .on_click(cx.listener(|root, _, w, cx| {
                             root.ai.close_pre_review();
                             root.state.ui.show_submit_review = !root.state.ui.show_submit_review;
-                            w.focus(&root.focus);
+                            w.focus(&root.focus, cx);
                             cx.notify();
                         })),
                     )

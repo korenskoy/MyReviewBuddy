@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex};
 use review_buddy_core::ai::{self, Cancellation, Model, OutputSink, Provider, ProviderAdapter, RunRequest};
 use review_buddy_core::claude::session::{ClaudeConfig, ClaudeError, ClaudeOneShotRunning, ClaudeSessionApi, SessionOutput};
 use review_buddy_core::claude::stream_events::{ClaudeEvent, ClaudeResult, ContentBlock};
+use review_buddy_core::git::storage::{StorageCleanupOptions, StorageCleanupReport};
 use review_buddy_core::git::worktree::{CommitInfo, Worktree};
 use review_buddy_core::github::client::{GitHubAPI, GitHubError, GitHubResult, MergeResult};
 use review_buddy_core::persistence::{AppSettings, LocalStore};
@@ -208,6 +209,14 @@ impl WorktreeProviding for FakeWorktrees {
             self.record("remove");
         }
         Ok(())
+    }
+    fn clean_up_storage(
+        &self,
+        _options: &StorageCleanupOptions,
+        _is_active: &(dyn Fn(&Path) -> bool + Sync),
+    ) -> GitResult<StorageCleanupReport> {
+        self.record("cleanUpStorage");
+        Ok(StorageCleanupReport::default())
     }
 }
 

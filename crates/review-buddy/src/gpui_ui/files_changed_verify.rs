@@ -10,7 +10,7 @@ use crate::pr_store::{OwnerFilter, OwnerLookup};
 
 fn draw(window: &mut Window, cx: &mut App) {
     window.refresh();
-    window.draw(cx).clear();
+    window.draw(cx).clear(cx);
 }
 
 #[allow(dead_code)]
@@ -86,7 +86,8 @@ pub(crate) fn window(root: &Entity<ReviewBuddyWindow>, window: &mut Window, cx: 
             .anchor(),
         anchor
     );
-    window.focus(root.read(cx).files.diff_focus.as_ref().unwrap());
+    let focus = root.read(cx).files.diff_focus.clone().unwrap();
+    window.focus(&focus, cx);
     draw(window, cx);
     assert!(window.dispatch_keystroke(Keystroke::parse("s").unwrap(), cx));
     draw(window, cx);

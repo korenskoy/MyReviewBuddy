@@ -5,7 +5,7 @@ use std::{
 
 use gpui::{
     div, prelude::*, px, transparent_black, AnyElement, ClipboardItem, Context, Div, Entity,
-    FontWeight, PromptLevel, SharedString, Stateful, Subscription, Window,
+    Focusable, FontWeight, PromptLevel, SharedString, Stateful, Subscription, Window,
 };
 use review_buddy_core::{
     diff::layout::{InlineBlockKind, InlineBlockRef},
@@ -602,7 +602,7 @@ fn composer(
                 active_store(&mut root.state, &pr).and_then(|store| store.composers.get_mut(&id))
             {
                 c.wants_focus = false;
-                focus.read(cx).focus(window, cx);
+                window.focus(&focus.focus_handle(cx), cx);
             }
         });
     }
@@ -871,7 +871,7 @@ pub(crate) fn render(
         let editor = slot.editor.clone();
         cx.defer_in(window, move |root, window, cx| {
             if root.state.ui.show_submit_review {
-                editor.read(cx).focus(window, cx);
+                window.focus(&editor.focus_handle(cx), cx);
             }
         });
     }

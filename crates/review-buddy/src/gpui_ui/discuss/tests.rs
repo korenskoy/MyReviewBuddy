@@ -44,7 +44,7 @@ impl Render for Pane {
 fn draw(cx: &mut VisualTestContext) {
     cx.update(|w, app| {
         w.refresh();
-        w.draw(app).clear();
+        w.draw(app).clear(app);
     });
     cx.run_until_parked();
 }

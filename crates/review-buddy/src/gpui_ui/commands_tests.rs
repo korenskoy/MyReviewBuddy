@@ -75,7 +75,7 @@ fn setup(cx: &mut TestAppContext) -> (Harness, Entity<TestView>, &mut VisualTest
         let (_, unused_jobs) = crate::rt::Spawner::inline();
         let root = cx.new(|cx| Root::new(app, unused_jobs, idle, false, window, cx));
         let other_input = cx.new(|cx| TextInput::new("", "Other input", cx));
-        window.focus(&other_input.focus_handle(cx));
+        window.focus(&other_input.focus_handle(cx), cx);
         let other_events = cx.subscribe(&other_input, |_, _, event, cx| {
             if matches!(event, TextInputEvent::Submit) {
                 cx.global_mut::<Delivery>().0.push("Other input");
@@ -95,7 +95,7 @@ fn setup(cx: &mut TestAppContext) -> (Harness, Entity<TestView>, &mut VisualTest
 }
 
 fn draw(cx: &mut VisualTestContext) {
-    cx.update(|window, app| window.draw(app).clear());
+    cx.update(|window, app| window.draw(app).clear(app));
 }
 
 #[gpui::test]

@@ -35,7 +35,7 @@ pub const SEARCH: &str = "query($q: String!) {
   search(query: $q, type: ISSUE, first: 50) {
     nodes {
       ... on PullRequest {
-        number title isDraft updatedAt additions deletions reviewDecision
+        number title headRefName isDraft updatedAt additions deletions reviewDecision
         repository { name owner { login } }
         author { login avatarUrl }
         comments { totalCount }
@@ -271,6 +271,7 @@ pub(crate) struct RollupCommitNode {
 pub(crate) struct SearchNode {
     pub number: Option<u64>,
     pub title: Option<String>,
+    pub head_ref_name: Option<String>,
     pub is_draft: Option<bool>,
     pub updated_at: Option<Date>,
     pub additions: Option<i64>,
@@ -312,6 +313,7 @@ impl SearchNode {
         Some(PRSummary {
             pr_ref: PRRef::new(repo.owner.login.clone(), repo.name.clone(), number),
             title,
+            head_ref_name: self.head_ref_name.clone(),
             author: login(&self.author),
             author_avatar_url: avatar(&self.author),
             updated_at: self.updated_at.unwrap_or_else(distant_past),

@@ -200,6 +200,7 @@ impl GitHubAPI for DemoGitHub {
         Ok(vec![PRSummary {
             pr_ref: d.pr_ref.clone(),
             title: d.title.clone(),
+            head_ref_name: Some(d.head_ref_name.clone()),
             author: d.author.clone(),
             author_avatar_url: None,
             updated_at: Utc::now(),

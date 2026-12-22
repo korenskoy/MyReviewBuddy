@@ -1,6 +1,6 @@
 use gpui::{
     point, px, size, Entity, KeyUpEvent, Keystroke, Modifiers, MouseButton, Pixels, Point,
-    ScrollDelta, ScrollWheelEvent, TestAppContext, VisualTestContext,
+    ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext,
 };
 use review_buddy_core::{
     diff::layout::{DiffViewMode, RowKind},
@@ -16,7 +16,7 @@ use crate::{demo::DemoGitHub, rt::Spawner, services::Services};
 fn draw(cx: &mut VisualTestContext) {
     cx.update(|window, app| {
         window.refresh();
-        window.draw(app).clear();
+        window.draw(app).clear(app);
     });
 }
 
@@ -100,7 +100,8 @@ fn current_file_header_stays_clickable_and_is_pushed_up_by_the_next_file(cx: &mu
     cx.simulate_resize(size(px(1000.), px(720.)));
     let wheel = |cx: &mut VisualTestContext, position, dy| {
         cx.simulate_mouse_move(position, None, Modifiers::none());
-        cx.simulate_event(ScrollWheelEvent {
+        cx.simulate_event(ScrollEvent {
+            source: gpui::ScrollSource::Pointer,
             position,
             delta: ScrollDelta::Pixels(point(px(0.), px(dy))),
             modifiers: Modifiers::none(),
@@ -172,15 +173,16 @@ fn current_file_header_stays_clickable_and_is_pushed_up_by_the_next_file(cx: &mu
         assert_eq!(cx.debug_bounds("diff-file-header-1").unwrap().top(), viewport.top());
     }
 
-    let click = |cx: &mut VisualTestContext, selector| {
-        let at = cx.debug_bounds(selector).unwrap().center();
+    let click = |cx: &mut VisualTestContext, at| {
         cx.simulate_mouse_move(at, None, Modifiers::none());
         cx.simulate_click(at, Modifiers::none());
         draw(cx);
     };
-    click(cx, "copy-path");
+    let copy = cx.debug_bounds("copy-path").unwrap().center();
+    click(cx, copy);
     assert_eq!(cx.read_from_clipboard().unwrap().text().as_deref(), Some(second_path.as_str()));
-    click(cx, "view-file");
+    let viewed = cx.debug_bounds("view-file").unwrap().center();
+    click(cx, viewed);
     root.read_with(cx, |root, _| {
         let store = root.state.current_pr().unwrap();
         assert!(store.is_viewed(1));
@@ -193,7 +195,8 @@ fn current_file_header_stays_clickable_and_is_pushed_up_by_the_next_file(cx: &mu
         cx.notify();
     });
     draw(cx);
-    click(cx, "view-file");
+    assert!(cx.debug_bounds("view-file").is_none());
+    click(cx, viewed);
     root.read_with(cx, |root, _| {
         assert_eq!(root.files.rows.len(), 0);
         assert_eq!(root.state.current_pr().unwrap().viewed_count(), 1);
@@ -520,7 +523,8 @@ fn selection_actions_follow_the_visible_endpoint(cx: &mut TestAppContext) {
     let lane = cx
         .debug_bounds("code-Sources/Module0/Feature0/File0.ts-Right-11")
         .unwrap();
-    cx.simulate_event(ScrollWheelEvent {
+    cx.simulate_event(ScrollEvent {
+        source: gpui::ScrollSource::Pointer,
         position: lane.center(),
         delta: ScrollDelta::Pixels(point(px(-40.), px(0.))),
         ..Default::default()

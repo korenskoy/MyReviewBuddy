@@ -328,6 +328,9 @@ pub struct PRSummary {
     #[serde(rename = "ref")]
     pub pr_ref: PRRef,
     pub title: String,
+    /// Source branch from the inbox search query; older cached/partial responses omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_ref_name: Option<String>,
     pub author: String,
     #[serde(rename = "authorAvatarURL", default, skip_serializing_if = "Option::is_none")]
     pub author_avatar_url: Option<String>,

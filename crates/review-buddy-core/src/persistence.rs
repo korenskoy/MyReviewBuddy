@@ -4,6 +4,10 @@
 
 use crate::ai::{Action, Profile, ProfileChoice, SavedProfile};
 use crate::diff::layout::DiffViewMode;
+use crate::git::storage::{
+    DEFAULT_STORAGE_REPO_LIMIT_BYTES, DEFAULT_STORAGE_RETENTION_DAYS, MAX_STORAGE_REPO_LIMIT_BYTES,
+    MAX_STORAGE_RETENTION_DAYS, MIN_STORAGE_REPO_LIMIT_BYTES, MIN_STORAGE_RETENTION_DAYS,
+};
 use crate::highlight::theme::{ImportedTheme, ThemeChoice, MAX_IMPORTED_THEMES};
 use crate::language::{AiResponseLanguage, InterfaceLanguage, Language};
 use crate::models::{AISummary, CodeAnchor, DiscussThread, FixRequest, FixStatus, PRRef, PreReviewResult, ReviewEvent, ReviewRevision};
@@ -62,6 +66,12 @@ pub struct AppSettings {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub imported_diff_themes: Vec<ImportedTheme>,
     pub hide_whitespace: bool,
+    /// Remove expired managed checkouts in the background.
+    pub storage_auto_cleanup: bool,
+    /// Days an unused managed checkout is kept before automatic cleanup.
+    pub storage_retention_days: u32,
+    /// Size limit for the managed `repos/` cache.
+    pub storage_repo_limit_bytes: u64,
 }
 
 impl Default for AppSettings {
@@ -88,6 +98,9 @@ impl Default for AppSettings {
             diff_theme: ThemeChoice::Default,
             imported_diff_themes: Vec::new(),
             hide_whitespace: false,
+            storage_auto_cleanup: true,
+            storage_retention_days: DEFAULT_STORAGE_RETENTION_DAYS,
+            storage_repo_limit_bytes: DEFAULT_STORAGE_REPO_LIMIT_BYTES,
         }
     }
 }
@@ -184,6 +197,15 @@ impl AppSettings {
             imported_diff_themes: field::<Vec<ImportedTheme>>(obj, "importedDiffThemes", Vec::new())
                 .into_iter().take(MAX_IMPORTED_THEMES).collect(),
             hide_whitespace: field(obj, "hideWhitespace", d.hide_whitespace),
+            storage_auto_cleanup: field(obj, "storageAutoCleanup", d.storage_auto_cleanup),
+            storage_retention_days: field(obj, "storageRetentionDays", d.storage_retention_days)
+                .clamp(MIN_STORAGE_RETENTION_DAYS, MAX_STORAGE_RETENTION_DAYS),
+            storage_repo_limit_bytes: field(
+                obj,
+                "storageRepoLimitBytes",
+                d.storage_repo_limit_bytes,
+            )
+            .clamp(MIN_STORAGE_REPO_LIMIT_BYTES, MAX_STORAGE_REPO_LIMIT_BYTES),
         })
     }
 }
@@ -575,6 +597,9 @@ mod tests {
             code_font_face: Some("Menlo".into()),
             code_font_style: Some("Bold Italic".into()),
             code_line_height: 1.8,
+            storage_auto_cleanup: false,
+            storage_retention_days: 14,
+            storage_repo_limit_bytes: 2 * 1024 * 1024 * 1024,
             ..Default::default()
         };
         store.save_settings(&s).unwrap();
@@ -636,6 +661,14 @@ mod tests {
         let s2: AppSettings = serde_json::from_str(r#"{"hideWhitespace":true,"fontSize":14}"#).unwrap();
         assert!(s2.hide_whitespace && s2.font_size == 14.0);
         assert_eq!((s2.code_font_face, s2.code_font_style, s2.code_line_height), (None, None, 1.65));
+        let clamped: AppSettings = serde_json::from_str(r#"{"storageAutoCleanup":false,"storageRetentionDays":0,"storageRepoLimitBytes":1}"#).unwrap();
+        assert!(!clamped.storage_auto_cleanup);
+        assert_eq!(clamped.storage_retention_days, MIN_STORAGE_RETENTION_DAYS);
+        assert_eq!(clamped.storage_repo_limit_bytes, MIN_STORAGE_REPO_LIMIT_BYTES);
+        let defaults: AppSettings = serde_json::from_str("{}").unwrap();
+        assert!(defaults.storage_auto_cleanup);
+        assert_eq!(defaults.storage_retention_days, DEFAULT_STORAGE_RETENTION_DAYS);
+        assert_eq!(defaults.storage_repo_limit_bytes, DEFAULT_STORAGE_REPO_LIMIT_BYTES);
         let s3: AppSettings = serde_json::from_str(r#"{"fontSize":999,"codeFontFace":[],"codeFontStyle":" ","codeLineHeight":-4}"#).unwrap();
         assert_eq!((s3.code_size(), s3.code_spacing()), (24.0, 1.2));
         assert!(s3.code_font_face.is_none() && s3.code_font_style.is_none());

@@ -34,7 +34,7 @@ impl OwnerMatches {
                     .choices
                     .entry(id.clone())
                     .or_insert_with(|| owner.clone());
-                if owner < label {
+                if *owner < *label {
                     label.clone_from(owner);
                 }
                 matches
